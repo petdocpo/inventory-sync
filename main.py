@@ -4863,15 +4863,15 @@ async def stock_closing_page(
     is_master_user = user["role"] == "master"
     target_branch = filter_branch if is_master_user else user["branch_code"]
 
-    # 한국시간 기준 조회 날짜 (기본 오늘, 미래 날짜는 오늘로 보정)
+    # 한국시간 기준 조회 날짜 (기본 어제 — 00시 이후 마감 작업이 대부분, 미래 날짜는 오늘로 보정)
     kst = _tz(_td(hours=9))
     today_kst, editable_dates = _stock_closing_editable_dates()
-    sel_date = today_kst
+    sel_date = today_kst - _td(days=1)
     if date:
         try:
             sel_date = _dt.strptime(date, "%Y-%m-%d").date()
         except ValueError:
-            sel_date = today_kst
+            sel_date = today_kst - _td(days=1)
     if sel_date > today_kst:
         sel_date = today_kst
     can_edit_date = sel_date in editable_dates
