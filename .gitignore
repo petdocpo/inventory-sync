@@ -12,9 +12,11 @@ __pycache__/
 
 bak*.py
 
-/_tmp_*.txt
+/_tmp_*
 /function_dump.txt
 /test_patch.py
+/server.log
+/*.orig
 
 # 검증 산출물·스냅샷(고객 판매 데이터 포함)·로컬 DB — git/배포 제외
 _verify_in/
