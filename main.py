@@ -29446,6 +29446,233 @@ async def cron_sync_purchase_records(request: Request):
     result = await _fetch_and_process_purchase_records_csv()
     return JSONResponse(content=result)
 
+
+_PRODUCT_MASTER_HEADER_ALIASES = {
+    "idx": ["idx", "id", "상품idx"],
+    "code_number": ["code_number", "품번", "상품코드"],
+    "name": ["name", "품명", "상품명"],
+    "grp": ["grp", "상품그룹", "그룹"],
+    "ptype": ["type", "상품타입", "type"],
+    "unit": ["unit", "단위"],
+    "cost": ["cost", "매입단가", "구매단가", "원가"],
+    "sale_price": ["sale_price", "판매금액", "판매단가", "판매가격"],
+    "tax": ["tax", "과세", "tax_setting"],
+    "leadtime": ["leadtime", "리드타임"],
+    "hidden": ["hidden", "판매중지", "사용여부"],
+    "loc": ["loc", "지점", "location"],
+    "comp": ["comp", "거래처", "supplier", "company"],
+}
+
+
+def _pm_f(v):
+    try:
+        if v is None or str(v).strip() in ("", "None", "null"):
+            return None
+        return float(str(v).replace(",", "").strip())
+    except Exception:
+        return None
+
+
+def _pm_i(v):
+    f = _pm_f(v)
+    return int(f) if f is not None else None
+
+
+def _pm_hidden(v):
+    s = str(v or "").strip().lower()
+    return s in ("1", "true", "y", "yes", "사용", "중지", "숨김")
+
+
+async def _fetch_and_process_product_master_csv():
+    """유비플러스 상품마스터 CSV를 외부 소스(URL)에서 내려받아 product_master에 upsert.
+    - 수동 설정 필드(moq, min_safety_qty, is_consumable, order_cycle, order_excluded_auto)는 보존.
+    - hidden=1(판매중지)이면 order_excluded=TRUE. 스냅샷에 없는 (지점,품번)은 order_excluded=TRUE 처리.
+    """
+    import httpx
+    import csv
+    import io as io_module
+
+    try:
+        csv_url = (_cron_source_url("sync-product-master") or "").strip()
+        if not csv_url:
+            return {"success": 0, "skipped": 0, "errors": ["상품마스터 수신 주소가 설정되지 않았습니다(크론 관리 페이지 또는 PRODUCT_MASTER_CSV_URL 환경변수)."]}
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(csv_url)
+            resp.raise_for_status()
+            raw_bytes = resp.content
+
+        text = _decode_csv_bytes(raw_bytes)
+        if text is None:
+            return {"success": 0, "skipped": 0, "errors": ["CSV 인코딩을 판별할 수 없습니다."]}
+        return _process_product_master_csv_text(text)
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("sync-product-master", err_msg)
+        return {"success": 0, "skipped": 0, "errors": [err_msg]}
+
+
+def _decode_csv_bytes(raw_bytes: bytes):
+    for enc in ("utf-8-sig", "cp949", "utf-8"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _process_product_master_csv_text(text: str):
+    """상품마스터 CSV 텍스트를 product_master에 upsert (pull/push 공용)."""
+    import csv
+    import io as io_module
+    try:
+        reader = csv.DictReader(io_module.StringIO(text))
+        fields = reader.fieldnames or []
+        norm = {str(f).strip().lower(): f for f in fields}
+        col = {}
+        for key, aliases in _PRODUCT_MASTER_HEADER_ALIASES.items():
+            for a in aliases:
+                if a.lower() in norm:
+                    col[key] = norm[a.lower()]
+                    break
+        for req in ("code_number", "name", "loc"):
+            if req not in col:
+                return {"success": 0, "skipped": 0,
+                        "errors": [f"필수 컬럼을 찾을 수 없습니다: {req} (헤더: {fields[:10]})"]}
+
+        now = datetime.now().isoformat()
+        conn = get_conn()
+        records = [r for r in reader]
+        # idx(유비플러스 내부 고유키) 오름차순 정렬 — 같은 (지점,품번) 중복 시 최초 등록 건을 우선 반영
+        def _idx_key(r):
+            try:
+                return int(float(str(r.get(col.get("idx", "")) or "0").strip() or 0))
+            except Exception:
+                return 0
+        records.sort(key=_idx_key)
+        seen = set()
+        upserted_keys = set()
+        success, skipped, errors = 0, 0, []
+        for i, r in enumerate(records):
+            try:
+                branch_name = str(r.get(col["loc"]) or "").strip()
+                item_code = str(r.get(col["code_number"]) or "").strip()
+                item_name = str(r.get(col["name"]) or "").strip()
+                if not branch_name or not item_code or not item_name:
+                    skipped += 1
+                    continue
+                seen.add((branch_name, item_code))
+                # 같은 (지점,품번)이 유비플러스에 중복 등록된 경우 첫 행만 반영 (idx 오름차순 = 최초 등록)
+                if (branch_name, item_code) in upserted_keys:
+                    skipped += 1
+                    continue
+                upserted_keys.add((branch_name, item_code))
+                hidden = _pm_hidden(r.get(col.get("hidden", "")))
+                conn.execute("""
+                    INSERT INTO product_master
+                        (branch_name, item_name, item_code, purchase_price, sale_price,
+                         supplier, tax_setting, lead_time_days, unit,
+                         category, product_type, order_excluded, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (branch_name, item_code) DO UPDATE SET
+                        item_name=excluded.item_name,
+                        purchase_price=excluded.purchase_price,
+                        sale_price=excluded.sale_price,
+                        supplier=excluded.supplier,
+                        tax_setting=excluded.tax_setting,
+                        lead_time_days=excluded.lead_time_days,
+                        unit=excluded.unit,
+                        category=excluded.category,
+                        product_type=excluded.product_type,
+                        order_excluded=CASE WHEN ? THEN TRUE ELSE product_master.order_excluded END,
+                        updated_at=excluded.updated_at
+                """, (branch_name, item_name, item_code,
+                      _pm_f(r.get(col.get("cost", ""))), _pm_f(r.get(col.get("sale_price", ""))),
+                      (str(r.get(col.get("comp", "")) or "").strip() or None),
+                      (str(r.get(col.get("tax", "")) or "").strip() or None),
+                      _pm_i(r.get(col.get("leadtime", ""))),
+                      (str(r.get(col.get("unit", "")) or "").strip() or None),
+                      (str(r.get(col.get("grp", "")) or "").strip() or None),
+                      (str(r.get(col.get("ptype", "")) or "").strip() or None),
+                      hidden, now,
+                      hidden))
+                success += 1
+            except Exception as e:
+                errors.append(f"행 {i}: {str(e)[:80]}")
+                skipped += 1
+
+        # 스냅샷에 없는 (지점,품번) → 판매중지로 비활성화
+        deactivated = 0
+        try:
+            existing = conn.execute(
+                "SELECT branch_name, item_code FROM product_master").fetchall()
+            stale = []
+            for er in existing:
+                b = er["branch_name"] if isinstance(er, dict) else er[0]
+                c = er["item_code"] if isinstance(er, dict) else er[1]
+                if b and c and (b, c) not in seen:
+                    stale.append((b, c))
+            for b, c in stale:
+                cur = conn.execute(
+                    "UPDATE product_master SET order_excluded=TRUE, updated_at=? "
+                    "WHERE branch_name=? AND item_code=? AND COALESCE(order_excluded,FALSE) IS NOT TRUE",
+                    (now, b, c))
+                try:
+                    deactivated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                except Exception:
+                    deactivated += 1
+        except Exception as e:
+            errors.append(f"비활성화 처리 실패: {str(e)[:80]}")
+
+        try:
+            conn.execute(
+                "INSERT INTO system_settings (key, value, updated_at) VALUES ('product_master_synced_at', ?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (now, now))
+        except Exception:
+            pass
+        conn.commit()
+        conn.close()
+
+        return {"success": success, "skipped": skipped, "deactivated": deactivated,
+                "errors": errors[:10], "synced_at": now}
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("sync-product-master", err_msg)
+        return {"success": 0, "skipped": 0, "errors": [err_msg]}
+
+
+@app.get("/api/cron/sync-product-master")
+async def cron_sync_product_master(request: Request):
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-product-master"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+
+    result = await _fetch_and_process_product_master_csv()
+    return JSONResponse(content=result)
+
+
+@app.post("/api/cron/upload-product-master")
+async def cron_upload_product_master(request: Request):
+    """PC 스크립트가 생성한 상품마스터 CSV를 직접 POST로 수신 (pull 방식의 대안)."""
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-product-master"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+
+    raw = await request.body()
+    text = _decode_csv_bytes(raw)
+    if text is None:
+        return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
+    result = _process_product_master_csv_text(text)
+    return JSONResponse(content=result)
+
+
 async def _process_raw_upload_master(file: UploadFile):
     """마스터 전용 — 헤더가 2행에 있고 컬럼명이 다른 '재고수불부' 형식 처리
     ⚠️ 2026-07 수정: 업로드된 엑셀에 실제로 존재하는 지점만 삭제/갱신하도록 변경
@@ -32483,6 +32710,8 @@ def _cron_source_default(job: str) -> str:
         return "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/stock/유비플러스_재고현황.csv"
     if job == "sync-purchase-records":
         return os.environ.get("PURCHASE_RECORDS_CSV_URL", "")
+    if job == "sync-product-master":
+        return os.environ.get("PRODUCT_MASTER_CSV_URL", "")
     return ""
 
 
@@ -32511,6 +32740,7 @@ CRON_MANAGE_JOBS = [
     ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분)", "매일", "외부 데이터 수신", "sync-sales-records", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
+    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 CSV → product_master (수동 설정값 보존)", "매일 1회", "외부 데이터 수신", "sync-product-master", True),
     # ── 알림/리마인더 ──
     ("stock-closing-reminder", "재고 마감 리마인더", "전일 재고 마감 미제출 지점 자동 발송", "매일 10:00", "알림/리마인더", "stock-closing-reminder", False),
     ("closing-reminder", "매출 마감 리마인더", "전일 매출 마감 미제출·불일치 지점 자동 발송", "매일 10:00", "알림/리마인더", "closing-reminder", False),
@@ -32581,6 +32811,8 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             "SELECT MAX(uploaded_at) AS t FROM raw_inventory WHERE source='auto_s3'")
         purch_last = _cron_q(conn,
             "SELECT MAX(created_at) AS t FROM purchase_records")
+        pm_sync = _cron_q(conn,
+            "SELECT value AS t FROM system_settings WHERE key='product_master_synced_at'")
     finally:
         conn.close()
 
@@ -32644,6 +32876,10 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             t = purch_last["t"] if purch_last else None
             recent_html = _ago_badge(t)
             status_html = _ago_badge(t)
+        elif path == "sync-product-master":
+            t = pm_sync["t"] if pm_sync else None
+            recent_html = _ago_badge(t)
+            status_html = _ago_badge(t)
         else:
             recent_html = '<span style="color:#888;">—</span>'
             status_html = '<span style="color:#888;">실패만 기록됨</span>'
@@ -32697,6 +32933,7 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         ("sync-sales-records", "판매내역", "S3 폴더 주소 — 파일명이 뒤에 자동으로 붙습니다 (끝에 / 포함)"),
         ("sync-raw-inventory", "재고현황", "CSV 파일 전체 주소"),
         ("sync-purchase-records", "구매내역", "CSV 파일 전체 주소"),
+        ("sync-product-master", "상품마스터", "CSV 파일 전체 주소"),
     ]:
         custom = _cron_source_custom(job)
         effective = _cron_source_url(job)
