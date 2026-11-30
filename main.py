@@ -21238,7 +21238,7 @@ async def purchase_order_new_product_guide(session_token: str = Cookie(default=N
 
     <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;">
       <p style="font-size:13px;color:#1E40AF;margin:0;">
-        유비플러스 상품마스터가 <b>매일 10:00</b> 자동 동기화됩니다.
+        유비플러스 상품마스터가 <b>매일 10:10</b> 자동 동기화됩니다.
         새 상품이 유비플러스에 등록되면 다음 날 이 페이지에 자동으로 나타납니다.
         아래 <b>자동 처리 항목</b>은 신경 쓸 필요 없고,
         <b>수동 확인 항목</b>만 가끔 점검하면 됩니다.
@@ -21315,7 +21315,7 @@ async def purchase_order_new_product_guide(session_token: str = Cookie(default=N
     <div class="card" style="background:#FFFBEB;border:1px solid #FDE68A;margin-bottom:14px;">
       <h3 style="margin:0 0 10px;font-size:15px;">⚠️ 자주 묻는 상황</h3>
       <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
-        <li><b>"어제 등록한 상품이 안 보여요"</b> → 유비플러스에서 판매중지(hidden) 상태인지 확인. 판매중이면 다음 날 10:00 동기화 후 나타납니다.</li>
+        <li><b>"어제 등록한 상품이 안 보여요"</b> → 유비플러스에서 판매중지(hidden) 상태인지 확인. 판매중이면 다음 날 10:10 동기화 후 나타납니다.</li>
         <li><b>"품류를 분류했는데 다시 바뀌었어요"</b> → 동기화는 품류를 건드리지 않습니다(수동값 보존). 다른 곳에서 수정했거나 화면 새로고침이 필요할 수 있습니다.</li>
         <li><b>"거래처명이 이상해요"</b> → 유비플러스 거래처명 기준으로 매일 갱신됩니다. 유비플러스 쪽 거래처명이 틀렸으면 유비플러스에서 수정해야 합니다.</li>
         <li><b>"수동으로 숨긴 상품이 다시 보이기 시작했어요"</b> → 동기화가 자동으로 숨긴 상품만 자동 복구됩니다. 수동 숨김은 절대 자동 해제되지 않습니다 — 계속 보이면 상품 설정에서 다시 '숨기기'를 눌러주세요.</li>
@@ -32903,7 +32903,7 @@ CRON_MANAGE_JOBS = [
     ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분)", "매일", "외부 데이터 수신", "sync-sales-records", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
-    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존)", "매일 10:00", "외부 데이터 수신", "sync-product-master", True),
+    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존)", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
     # ── 알림/리마인더 ──
     ("stock-closing-reminder", "재고 마감 리마인더", "전일 재고 마감 미제출 지점 자동 발송", "매일 10:00", "알림/리마인더", "stock-closing-reminder", False),
     ("closing-reminder", "매출 마감 리마인더", "전일 매출 마감 미제출·불일치 지점 자동 발송", "매일 10:00", "알림/리마인더", "closing-reminder", False),
