@@ -11169,7 +11169,7 @@ async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month
         })
 
     all_vendors = conn.execute(
-        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR vendor_name LIKE '펫네스트%' ORDER BY vendor_name").fetchall()
+        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR substr(vendor_name,1,4)='펫네스트' ORDER BY vendor_name").fetchall()
 
     existing_round = conn.execute("""
         SELECT eval_month FROM vendor_evaluation_v2
@@ -11704,7 +11704,7 @@ async def vendor_eval_edit_submit(evaluation_id: int, request: Request, session_
     branch_code = ev["branch_code"]
     eval_month = ev["eval_month"]
     all_vendors = conn.execute(
-        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR vendor_name LIKE '펫네스트%' ORDER BY vendor_name").fetchall()
+        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR substr(vendor_name,1,4)='펫네스트' ORDER BY vendor_name").fetchall()
     done_vendors = conn.execute("""
         SELECT DISTINCT vendor_name FROM vendor_evaluation_v2
         WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
