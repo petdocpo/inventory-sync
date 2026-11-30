@@ -11125,6 +11125,12 @@ async def scan_log_page(
     """
     return HTMLResponse(content=render_page(content, user, "scanlog"))
 
+def _kst_today():
+    """KST(UTC+9) 기준 오늘 날짜 — Vercel 서버는 UTC라 date.today()는 KST 자정~9시간 어긋남"""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    return _dt.now(_tz(_td(hours=9))).date()
+
+
 @app.get("/vendor-eval", response_class=HTMLResponse)
 async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month: str = ""):
     user = get_session(session_token)
@@ -11135,8 +11141,7 @@ async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month
 
     branch_code = user["branch_code"]
 
-    from datetime import date
-    today = date.today()
+    today = _kst_today()
     prev_month_num = today.month - 1 if today.month > 1 else 12
     prev_month_year = today.year if today.month > 1 else today.year - 1
     default_month = f"{prev_month_year}-{prev_month_num:02d}"
@@ -11173,9 +11178,9 @@ async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month
 
     existing_round = conn.execute("""
         SELECT eval_month FROM vendor_evaluation_v2
-        WHERE branch_code = ? AND TO_CHAR(created_at, 'YYYY-MM') = TO_CHAR(CURRENT_DATE, 'YYYY-MM')
+        WHERE branch_code = ? AND TO_CHAR(created_at, 'YYYY-MM') = ?
         ORDER BY created_at DESC LIMIT 1
-    """, (branch_code,)).fetchone()
+    """, (branch_code, f"{today.year}-{today.month:02d}")).fetchone()
 
     if not eval_month:
         eval_month = existing_round["eval_month"] if existing_round else default_month
@@ -11752,8 +11757,7 @@ async def master_vendor_eval_status(session_token: str = Cookie(default=None), m
     if not has_menu_permission(user["login_id"], "vendor-eval-status"):
         return RedirectResponse(url="/master", status_code=303)
 
-    from datetime import date
-    today = date.today()
+    today = _kst_today()
     if not month:
         prev_month_num = today.month - 1 if today.month > 1 else 12
         prev_month_year = today.year if today.month > 1 else today.year - 1
@@ -11889,8 +11893,7 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
 
     query_string = f"branch={branch}&month={month}"
 
-    from datetime import date as _date
-    _today = _date.today()
+    _today = _kst_today()
     _prev_month_num = _today.month - 1 if _today.month > 1 else 12
     _prev_month_year = _today.year if _today.month > 1 else _today.year - 1
     summary_month = f"{_prev_month_year}-{_prev_month_num:02d}"
