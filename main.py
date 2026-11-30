@@ -29602,25 +29602,31 @@ def _process_product_master_csv_text(text: str):
                 skipped += 1
 
         # 스냅샷에 없는 (지점,품번) → 판매중지로 비활성화
+        # 안전장치: 스냅샷이 기존 데이터의 50% 미만이면 부분 파일로 간주하고 비활성화 스킵
         deactivated = 0
+        deactivation_skipped = False
         try:
             existing = conn.execute(
                 "SELECT branch_name, item_code FROM product_master").fetchall()
-            stale = []
-            for er in existing:
-                b = er["branch_name"] if isinstance(er, dict) else er[0]
-                c = er["item_code"] if isinstance(er, dict) else er[1]
-                if b and c and (b, c) not in seen:
-                    stale.append((b, c))
-            for b, c in stale:
-                cur = conn.execute(
-                    "UPDATE product_master SET order_excluded=TRUE, updated_at=? "
-                    "WHERE branch_name=? AND item_code=? AND COALESCE(order_excluded,FALSE) IS NOT TRUE",
-                    (now, b, c))
-                try:
-                    deactivated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                except Exception:
-                    deactivated += 1
+            if len(seen) < len(existing) * 0.5:
+                deactivation_skipped = True
+                errors.append(f"비활성화 건너뜀: 스냅샷 {len(seen)}건 < 기존 {len(existing)}건의 50% (부분 데이터로 판단)")
+            else:
+                stale = []
+                for er in existing:
+                    b = er["branch_name"] if isinstance(er, dict) else er[0]
+                    c = er["item_code"] if isinstance(er, dict) else er[1]
+                    if b and c and (b, c) not in seen:
+                        stale.append((b, c))
+                for b, c in stale:
+                    cur = conn.execute(
+                        "UPDATE product_master SET order_excluded=TRUE, updated_at=? "
+                        "WHERE branch_name=? AND item_code=? AND COALESCE(order_excluded,FALSE) IS NOT TRUE",
+                        (now, b, c))
+                    try:
+                        deactivated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                    except Exception:
+                        deactivated += 1
         except Exception as e:
             errors.append(f"비활성화 처리 실패: {str(e)[:80]}")
 
@@ -29635,6 +29641,7 @@ def _process_product_master_csv_text(text: str):
         conn.close()
 
         return {"success": success, "skipped": skipped, "deactivated": deactivated,
+                "deactivation_skipped": deactivation_skipped,
                 "errors": errors[:10], "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
