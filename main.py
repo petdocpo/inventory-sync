@@ -20800,6 +20800,7 @@ async def purchase_order_product_settings_page(
         <label style="display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;"><input type="checkbox" name="show_hidden" value="1" {'checked' if show_hidden else ''} onchange="this.form.submit()"> 숨김 상품도 보기</label>
         <button class="btn" type="submit">검색</button>
         <a href="/master/purchase-order/product-settings" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">초기화</a>
+        <a href="/master/purchase-order/new-product-guide" style="padding:10px 14px;background:#F0FDF4;border:1px solid #86EFAC;border-radius:8px;font-size:13px;text-decoration:none;color:#166534;">🆕 신규 상품 체크리스트</a>
         <a href="/master/purchase-order/settings-guide" style="padding:10px 14px;background:#EFF6FF;border:1px solid #93C5FD;border-radius:8px;font-size:13px;text-decoration:none;color:#1E40AF;">📖 설정 설명</a>
       </form>
       <p style="font-size:13px;color:#888;margin-bottom:12px;">{len(rows)}건 (최대 300건까지 표시)</p>
@@ -21218,6 +21219,116 @@ async def purchase_order_product_settings_page(
     </script>
     """
     return HTMLResponse(content=render_page(content, user, "master"))
+
+
+@app.get("/master/purchase-order/new-product-guide", response_class=HTMLResponse)
+async def purchase_order_new_product_guide(session_token: str = Cookie(default=None)):
+    """신규 상품 온보딩 — 유비플러스 동기화로 새 상품이 들어왔을 때 확인·설정할 항목 안내"""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    if not has_menu_permission(user["login_id"], "product-settings"):
+        return RedirectResponse(url="/master", status_code=303)
+
+    content = """
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
+      <a href="/master/purchase-order/product-settings" style="color:#1E2761;">← 상품 설정</a>
+      <h2>🆕 신규 상품 체크리스트</h2>
+    </div>
+
+    <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;">
+      <p style="font-size:13px;color:#1E40AF;margin:0;">
+        유비플러스 상품마스터가 <b>매일 06:00</b> 자동 동기화됩니다.
+        새 상품이 유비플러스에 등록되면 다음 날 이 페이지에 자동으로 나타납니다.
+        아래 <b>자동 처리 항목</b>은 신경 쓸 필요 없고,
+        <b>수동 확인 항목</b>만 가끔 점검하면 됩니다.
+      </p>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">✅ 자동으로 처리되는 것 (확인만 하면 됨)</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li><b>신규 상품 자동 등록</b> — 품번·품명·구매단가·판매단가·거래처·세금·리드타임·단위·상품타입이 유비플러스 값으로 채워집니다.</li>
+        <li><b>판매중지(hidden) 상품 자동 숨김</b> — 유비플러스에서 판매중지로 바꾸면 발주·실사 대상에서 자동 제외됩니다.</li>
+        <li><b>재판매 시 자동 복구</b> — 판매중지였다가 다시 판매중이 되면 숨김이 자동 해제됩니다.</li>
+        <li><b>유비플러스에서 삭제된 품번 자동 숨김</b> — 스냅샷에서 사라진 상품은 자동으로 미발주 처리됩니다.</li>
+      </ul>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">✏️ 신경 써야 할 것 (수동 설정)</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="background:#F8FAFC;text-align:left;">
+          <th style="padding:8px;border-bottom:2px solid #E2E8F0;width:110px;">항목</th>
+          <th style="padding:8px;border-bottom:2px solid #E2E8F0;">왜 필요한가</th>
+          <th style="padding:8px;border-bottom:2px solid #E2E8F0;width:200px;">안 하면</th>
+        </tr></thead>
+        <tbody>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">품류</td>
+            <td style="padding:8px;">신규 상품은 품류가 <b>비어있습니다</b>. 재고실사 화면의 품류 분류와 발주 그룹핑에 쓰입니다.</td>
+            <td style="padding:8px;color:#B91C1C;">실사·발주 화면에서 미분류로 표시</td>
+          </tr>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">거래처</td>
+            <td style="padding:8px;">유비플러스 거래처명이 매일 덮어씌워집니다. 실제 발주하는 곳과 다르면 수정하세요.</td>
+            <td style="padding:8px;color:#B91C1C;">발주서 거래처가 틀리게 출력</td>
+          </tr>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">리드타임</td>
+            <td style="padding:8px;">유비플러스 값이 그대로 들어옵니다. 실제 도착 소요일과 다르면 수정 — 발주주기·안전재고 계산에 영향.</td>
+            <td style="padding:8px;color:#B91C1C;">발주 시점·수량 계산이 부정확</td>
+          </tr>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">MOQ</td>
+            <td style="padding:8px;">최소 발주 수량. 기본값 1 — 실제로 박스 단위 등 최소 수량이 있으면 설정.</td>
+            <td style="padding:8px;color:#B91C1C;">1개 단위로 잘못 발주 제안</td>
+          </tr>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">소모품 여부</td>
+            <td style="padding:8px;">소모품이면 재고실사 대상에서 제외되고, 발주는 체크 시에만 대상이 됩니다.</td>
+            <td style="padding:8px;color:#B91C1C;">일반 상품인데 실사에서 빠지거나 반대로 소모품이 실사에 포함</td>
+          </tr>
+          <tr style="border-bottom:1px solid #eee;">
+            <td style="padding:8px;font-weight:bold;">발주주기</td>
+            <td style="padding:8px;">자동(리드타임 기반)/정기/월 발주/미발주. 대부분 '자동'이면 충분합니다.</td>
+            <td style="padding:8px;color:#B91C1C;">월 1회 발주 품목이 주 발주로 잘못 들어감</td>
+          </tr>
+          <tr>
+            <td style="padding:8px;font-weight:bold;">안전재고</td>
+            <td style="padding:8px;">선택 사항. 자동 계산(판매량×리드타임+주기)이 대부분 커버합니다.</td>
+            <td style="padding:8px;color:#888;">필요시만 수동 입력</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">🔍 신규 상품 찾는 법</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li>상품 설정 페이지에서 <b>품류가 비어있는 상품</b>을 찾아 분류하면 신규 상품 점검을 겸할 수 있습니다.</li>
+        <li>'숨김 상품도 보기'를 체크하면 유비플러스에서 판매중지된 상품도 보입니다 — 잘못 숨겨진 게 없는지 가끔 확인하세요.</li>
+        <li>유비플러스에서 품번이 바뀌어 재등록된 경우는 <b>새 상품으로 취급</b>됩니다 — 구 품번은 자동 숨김, 신 품번은 수동 설정이 필요합니다.</li>
+      </ul>
+    </div>
+
+    <div class="card" style="background:#FFFBEB;border:1px solid #FDE68A;margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">⚠️ 자주 묻는 상황</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li><b>"어제 등록한 상품이 안 보여요"</b> → 유비플러스에서 판매중지(hidden) 상태인지 확인. 판매중이면 다음 날 06:00 동기화 후 나타납니다.</li>
+        <li><b>"품류를 분류했는데 다시 바뀌었어요"</b> → 동기화는 품류를 건드리지 않습니다(수동값 보존). 다른 곳에서 수정했거나 화면 새로고침이 필요할 수 있습니다.</li>
+        <li><b>"거래처명이 이상해요"</b> → 유비플러스 거래처명 기준으로 매일 갱신됩니다. 유비플러스 쪽 거래처명이 틀렸으면 유비플러스에서 수정해야 합니다.</li>
+        <li><b>"수동으로 숨긴 상품이 다시 보이기 시작했어요"</b> → 동기화가 자동으로 숨긴 상품만 자동 복구됩니다. 수동 숨김은 절대 자동 해제되지 않습니다 — 계속 보이면 상품 설정에서 다시 '숨기기'를 눌러주세요.</li>
+      </ul>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="btn" href="/master/purchase-order/product-settings" style="text-decoration:none;">⚙️ 상품 설정으로</a>
+      <a href="/master/purchase-order/settings-guide" style="padding:10px 14px;background:#EFF6FF;border:1px solid #93C5FD;border-radius:8px;font-size:13px;text-decoration:none;color:#1E40AF;">📖 발주 설정 설명</a>
+      <a href="/master/cron-manage" style="padding:10px 14px;background:#F5F3FF;color:#5B21B6;border:1px solid #DDD6FE;border-radius:8px;font-size:13px;text-decoration:none;">⏱️ 크론 관리</a>
+    </div>
+    """
+    return HTMLResponse(render_page(content, user, "master"))
 
 
 @app.get("/master/purchase-order/settings-guide", response_class=HTMLResponse)
