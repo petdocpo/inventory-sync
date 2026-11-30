@@ -27936,7 +27936,8 @@ async def closing_guide_official(session_token: str = Cookie(default=None)):
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "static", "guides", "closing-process-261109.pdf")
     return FileResponse(path, media_type="application/pdf",
-                        filename="(운영기획팀) 일마감 프로세스 변경안 및 가이드_261109.pdf")
+                        filename="(운영기획팀) 일마감 프로세스 변경안 및 가이드_261109.pdf",
+                        content_disposition_type="inline")
 
 
 @app.get("/closing-guide/file")
