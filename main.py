@@ -11168,7 +11168,8 @@ async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month
                          "requires_comment": bool(o["requires_comment"])} for o in options]
         })
 
-    all_vendors = conn.execute("SELECT vendor_name FROM vendor_master ORDER BY vendor_name").fetchall()
+    all_vendors = conn.execute(
+        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR vendor_name LIKE '펫네스트%' ORDER BY vendor_name").fetchall()
 
     existing_round = conn.execute("""
         SELECT eval_month FROM vendor_evaluation_v2
@@ -11702,7 +11703,8 @@ async def vendor_eval_edit_submit(evaluation_id: int, request: Request, session_
 
     branch_code = ev["branch_code"]
     eval_month = ev["eval_month"]
-    all_vendors = conn.execute("SELECT vendor_name FROM vendor_master ORDER BY vendor_name").fetchall()
+    all_vendors = conn.execute(
+        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR vendor_name LIKE '펫네스트%' ORDER BY vendor_name").fetchall()
     done_vendors = conn.execute("""
         SELECT DISTINCT vendor_name FROM vendor_evaluation_v2
         WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
@@ -25515,8 +25517,25 @@ def _closing_cash_load(conn, branch_key: str, pay_date: str) -> dict:
     }
 
 
-def _closing_cash_expected(cash_sale_amt: int, lines: list) -> int:
-    """예상 현금 = 현금 매출(수동 수정값이 있으면 그 값) + 기타 입금 − 본사 입금·시재 사용"""
+def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
+    """전일 누적 시재 — 직전 7일 안에 저장된 가장 최근 실제 시재. 없으면 0."""
+    try:
+        from datetime import datetime as _dt, timedelta as _td
+        base = _dt.strptime(pay_date, "%Y-%m-%d").date()
+        for i in range(1, 8):
+            d = (base - _td(days=i)).strftime("%Y-%m-%d")
+            r = conn.execute(
+                "SELECT actual_cash FROM closing_cash WHERE branch_key=? AND pay_date=?",
+                (branch_key, d)).fetchone()
+            if r and r["actual_cash"] is not None:
+                return int(r["actual_cash"])
+    except Exception:
+        pass
+    return 0
+
+
+def _closing_cash_expected(cash_sale_amt: int, lines: list, prev_actual: int = 0) -> int:
+    """예상 현금 = 전일 누적 시재 + 현금 매출(수동 수정값이 있으면 그 값) + 기타 입금 − 본사 입금·시재 사용"""
     base = cash_sale_amt
     extra = 0
     for l in lines:
@@ -25528,7 +25547,7 @@ def _closing_cash_expected(cash_sale_amt: int, lines: list) -> int:
             extra += amt
         else:
             extra -= amt
-    return base + extra
+    return base + extra + prev_actual
 
 
 CLOSING_CASH_ROW_LABEL = "현금시재(실사)"
@@ -25543,7 +25562,8 @@ def _closing_cash_compare_row(conn, pay_date: str, slot: str, branch_key: str):
     if not cash["saved"] or cash["actual"] is None:
         return None
     _, cash_amt = _closing_cash_sale(conn, pay_date, slot, branch_key)
-    expected = _closing_cash_expected(cash_amt, cash["lines"])
+    expected = _closing_cash_expected(
+        cash_amt, cash["lines"], _closing_cash_carry(conn, branch_key, pay_date))
     return (CLOSING_CASH_ROW_LABEL, 0, expected, 0, int(cash["actual"]))
 
 
@@ -25609,8 +25629,9 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
             '<td><button type="button" class="btn" style="background:#DC2626;padding:4px 8px;font-size:11px;" onclick="this.closest(\'tr\').remove()">삭제</button></td></tr>'
         )
 
-    # 예상 현금(정답) 계산 — 저장된 수기 행 기준
-    expected = _closing_cash_expected(cash_amt, lines)
+    # 예상 현금(정답) 계산 — 저장된 수기 행 + 전일 누적 시재 기준
+    expected = _closing_cash_expected(
+        cash_amt, lines, _closing_cash_carry(conn, view_key, pay_date))
     actual = cash["actual"]
 
     # 전일 현금시재 — 저장된 실제 시재만 조회 표시 (입력/저장은 해당 날짜 화면에서)
@@ -25671,7 +25692,7 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         '<th style="width:22%">고객명</th><th style="width:28%">비고</th><th style="width:10%"></th>'
         '</tr></thead><tbody>' + rows_html + '</tbody></table></div>'
         '<div style="font-size:11px;color:#94A3B8;margin-top:4px;">'
-        '예상 현금 = 현금 매출(수정 가능) + 기타 입금 − 본사 입금·시재 사용 · 입력하면 자동 저장됩니다</div>'
+        '예상 현금 = 전일 시재 + 현금 매출(수정 가능) + 기타 입금 − 본사 입금·시재 사용 · 입력하면 자동 저장됩니다</div>'
         '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
         '<button type="button" class="btn" style="background:#64748B;" onclick="cashAddRow()">+ 행 추가</button>'
         '<span style="font-size:12px;color:#888;">기타 입금/본사 입금/시재 사용 내역을 추가하세요 (선택)</span></div>'
@@ -26362,7 +26383,8 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                         clines = cash_lines_map.get(ck, [])
                         dep = sum(int(l["amount"] or 0) for l in clines if l["kind"] == "deposit")
                         use = sum(int(l["amount"] or 0) for l in clines if l["kind"] in ("use", "hq"))
-                        exp = _closing_cash_expected(cs_amt, clines)
+                        exp = _closing_cash_expected(
+                            cs_amt, clines, _closing_cash_carry(conn, ck, date))
                         saved_row = cash_saved.get(ck)
                         act = saved_row["actual_cash"] if saved_row else None
                         if act is None:
