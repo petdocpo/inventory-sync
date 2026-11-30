@@ -4,7 +4,7 @@
 import sqlite3, math, sys
 from collections import defaultdict
 sys.path.insert(0, '.')
-from order_policy import effective_order_cycle
+from order_policy import resolve_order_cycle
 
 SNAP = '_verify_out/snapshot_20261124.db'
 conn = sqlite3.connect(SNAP)
@@ -62,7 +62,8 @@ for row in safety_rows:
     is_exc = (ic, bc) in mexc_code or (it, bc) in mexc_name
     oc = p['order_cycle'] if (p and has_oc) else None
     old_monthly = lead >= 35 or is_exc
-    new_cycle = effective_order_cycle(oc, order_excluded=False, lead_time_days=lead, monthly_exception=is_exc)
+    new_cycle = resolve_order_cycle(oc, order_excluded=False, lead_time_days=lead,
+                                    monthly_exception=is_exc, mode='legacy')
     if (old_monthly and new_cycle != 'monthly') or (not old_monthly and new_cycle != 'weekly'):
         mismatch.append((bn, it, ic, lead, is_exc, oc, old_monthly, new_cycle))
     cand = {'branch': bn, 'item': it, 'icode': ic}
@@ -93,7 +94,7 @@ cases = [
 ]
 ok = True
 for name, oc, ex, lead, exc, want in cases:
-    got = effective_order_cycle(oc, order_excluded=ex, lead_time_days=lead, monthly_exception=exc)
+    got = resolve_order_cycle(oc, order_excluded=ex, lead_time_days=lead, monthly_exception=exc, mode='legacy')
     status = 'OK' if got == want else 'FAIL'
     if got != want: ok = False
     print(f'  {status} {name}: got={got} want={want}')

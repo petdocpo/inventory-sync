@@ -23,3 +23,6 @@ _sql_out/
 *.db
 *.sqlite
 *.sqlite3
+
+# UI 작업 도구(로컬 전용, 배포 패치에서 제외)
+_ui_tools/

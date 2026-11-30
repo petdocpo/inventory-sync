@@ -62,6 +62,96 @@ async def _view_as_readonly_guard(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _ui_v2_cookie_capture(request: Request, call_next):
+    """UI v2 preview 쿠키 판정을 위해 요청 쿠키를 컨텍스트에 보관 (ui_v2.py)."""
+    try:
+        import ui_v2
+        ui_v2.set_request_cookies(request.cookies)
+    except Exception:
+        pass
+    return await call_next(request)
+
+
+# 사용자 가이드 모드 — guide_mode=on 쿠키일 때 render_page가 배너+설명 패널을 붙인다.
+import contextvars as _ctxvars
+_GUIDE_MODE_CTX = _ctxvars.ContextVar("guide_mode", default=False)
+_GUIDE_PATH_CTX = _ctxvars.ContextVar("guide_path", default="")
+
+
+@app.middleware("http")
+async def _guide_mode_capture(request: Request, call_next):
+    try:
+        _GUIDE_MODE_CTX.set(request.cookies.get("guide_mode") == "on")
+        _GUIDE_PATH_CTX.set(request.url.path or "")
+    except Exception:
+        pass
+    return await call_next(request)
+
+
+# render_page를 거치지 않는 독립 HTML 페이지(로그인·인쇄·스캔 등)에도
+# UI v2를 적용하기 위한 응답 후처리. 모드 off면 본문을 읽지 않고 그대로 통과.
+_UI_V2_INJECT_SKIP_PATHS = ("/_mock", "/ui-preview", "/ui-v2.css")
+
+
+@app.middleware("http")
+async def _ui_v2_html_inject(request: Request, call_next):
+    response = await call_next(request)
+    collected = None  # body 소비 후 예외 시 원문 복구용
+    try:
+        import ui_v2
+        path = request.url.path
+        if (path.startswith(_UI_V2_INJECT_SKIP_PATHS)
+                or "text/html" not in response.headers.get("content-type", "")):
+            return response
+        # 모드 off면 본문 미소비 — 가장 빠른 통과
+        mode = ui_v2.mode_kind()
+        if mode == "off":
+            return response
+        # body_iterator 수집 (HTMLResponse/일반 Response만 — 스트리밍은 제외)
+        from starlette.responses import StreamingResponse
+        if isinstance(response, StreamingResponse):
+            return response
+        chunks = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8"))
+        body = b"".join(chunks)
+        collected = body
+        text = body.decode("utf-8", "replace")
+        head = text[:4096]
+        if "ui-v2" in head or "<html" not in head:
+            new_body = body  # 이미 주입됐거나 HTML 문서 아님
+        else:
+            user = ui_v2.resolve_user_for_mode(request.cookies)
+            new_text = ui_v2.inject(text, user=user, cookies=request.cookies)
+            new_body = body if new_text == text else new_text.encode("utf-8")
+        raw = []
+        has_cl = False
+        for k, v in (response.raw_headers or []):
+            if k.lower() == b"content-length":
+                raw.append((k, str(len(new_body)).encode()))
+                has_cl = True
+            else:
+                raw.append((k, v))
+        if not has_cl:
+            raw.append((b"content-length", str(len(new_body)).encode()))
+        from starlette.responses import Response as _SResp
+        nr = _SResp(content=new_body, status_code=response.status_code)
+        nr.raw_headers = raw
+        return nr
+    except Exception:
+        if collected is not None:
+            # 본문을 이미 소비했으므로 원문으로 재구성해 반환
+            try:
+                from starlette.responses import Response as _SResp2
+                nr2 = _SResp2(content=collected, status_code=response.status_code)
+                nr2.raw_headers = list(response.raw_headers or [])
+                return nr2
+            except Exception:
+                pass
+        return response
+
+
 VENDOR_EVAL_EXCLUDED_BRANCH_CODES = ("admin_hs",)
 
 NOTIFICATION_TYPES = {
@@ -166,6 +256,55 @@ init_auth_db()
 
 
 # ── 공통 함수 ──────────────────────────────────────────
+
+def _demo_purchase_rows(branch_name: str = None, limit: int = 200) -> list:
+    """DEMO_MODE 전용 — 외부 purchase_history 프로젝트 대신 로컬 데모 데이터로 대체.
+    지점·품목·거래처는 DB 마스터 값을 우선 사용하고, 없으면 기본 데모 값을 쓴다.
+    (운영에서는 호출하지 않음 — demo_overlay.patch가 DEMO_MODE 분기에서 호출)"""
+    import random as _rnd
+    from datetime import timedelta as _td, timezone as _tz
+    branches, items, vendors = [], [], []
+    try:
+        conn = get_conn()
+        try:
+            branches = [r["branch_name"] for r in conn.execute(
+                "SELECT DISTINCT branch_name FROM product_master "
+                "WHERE branch_name IS NOT NULL AND branch_name<>'' ORDER BY branch_name").fetchall()]
+            items = [r["item_name"] for r in conn.execute(
+                "SELECT item_name FROM items ORDER BY item_name").fetchall()]
+            vendors = [r["vendor_name"] for r in conn.execute(
+                "SELECT vendor_name FROM vendor_master ORDER BY vendor_name").fetchall()]
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    if not branches:
+        branches = ["시연 봄점", "시연 산점", "시연 숲점"]
+    if not items:
+        items = ["가상 강아지 사료 3kg", "가상 고양이 사료 1.5kg", "가상 배변패드 대형 30매"]
+    if not vendors:
+        vendors = ["(주)데모펫푸드", "데모동물의료품", "데모생활용품"]
+    rng = _rnd.Random(20261129)
+    now = datetime.now(_tz(_td(hours=9)))
+    qty_pool = [5, 10, 12, 20, 24, 30, 48, 50, 60, 80, 100, 120]
+    rows = []
+    for i in range(min(limit, 120)):
+        dt = now - _td(days=rng.uniform(0.2, 21), hours=rng.uniform(0, 9))
+        rows.append({
+            "order_id": f"DEMO-{10000 + i}",
+            "order_datetime": dt.isoformat(),
+            "registered_at": dt.isoformat(),
+            "branch": rng.choice(branches),
+            "vendor": rng.choice(vendors),
+            "product_name": rng.choice(items),
+            "quantity": rng.choice(qty_pool),
+            "send_status": "완료" if rng.random() < 0.8 else "대기",
+        })
+    rows.sort(key=lambda r: r["order_datetime"], reverse=True)
+    if branch_name:
+        rows = [r for r in rows if branch_name in (r.get("branch") or "")]
+    return rows[:limit]
+
 
 async def fetch_purchase_history(branch_name: str = None, limit: int = 200):
     """별도 Supabase 프로젝트(purchase_history)에서 발주내역 조회 (읽기 전용, anon 키 사용)."""
@@ -3175,6 +3314,120 @@ _PAGE_DESC_EDIT_HTML = """<style>[data-desc]{cursor:text;}[data-desc]:hover{outl
 })();
 </script>"""
 
+# ── 사용자 가이드: 경로별 설명 (가이드 모드 오른쪽 패널 + /guide 페이지 공용) ──
+_GUIDE_PAGES = [
+    ("/", "대시보드", [
+        "로그인 후 처음 보이는 화면입니다. 지점·마감·발주 현황을 한눈에 보여 줍니다.",
+        "각 카드의 숫자를 누르면 해당 상세 화면으로 이동합니다.",
+        "마감이 끝나지 않은 지점이 있으면 상단에 안내가 표시됩니다.",
+    ]),
+    ("/stock-closing/status", "재고 마감 현황", [
+        "지점별 재고 마감 제출 현황을 날짜별로 보여 줍니다 (마스터·본사).",
+        "날짜를 바꿔 조회하고, 지점을 누르면 해당 지점의 저장/마감 내역을 확인합니다.",
+        "지점은 /stock-closing에서 실사 수량을 입력하고 저장 또는 마감합니다.",
+    ]),
+    ("/stock-closing", "재고 마감", [
+        "하루의 QR 입·출고 스캔과 재고 수량을 비교해 실사 수량을 입력하는 화면입니다.",
+        "오차가 있는 품목만 실사 수량 입력이 필요합니다. '저장'은 임시저장, '마감'은 확정입니다.",
+        "마감 가능 기간은 해당 날짜와 익일입니다. 마감 후에는 수정할 수 없습니다.",
+        "표 위 ⚙️ 버튼에서 칸 숨기기·너비·글자 크기를 조정할 수 있습니다.",
+    ]),
+    ("/closing/cash-book", "현금 장부", [
+        "지점별 현금 수입·지출을 기록하고 마감하는 장부입니다 (마스터 전용).",
+        "매출 마감의 결제 대사와 함께 사용합니다.",
+    ]),
+    ("/closing", "매출 마감", [
+        "하루 매출을 결제수단별로 정리하고 지점별로 마감하는 화면입니다.",
+        "결제 대사 오차가 있으면 표시되니 확인 후 마감하세요. 마감 후 수정이 제한됩니다.",
+        "지점은 자기 지점 데이터만, 마스터는 전체 지점을 조회합니다.",
+    ]),
+    ("/daily-stocktake", "일일 재고 실사", [
+        "매일 정해진 품목의 실사 수량을 기록하는 화면입니다.",
+        "이전 실사 기록과 비교해 차이가 크면 표시됩니다.",
+    ]),
+    ("/inventory", "재고현황", [
+        "지점·품목별 현재고와 원본(RAW) 재고를 비교해 보여 줍니다.",
+        "검색·지점/품목 필터로 원하는 행만 볼 수 있습니다.",
+        "체크박스로 선택 후 일괄 작업(재고 조정 요청 등)을 할 수 있습니다.",
+    ]),
+    ("/purchase-history", "발주내역", [
+        "거래처에 발주한 내역을 날짜·지점·거래처·상품별로 조회합니다.",
+        "마스터는 체크 후 선택 삭제가 가능하고, 수량 수정도 지원합니다.",
+        "기간 필터로 원하는 범위만 볼 수 있습니다.",
+    ]),
+    ("/vendors/stock", "재고·구매", [
+        "거래처별 취급 상품의 알림 수량·보정·반올림을 관리합니다.",
+        "알림 수량은 최근 사용량×리드타임으로 자동 계산되며 보정값으로 수동 지정할 수 있습니다.",
+        "하단 '부족 알림'에서 Teams 알림 발송 대상을 선택합니다.",
+    ]),
+    ("/qr", "QR 생성", [
+        "상품 라벨에 붙일 QR 코드를 만들고 인쇄하는 화면입니다.",
+        "A4 그리드로 여러 개를 한 번에 출력할 수 있습니다.",
+    ]),
+    ("/adjust", "수기조정", [
+        "스캔 없이 재고 수량을 직접 수정하는 화면입니다.",
+        "수정 사유를 남기면 이력에서 확인할 수 있습니다.",
+    ]),
+    ("/scan-log", "스캔 이력", [
+        "입고·출고 QR 스캔 기록을 시간순으로 조회합니다.",
+        "지점·기간·상품으로 필터링할 수 있습니다.",
+    ]),
+    ("/notice", "공지사항", [
+        "전체 공지와 팝업 공지를 확인합니다.",
+        "팝업은 '오늘 하루/일주일 보지 않기'로 닫을 수 있습니다.",
+    ]),
+    ("/qna", "Q&A 게시판", [
+        "운영팀에 질문을 올리고 답변을 확인하는 게시판입니다.",
+        "자주 묻는 내용은 마스터가 답변해 둡니다.",
+    ]),
+    ("/survey", "설문", [
+        "마스터가 만든 설문에 응답하는 화면입니다.",
+        "이미지·링크·점수 문항이 포함될 수 있습니다.",
+    ]),
+    ("/vendor-eval", "거래처 평가", [
+        "거래처별 평가 설문에 응답하거나 결과를 확인합니다.",
+    ]),
+    ("/teams-webhook", "팀즈 웹훅", [
+        "Teams 알림을 받을 채널·웹훅을 관리합니다 (마스터 전용).",
+        "아코디언을 펼쳐 채널별 설정을 확인하세요.",
+    ]),
+    ("/master", "마스터 관리", [
+        "관리자 전용 화면입니다. 계정·권한·상품·발주·로그 등을 관리합니다.",
+        "각 메뉴는 해당 기능의 조회/설정 화면으로 연결됩니다.",
+    ]),
+    ("/raw-branch", "유비플러스 재고", [
+        "유비플러스에서 내려받은 원본 재고 파일을 지점별로 조회합니다.",
+        "메뉴에서는 숨겨져 있지만 주소로 직접 접속할 수 있습니다 (마스터는 /master/raw-upload).",
+    ]),
+    ("/guide", "사용자 가이드", [
+        "이 페이지입니다. 프로그램 사용법과 공통 기능을 안내합니다.",
+        "'가이드 둘러보기 시작'을 누르면 실제 화면을 설명 패널과 함께 둘러볼 수 있습니다.",
+        "가이드 모드에서는 어떤 저장도 실제로 적용되지 않습니다.",
+    ]),
+]
+_GUIDE_DEFAULT = ("페이지 안내", [
+    "이 화면의 자세한 사용법은 해당 메뉴의 안내를 참고하세요.",
+    "모든 표는 오른쪽 위 ⚙️ 버튼에서 칸 숨기기·너비·글자 크기를 조정할 수 있습니다.",
+    "상단 🖥️ 버튼은 PC/모바일 화면 전환, ↻ 버튼은 화면 방향 잠금입니다.",
+])
+
+
+def _guide_for_path(path: str):
+    """경로에 맞는 (제목, [설명, 팁...]) 반환. 첫 번째 설명은 패널 도입부, 나머지는 팁 목록."""
+    best = None
+    for prefix, title, tips in _GUIDE_PAGES:
+        if path == prefix or path.startswith(prefix.rstrip("/") + "/") or (prefix == "/" and path == "/"):
+            if best is None or len(prefix) > len(best[0]):
+                best = (prefix, title, tips)
+    if best is None:
+        # /master/* 세부 페이지는 마스터 관리 설명으로
+        for prefix, title, tips in _GUIDE_PAGES:
+            if prefix == "/master" and path.startswith("/master"):
+                return title, tips
+        return _GUIDE_DEFAULT
+    return best[1], best[2]
+
+
 def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> str:
     """공통 레이아웃 — 상단 타이틀 + 하단 메뉴 포함"""
     # ⚠️ 모바일 전용 테이블 글씨 축소 — f-string 중괄호 충돌 방지를 위해 별도 문자열로 조립
@@ -3244,6 +3497,66 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             f'🔍 {_va_label} 지점 화면으로 보는 중 — 읽기 전용 · '
             '<a href="/master/view-as/exit" style="color:#B45309;text-decoration:underline;">지점 보기 종료</a>'
             '</div>'
+        )
+
+    # 사용자 가이드 — 헤더 링크는 항상 표시, 가이드 모드(guide_mode=on 쿠키)면 배너+설명 패널 추가
+    import html as _html
+    guide_link = (
+        '<a href="/guide" style="font-size:10px;font-weight:normal;opacity:.85;'
+        'text-decoration:underline;margin-left:8px;white-space:nowrap;">사용자 가이드</a>')
+    guide_banner_html = ""
+    guide_panel_html = ""
+    try:
+        _g_on = _GUIDE_MODE_CTX.get()
+        _g_path = _GUIDE_PATH_CTX.get()
+    except Exception:
+        _g_on, _g_path = False, ""
+    if _g_on:
+        _g_title, _g_tips = _guide_for_path(_g_path)
+        guide_banner_html = (
+            '<div style="background:#EFF6FF;color:#1E40AF;padding:8px 14px;font-size:13px;'
+            'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'
+            'border-bottom:1px solid #BFDBFE;">'
+            '<span>📖 <b>가이드 페이지 사용 중</b> — 안내용 화면입니다. '
+            '저장·삭제·발송 등이 실제로 적용되지 않습니다.</span>'
+            '<a href="/guide/exit" style="background:#1E40AF;color:#fff;padding:4px 12px;'
+            'border-radius:14px;font-size:12px;text-decoration:none;white-space:nowrap;">'
+            '가이드 종료하고 실제 사용하기 →</a></div>'
+        )
+        _g_desc = _g_tips[0] if _g_tips else "이 페이지의 사용법입니다."
+        _g_lis = "".join(
+            '<li style="margin:4px 0;">' + _html.escape(str(t)) + "</li>" for t in _g_tips[1:]
+        )
+        guide_panel_html = (
+            '<div id="guidePanel" style="position:fixed;top:64px;right:0;bottom:64px;width:280px;'
+            'background:#FFFBEB;border-left:1px solid #FDE68A;box-shadow:-4px 0 12px rgba(0,0,0,.08);'
+            'z-index:95;overflow-y:auto;padding:14px;font-size:13px;color:#444;">'
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+            '<b style="color:#92400E;font-size:14px;">📖 ' + _html.escape(_g_title) + '</b>'
+            '<button type="button" onclick="var p=document.getElementById(\'guidePanel\');p.style.display=\'none\';" '
+            'style="border:none;background:#FDE68A;border-radius:6px;padding:2px 9px;cursor:pointer;font-size:13px;">✕</button></div>'
+            '<div style="font-size:12px;line-height:1.7;color:#555;">' + _html.escape(_g_desc) + "</div>"
+            + ('<div style="margin-top:10px;padding-top:8px;border-top:1px dashed #FDE68A;font-size:12px;color:#92400E;">'
+               '<b>이렇게 사용하세요</b><ul style="margin:6px 0 0;padding-left:18px;">' + _g_lis + "</ul></div>" if _g_lis else "")
+            + '<div style="margin-top:12px;"><a href="/guide" style="font-size:12px;color:#1E2761;">'
+              '전체 가이드 페이지 →</a></div></div>'
+            '<style>@media(max-width:1100px){#guidePanel{display:none !important;}#guideFab{display:flex !important;}}</style>'
+            '<button id="guideFab" type="button" onclick="var p=document.getElementById(\'guidePanel\');'
+            'p.style.display=(p.style.display===\'none\'||getComputedStyle(p).display===\'none\')?\'block\':\'none\';" '
+            'style="display:none;position:fixed;right:12px;bottom:72px;z-index:96;width:44px;height:44px;'
+            'border-radius:50%;background:#1E2761;color:#fff;border:none;font-size:20px;cursor:pointer;'
+            'box-shadow:0 2px 8px rgba(0,0,0,.25);">?</button>'
+            '<style>@media(min-width:1101px){.content{margin-right:292px !important;}}</style>'
+            '<script>(function(){'
+            'document.addEventListener(\'submit\',function(e){e.preventDefault();e.stopPropagation();'
+            'alert(\'가이드 모드입니다 — 실제로 저장되지 않습니다.\');},true);'
+            'var of=window.fetch;window.fetch=function(u,o){o=o||{};'
+            'var m=(o.method||\'GET\').toUpperCase();'
+            'if(m!==\'GET\'){alert(\'가이드 모드입니다 — 실제로 적용되지 않습니다.\');'
+            'return Promise.resolve(new Response(\'{"detail":"guide mode"}\',{status:200,'
+            'headers:{\'Content-Type\':\'application/json\'}}));}'
+            'return of.apply(this,arguments);};'
+            '})();</script>'
         )
 
     is_master = user and (user.get("role") == "master" or user.get("branch_type") == "hq")
@@ -3324,7 +3637,6 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         col_settings_html = (_COLUMN_SETTINGS_HTML
                              .replace("__COL_DEFAULTS_JSON__", col_defaults_json)
                              .replace("__COL_DEFAULTS_MASTER__", "true" if is_master else "false"))
-    raw_menu_href = "/master/raw-upload" if is_master else "/raw-branch"
     vendor_eval_href = "/master/vendor-eval" if is_master else "/vendor-eval"
     survey_menu_href = "/master/survey" if is_master else "/survey"
     notice_menu_href = "/master/notice" if is_master else "/notice"
@@ -3344,7 +3656,6 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         ("stock-group", None, "📦", "재고&발주", [
             ("재고현황", "/inventory"),
             ("발주내역", "/purchase-history"),
-            ("유비플러스 재고", raw_menu_href),
         ]),
         ("qr", "/qr", "📷", "QR생성", None),
         ("adjust", "/adjust", "✏️", "수기조정", None),
@@ -3406,7 +3717,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     content, _desc_keys = _mark_desc_paragraphs(content, active or "")
     desc_edit_html = _PAGE_DESC_EDIT_HTML if (is_master and _desc_keys) else ""
 
-    return f"""
+    _page_html = f"""
     <html><head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -3513,16 +3824,16 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     </head>
     <body>
       <div class="topbar">
-        <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
+        <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}{guide_link}</span>
         <div style="display:flex;align-items:center;">
           {ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
           {smallbiz_btn}{sbz_tmp_btn}
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
       </div>
-      {view_banner_html}
+      {view_banner_html}{guide_banner_html}
       <div class="content">{content}</div>
-      {desc_edit_html}
+      {desc_edit_html}{guide_panel_html}
       <div id="noticePopupOverlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;
            background:rgba(0,0,0,0.5);z-index:300;"></div>
       <div id="noticePopupModal" style="display:none;position:fixed;top:50%;left:50%;
@@ -3907,6 +4218,12 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
       {col_settings_html}
     </body></html>
     """
+    # UI v2 훅 — UI_V2_MODE=off(기본)면 원문 그대로 반환, 예외 시에도 원문
+    try:
+        import ui_v2
+        return ui_v2.inject(_page_html, user=user)
+    except Exception:
+        return _page_html
 
 
 # ── 로그인 ──────────────────────────────────────────────
@@ -4624,7 +4941,7 @@ async def stock_closing_page(
                 + _sc_adjust_cell(it["branch_code"], it["item_code"], can_edit_date)
                 + "</tr>"
             )
-        empty_msg = "해당 날짜에 스캔된 QR 등록 상품이 없습니다"
+        empty_msg = "QR 재고와 유비플러스 재고가 불일치하는 상품이 없습니다 (모두 일치하면 마감 대상이 없습니다)"
     if not rows_html:
         rows_html = (
             '<tr><td colspan="10" style="text-align:center;padding:24px;color:#888;">'
@@ -4668,6 +4985,7 @@ async def stock_closing_page(
     meta_lines = [
         f"{sel_date_str} (00시~24시) QR 스캔 기준",
         f"{_out_qty_label} = 출고(OUT) + 입고(IN) 스캔 합계 · 오차 = 실사 수량 − {_ups_label}",
+        "마감 대상: QR 재고와 유비플러스 재고가 다른 품목만 표시됩니다 (모두 일치하면 저장/마감해도 데이터가 없습니다)",
     ]
     if view_mode in ("live", "past_live") and items:
         basis_text = ", ".join(sorted({it["basis_label"] for it in items}))
@@ -4696,7 +5014,7 @@ async def stock_closing_page(
         '<button class="btn" type="submit">조회</button>'
         '<a href="/stock-closing" style="padding:10px 14px;background:#eee;'
         'border-radius:8px;font-size:13px;text-decoration:none;color:#555;">오늘로</a>'
-        "</div>"
+        "</form>"
         + meta_text_html
         + "</div>"
     )
@@ -4826,7 +5144,7 @@ async def stock_closing_page(
                 '<p style="font-size:11px;color:#888;margin:0 0 8px 0;">'
                 '각 항목 아래에 당일 QR 출고 스캔과 유비플러스 출고를 시간순으로 나열했습니다. '
                 '빨간색은 시간 매칭이 안 된 건으로, 실제 원인과 다를 수 있는 추정입니다.</p>'
-                '<div class="table-scroll-wrap"><table data-colver="2026-11-20" style="table-layout:fixed;min-width:640px;"><colgroup><col style="width:90px"><col style="width:230px"><col style="width:130px"><col style="width:90px"><col style="width:100px"></colgroup><thead><tr>'
+                '<div class="table-scroll-wrap"><table data-colkey="sc-disc" data-colver="2026-11-20" style="table-layout:fixed;min-width:640px;"><colgroup><col style="width:90px"><col style="width:230px"><col style="width:130px"><col style="width:90px"><col style="width:100px"></colgroup><thead><tr>'
                 '<th style="width:10%">지점</th><th style="width:30%">상품명</th>'
                 '<th style="width:14%">' + _ups_label + '수량</th><th style="width:10%">실사수량</th>'
                 '<th style="width:9%">오차</th>'
@@ -4923,6 +5241,15 @@ async def stock_closing_page(
             return;
           }
         }
+        var rowCount = document.querySelectorAll('.sc-input').length;
+        if (rowCount === 0) {
+          var emptyMsg = mode === 'close'
+            ? 'QR 재고와 유비플러스 재고가 불일치하는 품목이 없어 "불일치 없음"으로 마감됩니다.\\n계속할까요?'
+            : 'QR 재고와 유비플러스 재고가 불일치하는 품목이 없어 빈 임시저장이 생성됩니다.\\n계속할까요?';
+          if (!confirm(emptyMsg)) {
+            return;
+          }
+        }
         try {
           var collected = scCollect();
           var res = await fetch('/stock-closing/save', {
@@ -4957,7 +5284,7 @@ async def stock_closing_page(
         + filter_html
         + notices_html
         + disc_html
-        + '<div class="card"><div class="table-scroll-wrap"><table data-colver="2026-11">'
+        + '<div class="card"><div class="table-scroll-wrap"><table data-colkey="sc-main" data-colver="2026-11">'
         "<thead><tr>"
         '<th style="width:8%">지점</th><th style="width:25%">상품명</th>'
         f'<th style="width:10%">상품코드</th><th style="width:9%">{_out_qty_label}</th>'
@@ -6356,6 +6683,12 @@ async def daily_stocktake_page(
         "오차 = 실사 수량 − 판매등록 후 재고 · 빈 칸은 저장 시 기존 값 유지 · "
         "위치1~3에 입력하면 실사 수량에 합계가 자동 입력되고, 실사 수량 직접 입력도 가능합니다 · "
         "inventory 미등록 품목은 실사 대상이 아닙니다</p>"
+        + '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;">'
+        + '<a href="/daily-stocktake/guide" style="padding:8px 14px;background:#EFF6FF;color:#1E40AF;'
+        'border:1px solid #BFDBFE;border-radius:8px;font-size:13px;text-decoration:none;">📖 처음 사용법 보기</a>'
+        + '<a href="/daily-stocktake/test" style="padding:8px 14px;background:#F5F3FF;color:#5B21B6;'
+        'border:1px solid #DDD6FE;border-radius:8px;font-size:13px;text-decoration:none;">🧪 연습하기 (테스트)</a>'
+        + "</div>"
         + filter_html
         + notices_html
         + '<div id="dstPresence" style="margin-bottom:12px;"></div>'
@@ -6398,6 +6731,254 @@ async def daily_stocktake_page(
         '<button class="btn" type="button" style="background:#6B7280;" onclick="dstHideMissingConfirm()">돌아가기</button>'
         '<button class="btn" type="button" style="background:#B45309;" onclick="dstClose(true)">0으로 입력하고 마감</button>'
         "</div></div></div>"
+        + script
+    )
+    return HTMLResponse(render_page(content, user, active="daily-stocktake"))
+
+
+@app.get("/daily-stocktake/guide", response_class=HTMLResponse)
+async def daily_stocktake_guide(session_token: str = Cookie(default=None)):
+    """재고 실사 온보딩 — 처음 사용하는 지점 직원/관리자용 사용법 안내"""
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    content = """
+    <h2 style="margin:0 0 8px 0;">📖 재고 실사 사용법</h2>
+    <p style="color:#888;font-size:13px;margin-bottom:16px;">
+      매일 지점의 실제 재고를 세어 시스템 수량과 비교·기록하는 화면입니다.
+      처음이면 아래 순서대로 한 번만 따라 해보세요.</p>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">1️⃣ 실사 순서</h3>
+      <ol style="font-size:13px;line-height:2;margin:0;padding-left:20px;">
+        <li><b>날짜</b> 확인 — 보통 오늘 날짜 그대로 사용합니다. 어제 실사를 깜빡했으면 날짜를 어제로 바꿔 입력할 수 있습니다.</li>
+        <li><b>거래처/품류/검색</b>으로 품목을 좁혀서 봅니다. 상품이 많으니 필요한 것만 골라서 하세요.</li>
+        <li>각 품목의 <b>위치1·2·3</b> 칸에 위치별 수량을 입력하면 <b>실사 수량</b>에 합계가 자동으로 들어갑니다. 위치를 안 나눠 세는 품목은 실사 수량 칸에 바로 숫자를 입력해도 됩니다.</li>
+        <li><b>오차</b> 칸을 확인합니다 — 초록색 0이면 일치, 빨강/노랑은 차이가 있다는 뜻입니다.</li>
+        <li>다 입력했으면 <b>💾 저장</b>을 누릅니다. 중간에 나가도 저장해두면 나중에 이어서 할 수 있습니다.</li>
+        <li>하루 실사가 끝나면 담당자 이름을 확인하고 <b>🔒 마감</b>을 누릅니다. <b>마감 후에는 수정할 수 없습니다.</b></li>
+      </ol>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">2️⃣ 표 칸 설명</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <tbody>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;width:130px;">지점</td><td style="padding:6px 8px;">실사하는 지점 이름</td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">상품명/상품코드</td><td style="padding:6px 8px;">실사 대상 품목. 상품명·코드를 클릭해 정렬할 수도 있습니다.</td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">QR 재고 수량</td><td style="padding:6px 8px;">QR 스캔/입고로 기록된 시스템상 수량</td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">판매등록 후 재고 수량</td><td style="padding:6px 8px;">유비플러스 판매 반영 후의 재고 수량. <b>오차는 이 값 기준</b>으로 계산됩니다.
+            <br><span style="font-size:11px;color:#888;">배지: <b style="color:#1E40AF;">스냅샷</b>=저장 시점 고정값, <b style="color:#166534;">현재값</b>=아직 저장 전 실시간 값, <b style="color:#92400E;">UPS 없음</b>=유비플러스 재고가 없어 오차 비교 불가</span></td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">위치1·2·3</td><td style="padding:6px 8px;">진열 위치별 수량. 입력하면 실사 수량에 합계 자동 입력</td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">실사 수량</td><td style="padding:6px 8px;">직접 세어본 최종 수량. 위치 합계 또는 직접 입력</td></tr>
+          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 8px;font-weight:bold;">오차</td><td style="padding:6px 8px;">실사 수량 − 판매등록 후 재고. <span style="color:#22C55E;">0=일치</span>, <span style="color:#EF4444;">음수=실사가 적음</span>, <span style="color:#F59E0B;">양수=실사가 많음</span></td></tr>
+          <tr><td style="padding:6px 8px;font-weight:bold;">QR 수정</td><td style="padding:6px 8px;">오차 원인이 QR 재고 쪽이면 수기조정 화면으로 이동해 바로 수정</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">3️⃣ 저장과 마감의 차이</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li><b>💾 저장(임시저장)</b>: 언제든 수정 가능. 다른 사람이 이어서 작업할 수 있게 실사값이 공유됩니다.</li>
+        <li><b>🔒 마감</b>: 그 날짜 실사의 최종 확정. <b>마감 후에는 아무도 수정할 수 없습니다.</b> 담당자 이름 입력이 필요합니다.</li>
+        <li>마감을 잘못 눌렀으면 <b>마스터 계정</b>만 '마감 해제'로 되돌릴 수 있습니다.</li>
+        <li><b>빈 칸 저장</b>: 입력하지 않은 품목은 기존 저장값이 유지됩니다. 마감할 때 미입력 품목은 0으로 둘지 확인 창이 뜹니다.</li>
+      </ul>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <h3 style="margin:0 0 10px;font-size:15px;">4️⃣ 화면 위쪽 도구</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li><b>오차만 보기</b>: 체크하면 실사 수량이 들어갔는데 오차가 있는 품목(또는 미입력+재고 있는 품목)만 표시됩니다. 한 품목씩 입력할 때 유용합니다.</li>
+        <li><b>사이즈별/색상별 정렬</b>: 유품함처럼 사이즈·색상별로 진열된 품목을 같은 순서로 세기 좋습니다.</li>
+        <li><b>✏️ 지금 기입 중</b>: 같은 지점을 여러 사람이 동시에 실사할 때 누가 입력 중인지 표시됩니다. 입력 내용도 실시간으로 서로에게 보입니다.</li>
+        <li><b>⚙️ 칼럼</b>: 표 오른쪽 위 버튼으로 칼럼 숨기기·순서·글자 크기를 개인 설정할 수 있습니다.</li>
+      </ul>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;background:#FFFBEB;border:1px solid #FDE68A;">
+      <h3 style="margin:0 0 10px;font-size:15px;">⚠️ 자주 하는 실수</h3>
+      <ul style="font-size:13px;line-height:1.9;margin:0;padding-left:20px;">
+        <li>저장 없이 화면을 닫으면 <b>방금 입력한 내용이 사라집니다</b> — 한 품목 끝날 때마다 저장을 눌러주세요.</li>
+        <li>실사 수량을 입력했는데 오차가 이상하면 <b>위치 칸에 이전 값이 남아있는지</b> 확인하세요 — 위치 합계가 실사 수량을 덮어씁니다.</li>
+        <li>품목이 안 보이면 필터(거래처/품류/검색)나 '오차만 보기'가 켜져 있는지 확인하세요.</li>
+        <li>'UPS 없음' 배지가 붙은 품목은 유비플러스 재고가 없어 오차를 계산할 수 없습니다 — 실사 수량만 기록됩니다.</li>
+      </ul>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="btn" href="/daily-stocktake" style="text-decoration:none;">🧮 실사 하러가기</a>
+      <a href="/daily-stocktake/test" style="padding:10px 14px;background:#F5F3FF;color:#5B21B6;border:1px solid #DDD6FE;border-radius:8px;font-size:13px;text-decoration:none;">🧪 연습하기 (테스트)</a>
+      <a href="/" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">홈으로</a>
+    </div>
+    """
+    return HTMLResponse(render_page(content, user, active="daily-stocktake"))
+
+
+@app.get("/daily-stocktake/test", response_class=HTMLResponse)
+async def daily_stocktake_test(session_token: str = Cookie(default=None)):
+    """재고 실사 연습 페이지 — 가짜 데이터로 입력→오차계산→저장/마감 흐름을 실제 저장 없이 체험"""
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    # 가짜 품목 — 실제 화면과 같은 컬럼 구성 (지점/상품명/코드/QR/UPS/위치1-3/실사/오차/QR수정)
+    fake_items = [
+        ("경기화성1호점", "[블루어] 기본유골함_화이트_중형(M)", "CSAS01-000148", 82, 78, "블루어", "유골함"),
+        ("경기화성1호점", "[블루어] 기본유골함_화이트_소형(S)", "CSAS01-000149", 45, 45, "블루어", "유골함"),
+        ("경기화성1호점", "[블루어] 기본스톤함_유리_소형(S)", "CSST01-000046", 60, 59, "블루어", "석재함"),
+        ("경기화성1호점", "[아모리펫] 키링 양면 액자", "ACAC01-000001", 39, 36, "아모리펫", "소품"),
+        ("경기화성1호점", "[숨의] 고양이_관(수의보 포함)", "CFCK01-000041", 23, None, "숨의", "의류"),
+        ("경기화성1호점", "[펫네스트] 강아지 이동장_중형", "PETNV-000112", 12, 12, "펫네스트", "이동장"),
+        ("경기화성1호점", "[블루어] 벽걸이 명패_원목", "CSMP-000207", 8, 5, "블루어", "명패"),
+        ("경기화성1호점", "[아모리펫] 메모리얼 캔들홀더", "ACAC01-000315", 17, 17, "아모리펫", "소품"),
+    ]
+
+    rows = ""
+    for i, (bc, name, code, qr, ups, sup, cat) in enumerate(fake_items):
+        ups_disp = "-" if ups is None else str(ups)
+        ups_attr = "" if ups is None else str(ups)
+        badge = (' <span style="font-size:10px;color:#92400E;background:#FFFBEB;padding:1px 5px;border-radius:8px;">UPS 없음</span>'
+                 if ups is None else
+                 ' <span style="font-size:10px;color:#166534;background:#F0FDF4;padding:1px 5px;border-radius:8px;">현재값</span>')
+        loc_inputs = ""
+        for li in range(3):
+            loc_inputs += (
+                f'<td><input type="number" min="0" class="dst-loc" data-code="{code}" data-loc="{li+1}" '
+                'placeholder="위치" oninput="tstLocInput(this)" '
+                'style="width:100%;padding:4px;border:1px solid #ccc;border-radius:6px;"></td>'
+            )
+        rows += (
+            '<tr class="dst-row"'
+            f' data-idx="{i}" data-supplier="{sup}" data-category="{cat}"'
+            f' data-name="{name}" data-code="{code}">'
+            f'<td>{bc}</td><td>{name}</td><td>{code}</td><td>{qr}</td>'
+            f'<td>{ups_disp}{badge}</td>' + loc_inputs +
+            f'<td><input type="number" min="0" class="dst-input" data-code="{code}" data-ups="{ups_attr}" '
+            'placeholder="실사" oninput="tstUpdateDiff(this)" '
+            'style="width:100%;padding:4px;border:1px solid #ccc;border-radius:6px;"></td>'
+            '<td class="dst-diff" style="font-weight:bold;color:#888;">-</td>'
+            '<td><a href="/adjust" style="background:#1E2761;color:white;padding:4px 10px;'
+            'border-radius:6px;font-size:12px;text-decoration:none;">수정</a></td></tr>'
+        )
+
+    script = """
+    <script>
+      function tstRowTotal(tr) {
+        var mi = tr.querySelector('.dst-input');
+        if (!mi || mi.value === '') return null;
+        var v = parseInt(mi.value, 10);
+        return isNaN(v) ? null : v;
+      }
+      function tstUpdateDiff(inp) {
+        var tr = inp.closest('tr');
+        var cell = tr.querySelector('.dst-diff');
+        var ups = inp.getAttribute('data-ups') || '';
+        var total = tstRowTotal(tr);
+        if (total === null || ups === '') {
+          cell.textContent = '-'; cell.style.color = '#888'; tstDiffFilter(); return;
+        }
+        var diff = total - parseInt(ups, 10);
+        cell.textContent = (diff > 0 ? '+' : '') + diff;
+        cell.style.color = diff === 0 ? '#22C55E' : (diff < 0 ? '#EF4444' : '#F59E0B');
+        tstDiffFilter();
+      }
+      function tstLocSum(tr) {
+        var sum = 0, any = false;
+        tr.querySelectorAll('.dst-loc').forEach(function(li) {
+          if (li.value.trim() !== '') { sum += parseInt(li.value, 10) || 0; any = true; }
+        });
+        return any ? sum : null;
+      }
+      function tstLocInput(inp) {
+        var tr = inp.closest('tr');
+        var mi = tr.querySelector('.dst-input');
+        if (mi) {
+          var sum = tstLocSum(tr);
+          if (sum !== null) {
+            if (mi.getAttribute('data-manual-bak') === null) mi.setAttribute('data-manual-bak', mi.value);
+            mi.value = String(sum);
+          } else if (mi.getAttribute('data-manual-bak') !== null) {
+            mi.value = mi.getAttribute('data-manual-bak');
+            mi.removeAttribute('data-manual-bak');
+          }
+        }
+        tstUpdateDiff(inp);
+      }
+      function tstDiffFilter() {
+        var cb = document.getElementById('tstDiffOnly');
+        if (!cb || !cb.checked) { document.querySelectorAll('.dst-row').forEach(function(r){r.style.display='';}); return; }
+        document.querySelectorAll('.dst-row').forEach(function(tr) {
+          var dc = tr.querySelector('.dst-diff');
+          var dv = dc ? parseInt(dc.textContent.trim().replace(/^\\+/, ''), 10) : NaN;
+          var diffBad = !isNaN(dv) && dv !== 0;
+          var miEl = tr.querySelector('.dst-input');
+          var countedEmpty = !miEl || miEl.value.trim() === '';
+          var upsTxt = miEl ? (miEl.getAttribute('data-ups') || '') : '';
+          var upsNum = upsTxt === '' ? NaN : parseFloat(upsTxt);
+          var missBad = countedEmpty && !isNaN(upsNum) && upsNum > 0;
+          tr.style.display = (diffBad || missBad) ? '' : 'none';
+        });
+      }
+      function tstSubmit(kind) {
+        alert('🧪 테스트 모드입니다.\\n실제 데이터는 저장되지 않습니다.\\n\\n'
+          + (kind === 'close' ? '마감 버튼' : '저장 버튼') + '을(를) 눌렀습니다. '
+          + '실제 화면에서는 담당자 이름 확인 후 저장/마감됩니다.');
+      }
+      document.addEventListener('input', function(e) {
+        if (e.target && (e.target.classList.contains('dst-input') || e.target.classList.contains('dst-loc'))) tstDiffFilter();
+      });
+    </script>
+    """
+
+    content = (
+        '<h2 style="margin:0 0 8px 0;">🧪 재고 실사 연습 <span style="font-size:12px;color:#5B21B6;background:#F5F3FF;'
+        'border:1px solid #DDD6FE;padding:2px 8px;border-radius:8px;vertical-align:middle;">테스트 모드 — 저장되지 않습니다</span></h2>'
+        '<div class="card" style="font-size:12px;margin-bottom:12px;color:#5B21B6;background:#F5F3FF;'
+        'border:1px solid #DDD6FE;">'
+        '아래 표는 <b>가짜 데이터</b>입니다. 실제 화면과 동일하게 위치 입력 → 실사 수량 자동 합계 → 오차 계산 → '
+        '저장/마감 버튼 흐름을 연습할 수 있습니다. 어떤 값을 입력해도 DB에 저장되지 않습니다.</div>'
+        + '<div style="margin-bottom:12px;">'
+        '<a href="/daily-stocktake" class="btn" style="text-decoration:none;">← 실사 화면으로</a> '
+        '<a href="/daily-stocktake/guide" style="padding:10px 14px;background:#EFF6FF;color:#1E40AF;'
+        'border:1px solid #BFDBFE;border-radius:8px;font-size:13px;text-decoration:none;">📖 사용법 보기</a></div>'
+        '<div class="card" style="margin-bottom:12px;font-size:12px;color:#475569;">'
+        '💡 연습 팁: ① 위치1·2·3에 숫자를 나눠 입력하면 실사 수량에 합계가 자동 입력됩니다. '
+        '② 실사 수량을 직접 고치면 위치값 대신 내 값이 유지됩니다. '
+        '③ 오차가 0이 아니면 빨강/노랑으로 표시됩니다. ④ \'오차만 보기\'를 체크하면 차이 있는 품목만 남습니다.</div>'
+        + '<form onsubmit="return false;" style="margin-bottom:16px;">'
+        '<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">'
+        '<div style="flex:1;min-width:120px;max-width:180px;"><label style="font-size:12px;color:#888;">거래처</label>'
+        '<select style="margin-top:4px;width:100%;"><option>전체</option><option>블루어</option><option>아모리펫</option><option>숨의</option><option>펫네스트</option></select></div>'
+        '<div style="flex:1;min-width:110px;max-width:160px;"><label style="font-size:12px;color:#888;">품류</label>'
+        '<select style="margin-top:4px;width:100%;"><option>전체</option><option>유골함</option><option>소품</option><option>의류</option><option>이동장</option><option>석재함</option><option>명패</option></select></div>'
+        '<div style="flex:1;min-width:140px;max-width:200px;"><label style="font-size:12px;color:#888;">검색</label>'
+        '<input placeholder="상품명/상품코드" style="margin-top:4px;width:100%;"></div>'
+        '<div style="flex:1;min-width:110px;max-width:150px;"><label style="font-size:12px;color:#888;">정렬</label>'
+        '<select style="margin-top:4px;width:100%;"><option>기본 순서</option><option>사이즈별 정렬</option><option>색상별 정렬</option></select></div>'
+        '<div style="display:flex;align-items:flex-end;padding-bottom:4px;">'
+        '<label style="font-size:12px;color:#444;display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;">'
+        '<input type="checkbox" id="tstDiffOnly" onchange="tstDiffFilter()"> 오차만 보기</label></div>'
+        '<button class="btn" type="button">조회</button></div></form>'
+        '<div class="card"><div class="table-scroll-wrap"><table data-colver="2026-11-17" '
+        'style="table-layout:fixed;min-width:1100px;"><colgroup>'
+        '<col style="width:110px"><col style="width:230px"><col style="width:110px"><col style="width:80px">'
+        '<col style="width:130px"><col style="width:50px"><col style="width:50px"><col style="width:50px">'
+        '<col style="width:90px"><col style="width:70px"><col style="width:90px"></colgroup>'
+        "<thead><tr>"
+        '<th>지점</th><th>상품명</th><th>상품코드</th><th>QR 재고 수량</th>'
+        '<th>판매등록 후 재고 수량</th><th>위치1</th><th>위치2</th><th>위치3</th>'
+        '<th>실사 수량</th><th>오차</th><th>QR 수정</th>'
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        '<div style="display:flex;gap:8px;margin-top:12px;">'
+        '<button class="btn" type="button" style="flex:1;" onclick="tstSubmit(\'save\')">💾 저장</button>'
+        '<button class="btn" type="button" style="flex:1;background:#B45309;" onclick="tstSubmit(\'close\')">🔒 마감</button>'
+        "</div>"
+        '<p style="font-size:12px;color:#888;margin-top:8px;">'
+        "실제 화면에서는 저장 전용 임시저장이 되고, 마감 시 담당자 이름과 미입력 품목 확인이 추가로 필요합니다.</p>"
+        "</div>"
         + script
     )
     return HTMLResponse(render_page(content, user, active="daily-stocktake"))
@@ -18378,6 +18959,158 @@ async def health_check():
     return {"status": "ok"}
 
 
+# ── UI 시안 미리보기 (dev-only, _ui_tools/mock 없으면 404) ──
+@app.get("/_mock")
+@app.get("/_mock/{mock_path:path}")
+async def ui_mock_preview(mock_path: str = ""):
+    """P1 디자인 시안 정적 파일 서빙. 작업장 _ui_tools/mock 에만 존재."""
+    import html as _hm
+    from fastapi.responses import FileResponse, HTMLResponse
+    mock_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ui_tools", "mock")
+    if not os.path.isdir(mock_dir):
+        return HTMLResponse("<h1>404</h1><p>mock 디렉터리 없음</p>", status_code=404)
+    name = (mock_path or "index.html").lstrip("/")
+    # 경로 탈출 방지
+    full = os.path.normpath(os.path.join(mock_dir, name))
+    if not full.startswith(os.path.normpath(mock_dir)) or not os.path.isfile(full):
+        # 인덱스 페이지: a/b 링크
+        if mock_path == "":
+            return HTMLResponse(
+                '<html><body style="font-family:sans-serif;padding:40px">'
+                '<h2>UI 시안 미리보기</h2>'
+                '<p><a href="/_mock/a.html">A안 — 소프트</a></p>'
+                '<p><a href="/_mock/b.html">B안 — 프로</a></p>'
+                '</body></html>')
+        return HTMLResponse("<h1>404</h1>", status_code=404)
+    ctype = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+             ".js": "application/javascript", ".png": "image/png"}.get(
+                 os.path.splitext(full)[1].lower(), "application/octet-stream")
+    return FileResponse(full, media_type=ctype)
+
+
+# ── UI v2 스타일시트·미리보기 스위치 (dev-only) ──
+@app.get("/ui-v2.css")
+async def ui_v2_css():
+    import ui_v2
+    from fastapi.responses import Response
+    body = ui_v2.css_response_body()
+    return Response(content=body, media_type="text/css; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.get("/ui-preview")
+async def ui_preview(request: Request, on: str = "", off: str = "", d: str = "",
+                     theme: str = ""):
+    """미리보기 쿠키 on/off + 방향(A/B) + 테마(light/dark) 설정."""
+    import ui_v2
+    from fastapi.responses import HTMLResponse as _HR
+    resp = _HR(content=ui_v2.preview_page_html(
+        ui_v2.ui_v2_enabled(cookies=request.cookies),
+        os.getenv("UI_V2_MODE", "off")))
+    secure = request.url.scheme == "https"
+    if on == "1":
+        resp.set_cookie("ui_v2_preview", "1", max_age=30 * 86400, path="/", samesite="lax", secure=secure)
+    if off == "1":
+        resp.delete_cookie("ui_v2_preview", path="/")
+    if d in ("a", "b"):
+        resp.set_cookie("ui_v2_dir", d, max_age=30 * 86400, path="/", samesite="lax", secure=secure)
+    if theme in ("light", "dark"):
+        resp.set_cookie("ui_v2_theme", theme, max_age=30 * 86400, path="/", samesite="lax", secure=secure)
+    return resp
+
+
+# ── 사용자 가이드 페이지 (/guide) — 온보딩 + 가이드 모드 진입/종료 ──
+
+@app.get("/guide")
+async def guide_page(request: Request, session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    import html as _html
+    guide_on = request.cookies.get("guide_mode") == "on"
+    mode_btn = (
+        '<a href="/guide/exit" style="display:inline-block;background:#64748B;color:#fff;'
+        'padding:10px 18px;border-radius:8px;font-size:14px;text-decoration:none;">'
+        '가이드 모드 종료하고 실제 사용하기</a>'
+        if guide_on else
+        '<a href="/guide/start" style="display:inline-block;background:#1E2761;color:#fff;'
+        'padding:10px 18px;border-radius:8px;font-size:14px;text-decoration:none;">'
+        '▶ 가이드 둘러보기 시작 (안내 모드)</a>'
+    )
+    common = [
+        ("표 칼럼 설정", "각 표 오른쪽 위 ⚙️ 버튼 — 칸 숨기기/순서/너비/글자 크기(A−/A+)를 표별로 저장합니다."),
+        ("화면 전환", "상단 🖥️ = PC/모바일 화면, ↻ = 화면 가로/세로 잠금."),
+        ("하단 메뉴", "모든 주요 기능은 화면 아래 메뉴에서 들어갑니다. 그룹 메뉴는 눌러서 펼칩니다."),
+        ("공지 팝업", "접속 시 공지가 뜨면 '오늘 하루/일주일 보지 않기'로 닫을 수 있습니다."),
+    ]
+    common_html = "".join(
+        '<div class="card" style="margin-bottom:10px;"><b>' + _html.escape(t) + '</b>'
+        '<div style="font-size:13px;color:#555;margin-top:4px;line-height:1.6;">' + _html.escape(d) + "</div></div>"
+        for t, d in common)
+    menu_rows = "".join(
+        '<tr><td style="padding:6px 8px;font-weight:bold;white-space:nowrap;">' + _html.escape(t)
+        + '</td><td style="padding:6px 8px;font-size:13px;color:#444;">' + _html.escape(d) + "</td></tr>"
+        for t, d in [(title, tips[0]) for _, title, tips in _GUIDE_PAGES])
+    content = f"""
+    <h2 style="margin-bottom:4px;">📖 사용자 가이드</h2>
+    <p style="color:#888;font-size:13px;margin-bottom:16px;">버튼 한 번으로 전체 화면을 설명 모드로 둘러볼 수 있습니다.</p>
+    <div class="card" style="background:#EFF6FF;border:1px solid #BFDBFE;margin-bottom:16px;">
+      <b style="color:#1E40AF;">가이드 모드란?</b>
+      <div style="font-size:13px;color:#444;margin-top:6px;line-height:1.7;">
+        시작하면 모든 화면 오른쪽에 <b>해당 페이지 설명 패널</b>이 뜨고, 상단에 안내 배너가 표시됩니다.
+        메뉴를 옮겨 다니면 패널 내용이 그 페이지 설명으로 바뀝니다.
+        <b>저장·삭제·발송은 실제로 적용되지 않습니다</b>(테스트용).<br>
+        {mode_btn}
+      </div>
+    </div>
+    <h3 style="margin:16px 0 8px;">공통 기능</h3>
+    {common_html}
+    <h3 style="margin:16px 0 8px;">메뉴별 한눈에 보기</h3>
+    <div class="card"><div class="table-scroll-wrap"><table>
+      <thead><tr><th style="width:140px;">메뉴</th><th>설명</th></tr></thead>
+      <tbody>{menu_rows}</tbody>
+    </table></div></div>
+    """
+    return HTMLResponse(render_page(content, user, "guide"))
+
+
+@app.get("/guide/start")
+async def guide_start(request: Request, session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    resp = RedirectResponse(url="/", status_code=303)
+    secure = request.url.scheme == "https"
+    resp.set_cookie("guide_mode", "on", max_age=7 * 86400, path="/", samesite="lax", secure=secure)
+    return resp
+
+
+@app.get("/guide/exit")
+async def guide_exit(request: Request, session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.delete_cookie("guide_mode", path="/")
+    return resp
+
+
+# Pretendard 서브셋 폰트 정적 서빙 (ui_fonts/, OFL)
+@app.get("/ui-fonts/{font_path:path}")
+async def ui_fonts(font_path: str):
+    import mimetypes
+    from fastapi.responses import FileResponse
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_fonts")
+    full = os.path.normpath(os.path.join(root, font_path.replace("/", os.sep)))
+    if not full.startswith(os.path.normpath(root)) or not os.path.isfile(full):
+        return HTMLResponse("<h1>404</h1>", status_code=404)
+    ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+    if full.endswith(".woff2"):
+        ctype = "font/woff2"
+    return FileResponse(full, media_type=ctype,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
 # ── 마스터 전용 페이지 ──────────────────────────────────
 
 ACCORDION_CSS_JS = """
@@ -22388,7 +23121,8 @@ async def _fetch_and_process_s3_csv():
         old_hq_map = {f"{r['branch_code']}|{r['item_code']}": r["last_hq_total"] for r in old_hq_rows}
         for bc in branches_in_file:
             conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (bc,))
-        conn.commit()
+        # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입이 끝날 때까지
+        # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
 
         for idx, row, branch_code, branch_name in parsed_rows:
             try:
@@ -28977,8 +29711,8 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
         conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (restrict_branch,))
     else:
         conn.execute("DELETE FROM hq_bonus_log")
-    conn.commit()
-    
+    # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입 완료 전까지
+    # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
 
     for idx, row in enumerate(ws.iter_rows(min_row=data_start_row, values_only=True), start=data_start_row):
         branch_col = col_map.get("branch")
