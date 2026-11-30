@@ -2475,6 +2475,43 @@ def init_db():
             if "order_excluded_auto" not in _pm_existing:
                 conn.execute("ALTER TABLE product_master ADD COLUMN order_excluded_auto INTEGER")
 
+    # vendor_master 유비플러스 구매처 상세 컬럼 보강 (additive)
+    # vendor_master는 init_db에서 생성하지 않는 테이블이라 존재 여부를 먼저 확인한다.
+    _VM_COLS = [
+        ("ubiplus_idx", "INTEGER"), ("group_idx", "INTEGER"), ("group_name", "TEXT"),
+        ("group_level", "INTEGER"), ("group_sequence", "INTEGER"),
+        ("code", "TEXT"), ("type_idx", "INTEGER"), ("type_name", "TEXT"),
+        ("location_idx", "INTEGER"), ("location_name", "TEXT"),
+        ("ceo", "TEXT"), ("biz_number", "TEXT"), ("biz_conditions", "TEXT"),
+        ("biz_type", "TEXT"), ("charge", "TEXT"), ("tel", "TEXT"), ("fax", "TEXT"),
+        ("hp", "TEXT"), ("email", "TEXT"), ("zip_code", "TEXT"),
+        ("address", "TEXT"), ("memo", "TEXT"),
+        ("source_insert_date", "TEXT"), ("source_update_date", "TEXT"),
+        ("insert_user", "TEXT"), ("update_user", "TEXT"), ("synced_at", "TEXT"),
+    ]
+    if USE_POSTGRES:
+        for _col, _typ in _VM_COLS:
+            conn.execute(
+                f"ALTER TABLE IF EXISTS vendor_master ADD COLUMN IF NOT EXISTS {_col} {_typ}"
+            )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_vendor_master_ubiplus_idx "
+            "ON vendor_master (ubiplus_idx) WHERE ubiplus_idx IS NOT NULL"
+        )
+    else:
+        _vm_tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='vendor_master'"
+        ).fetchone()
+        if _vm_tbl:
+            _vm_existing = {r[1] for r in conn.execute("PRAGMA table_info(vendor_master)").fetchall()}
+            for _col, _typ in _VM_COLS:
+                if _col not in _vm_existing:
+                    conn.execute(f"ALTER TABLE vendor_master ADD COLUMN {_col} {_typ}")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_vendor_master_ubiplus_idx "
+                "ON vendor_master (ubiplus_idx) WHERE ubiplus_idx IS NOT NULL"
+            )
+
     # 거래처 단위 발주 방식 규칙 (신 모드 order_cycle_mode='new'에서만 사용)
     # branch_code NULL = 전 지점. 거래처+지점 조합 UNIQUE (NULL 지점은 부분 유니크 인덱스).
     conn.execute(f"""
@@ -3327,19 +3364,24 @@ _GUIDE_PAGES = [
         "지점은 /stock-closing에서 실사 수량을 입력하고 저장 또는 마감합니다.",
     ]),
     ("/stock-closing", "재고 마감", [
-        "하루의 QR 입·출고 스캔과 재고 수량을 비교해 실사 수량을 입력하는 화면입니다.",
-        "오차가 있는 품목만 실사 수량 입력이 필요합니다. '저장'은 임시저장, '마감'은 확정입니다.",
-        "마감 가능 기간은 해당 날짜와 익일입니다. 마감 후에는 수정할 수 없습니다.",
+        "당일 출고 제품을 낱개 단위로 실사해 시스템 재고와 비교하는 화면입니다 (신규 일마감 프로세스).",
+        "오차 = 실사 수량 − 유비플러스 재고. QR 쪽 오차는 'QR 수정', 유비플러스 쪽 오차는 재고 조정으로 처리합니다.",
+        "오차 발생 시 사유 입력이 필수입니다. '저장'은 마감 전까지 수정 가능, '마감' 후에는 수정할 수 없습니다.",
+        "마감 가능 기간은 해당 날짜와 익일입니다. 미제출·불일치 시 매일 10시에 자동 안내가 발송됩니다.",
         "표 위 ⚙️ 버튼에서 칸 숨기기·너비·글자 크기를 조정할 수 있습니다.",
+        "📕 상단 '공식 가이드 PDF'에서 운영기획팀 배포 매뉴얼(캡처 포함)을 확인할 수 있습니다.",
     ]),
     ("/closing/cash-book", "현금 장부", [
         "지점별 현금 수입·지출을 기록하고 마감하는 장부입니다 (마스터 전용).",
         "매출 마감의 결제 대사와 함께 사용합니다.",
     ]),
     ("/closing", "매출 마감", [
-        "하루 매출을 결제수단별로 정리하고 지점별로 마감하는 화면입니다.",
-        "결제 대사 오차가 있으면 표시되니 확인 후 마감하세요. 마감 후 수정이 제한됩니다.",
-        "지점은 자기 지점 데이터만, 마스터는 전체 지점을 조회합니다.",
+        "하루 매출을 결제수단별로 정리하고 지점별로 마감하는 화면입니다 (신규 일마감 프로세스).",
+        "영수증 촬영·업로드 → 단말기 영수증 건수·금액 입력 → 현금 시재 입력 순서로 진행합니다.",
+        "결제 대사 오차가 있으면 불일치 행에 사유를 반드시 기재해야 마감 저장이 됩니다.",
+        "현금 매출은 유비플러스에서 자동 집계되고, 기타입금·시재 사용 내역은 직접 입력합니다.",
+        "지점은 자기 지점 데이터만, 마스터는 전체 지점을 조회합니다. 미제출·불일치 시 매일 10시 자동 안내가 발송됩니다.",
+        "📕 상단 '공식 가이드 PDF'에서 운영기획팀 배포 매뉴얼(불일치 사유 예시 포함)을 확인할 수 있습니다.",
     ]),
     ("/daily-stocktake", "일일 재고 실사", [
         "매일 정해진 품목의 실사 수량을 기록하는 화면입니다.",
@@ -25752,6 +25794,8 @@ def _closing_guide_bar(user: dict, page: str) -> str:
         '<span style="font-size:13px;color:#555;">📄 마감 가이드</span>'
         '<a class="btn" href="/closing-guide/view?page=' + _esc(page) + '" target="_blank" '
         'style="text-decoration:none;display:inline-block;background:#1E2761;">가이드 보기</a>'
+        '<a class="btn" href="/closing-guide/official" target="_blank" '
+        'style="text-decoration:none;display:inline-block;background:#7C3AED;">📕 공식 가이드 PDF</a>'
     )
     if user and user.get("role") == "master":
         h += (
@@ -27882,6 +27926,19 @@ async def closing_guide_view(page: str = "closing", session_token: str = Cookie(
     return HTMLResponse(content=render_page("".join(h), user, ""))
 
 
+@app.get("/closing-guide/official")
+async def closing_guide_official(session_token: str = Cookie(default=None)):
+    """운영기획팀 공식 일마감 프로세스 가이드 PDF (repo 번들, 로그인 필요)."""
+    from fastapi.responses import FileResponse, Response
+    user = get_session(session_token)
+    if not user:
+        return Response(status_code=401)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "static", "guides", "closing-process-261109.pdf")
+    return FileResponse(path, media_type="application/pdf",
+                        filename="(운영기획팀) 일마감 프로세스 변경안 및 가이드_261109.pdf")
+
+
 @app.get("/closing-guide/file")
 async def closing_guide_file(id: int = 0, session_token: str = Cookie(default=None)):
     """가이드 파일을 로그인 확인 후 내려 준다(비공개 버킷 프록시)."""
@@ -29833,6 +29890,184 @@ async def cron_upload_product_master(request: Request):
     if text is None:
         return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
     result = _process_product_master_csv_text(text)
+    return JSONResponse(content=result)
+
+
+_VENDOR_MASTER_HEADER_ALIASES = {
+    "idx": ["idx", "ubiplus_idx"],
+    "group_idx": ["group_idx"],
+    "group_name": ["group_name", "grp"],
+    "group_level": ["group_level", "level"],
+    "group_sequence": ["group_sequence", "sequence"],
+    "name": ["name", "vendor_name"],
+    "code": ["code"],
+    "type_idx": ["type_idx"],
+    "type_name": ["type_name"],
+    "location_idx": ["location_idx"],
+    "location_name": ["location_name", "loc"],
+    "ceo": ["ceo"],
+    "biz_number": ["biz_number"],
+    "biz_conditions": ["biz_conditions"],
+    "biz_type": ["biz_type"],
+    "charge": ["charge"],
+    "tel": ["tel"],
+    "fax": ["fax"],
+    "hp": ["hp"],
+    "email": ["email"],
+    "zip_code": ["zip_code"],
+    "address": ["address"],
+    "memo": ["memo"],
+    "insert_date": ["insert_date", "source_insert_date"],
+    "update_date": ["update_date", "source_update_date"],
+    "insert_user": ["insert_user"],
+    "update_user": ["update_user"],
+}
+
+
+def _vm_i(v):
+    try:
+        s = str(v or "").strip()
+        return int(float(s)) if s else None
+    except Exception:
+        return None
+
+
+def _vm_s(v):
+    s = str(v or "").strip()
+    return s or None
+
+
+def _process_vendor_master_csv_text(text: str):
+    """유비플러스 구매처(Tb_Company) CSV를 vendor_master에 upsert.
+    - ubiplus_idx 우선 매칭, 없으면 vendor_name으로 기존 행을 찾아 갱신(수동 등록 거래처와 병합).
+    - CSV에 없는 기존 거래처는 삭제하지 않음 (수동 등록분 보존).
+    """
+    import csv
+    import io as io_module
+    try:
+        reader = csv.DictReader(io_module.StringIO(text))
+        fields = reader.fieldnames or []
+        norm = {str(f).strip().lower(): f for f in fields}
+        col = {}
+        for key, aliases in _VENDOR_MASTER_HEADER_ALIASES.items():
+            for a in aliases:
+                if a.lower() in norm:
+                    col[key] = norm[a.lower()]
+                    break
+        for req in ("idx", "name"):
+            if req not in col:
+                return {"success": 0, "skipped": 0,
+                        "errors": [f"필수 컬럼을 찾을 수 없습니다: {req} (헤더: {fields[:10]})"]}
+
+        now = datetime.now().isoformat()
+        conn = get_conn()
+        try:
+            existing = conn.execute(
+                "SELECT id, vendor_name, ubiplus_idx FROM vendor_master").fetchall()
+            by_idx = {}
+            by_name = {}
+            for r in existing:
+                rid = r["id"] if isinstance(r, dict) else r[0]
+                vname = r["vendor_name"] if isinstance(r, dict) else r[1]
+                uidx = r["ubiplus_idx"] if isinstance(r, dict) else r[2]
+                if uidx is not None:
+                    by_idx[int(uidx)] = rid
+                if vname:
+                    by_name[str(vname).strip()] = rid
+
+            success, skipped, errors = 0, 0, []
+            seen_idx = set()
+            for i, r in enumerate(reader):
+                try:
+                    uidx = _vm_i(r.get(col["idx"]))
+                    name = _vm_s(r.get(col["name"]))
+                    if not name:
+                        skipped += 1
+                        continue
+                    if uidx is not None:
+                        if uidx in seen_idx:
+                            skipped += 1
+                            continue
+                        seen_idx.add(uidx)
+
+                    def g(key):
+                        return _vm_s(r.get(col[key])) if key in col else None
+
+                    def gi(key):
+                        return _vm_i(r.get(col[key])) if key in col else None
+
+                    params = (
+                        uidx, gi("group_idx"), g("group_name"), gi("group_level"),
+                        gi("group_sequence"), g("code"), gi("type_idx"), g("type_name"),
+                        gi("location_idx"), g("location_name"), g("ceo"), g("biz_number"),
+                        g("biz_conditions"), g("biz_type"), g("charge"), g("tel"),
+                        g("fax"), g("hp"), g("email"), g("zip_code"), g("address"),
+                        g("memo"), g("insert_date"), g("update_date"),
+                        g("insert_user"), g("update_user"), now,
+                    )
+                    rid = by_idx.get(uidx) if uidx is not None else None
+                    if rid is None:
+                        rid = by_name.get(name)
+                    if rid is not None:
+                        conn.execute("""
+                            UPDATE vendor_master SET
+                                vendor_name=?, ubiplus_idx=?, group_idx=?, group_name=?,
+                                group_level=?, group_sequence=?, code=?, type_idx=?, type_name=?,
+                                location_idx=?, location_name=?, ceo=?, biz_number=?,
+                                biz_conditions=?, biz_type=?, charge=?, tel=?, fax=?, hp=?,
+                                email=?, zip_code=?, address=?, memo=?, source_insert_date=?,
+                                source_update_date=?, insert_user=?, update_user=?, synced_at=?
+                            WHERE id=?
+                        """, (name,) + params + (rid,))
+                    else:
+                        conn.execute("""
+                            INSERT INTO vendor_master
+                                (vendor_name, ubiplus_idx, group_idx, group_name,
+                                 group_level, group_sequence, code, type_idx, type_name,
+                                 location_idx, location_name, ceo, biz_number,
+                                 biz_conditions, biz_type, charge, tel, fax, hp,
+                                 email, zip_code, address, memo, source_insert_date,
+                                 source_update_date, insert_user, update_user, synced_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (name,) + params)
+                    success += 1
+                except Exception as e:
+                    errors.append(f"행 {i}: {str(e)[:80]}")
+                    skipped += 1
+
+            try:
+                conn.execute(
+                    "INSERT INTO system_settings (key, value, updated_at) VALUES ('vendor_master_synced_at', ?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (now, now))
+            except Exception:
+                pass
+            conn.commit()
+            return {"success": success, "skipped": skipped,
+                    "errors": errors[:10], "synced_at": now}
+        finally:
+            conn.close()
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("sync-vendor-master", err_msg)
+        return {"success": 0, "skipped": 0, "errors": [err_msg]}
+
+
+@app.post("/api/cron/upload-vendor-master")
+async def cron_upload_vendor_master(request: Request):
+    """PC 스크립트가 생성한 구매처(거래처) CSV를 직접 POST로 수신."""
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-vendor-master"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+
+    raw = await request.body()
+    text = _decode_csv_bytes(raw)
+    if text is None:
+        return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
+    result = _process_vendor_master_csv_text(text)
     return JSONResponse(content=result)
 
 
@@ -32904,6 +33139,7 @@ CRON_MANAGE_JOBS = [
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
     ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존)", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
+    ("sync-vendor-master", "거래처마스터 수신", "유비플러스 구매처(Tb_Company) 전체 필드 → vendor_master (PC가 POST 업로드)", "매일 10:30", "외부 데이터 수신", "sync-vendor-master", False),
     # ── 알림/리마인더 ──
     ("stock-closing-reminder", "재고 마감 리마인더", "전일 재고 마감 미제출 지점 자동 발송", "매일 10:00", "알림/리마인더", "stock-closing-reminder", False),
     ("closing-reminder", "매출 마감 리마인더", "전일 매출 마감 미제출·불일치 지점 자동 발송", "매일 10:00", "알림/리마인더", "closing-reminder", False),
@@ -32976,6 +33212,8 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             "SELECT MAX(created_at) AS t FROM purchase_records")
         pm_sync = _cron_q(conn,
             "SELECT value AS t FROM system_settings WHERE key='product_master_synced_at'")
+        vm_sync = _cron_q(conn,
+            "SELECT value AS t FROM system_settings WHERE key='vendor_master_synced_at'")
     finally:
         conn.close()
 
@@ -33043,6 +33281,10 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             t = pm_sync["t"] if pm_sync else None
             recent_html = _ago_badge(t)
             status_html = _ago_badge(t)
+        elif path == "sync-vendor-master":
+            t = vm_sync["t"] if vm_sync else None
+            recent_html = _ago_badge(t)
+            status_html = _ago_badge(t)
         else:
             recent_html = '<span style="color:#888;">—</span>'
             status_html = '<span style="color:#888;">실패만 기록됨</span>'
@@ -33097,6 +33339,7 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         ("sync-raw-inventory", "재고현황", "CSV 파일 전체 주소"),
         ("sync-purchase-records", "구매내역", "CSV 파일 전체 주소"),
         ("sync-product-master", "상품마스터", "PC 스크립트가 POST /api/cron/upload-product-master 로 직접 업로드 (이 주소는 URL pull 방식 사용 시에만 필요)"),
+        ("sync-vendor-master", "거래처마스터", "PC 스크립트가 POST /api/cron/upload-vendor-master 로 직접 업로드 (pull 방식 없음)"),
     ]:
         custom = _cron_source_custom(job)
         effective = _cron_source_url(job)
