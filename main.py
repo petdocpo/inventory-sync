@@ -32747,7 +32747,7 @@ CRON_MANAGE_JOBS = [
     ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분)", "매일", "외부 데이터 수신", "sync-sales-records", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
-    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 CSV → product_master (수동 설정값 보존)", "매일 1회", "외부 데이터 수신", "sync-product-master", True),
+    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존)", "매일 1회", "외부 데이터 수신", "sync-product-master", True),
     # ── 알림/리마인더 ──
     ("stock-closing-reminder", "재고 마감 리마인더", "전일 재고 마감 미제출 지점 자동 발송", "매일 10:00", "알림/리마인더", "stock-closing-reminder", False),
     ("closing-reminder", "매출 마감 리마인더", "전일 매출 마감 미제출·불일치 지점 자동 발송", "매일 10:00", "알림/리마인더", "closing-reminder", False),
@@ -32940,7 +32940,7 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         ("sync-sales-records", "판매내역", "S3 폴더 주소 — 파일명이 뒤에 자동으로 붙습니다 (끝에 / 포함)"),
         ("sync-raw-inventory", "재고현황", "CSV 파일 전체 주소"),
         ("sync-purchase-records", "구매내역", "CSV 파일 전체 주소"),
-        ("sync-product-master", "상품마스터", "CSV 파일 전체 주소"),
+        ("sync-product-master", "상품마스터", "PC 스크립트가 POST /api/cron/upload-product-master 로 직접 업로드 (이 주소는 URL pull 방식 사용 시에만 필요)"),
     ]:
         custom = _cron_source_custom(job)
         effective = _cron_source_url(job)
