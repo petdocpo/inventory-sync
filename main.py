@@ -29572,8 +29572,8 @@ def _process_product_master_csv_text(text: str):
                     INSERT INTO product_master
                         (branch_name, item_name, item_code, purchase_price, sale_price,
                          supplier, tax_setting, lead_time_days, unit,
-                         category, product_type, order_excluded, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         product_type, order_excluded, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (branch_name, item_code) DO UPDATE SET
                         item_name=excluded.item_name,
                         purchase_price=excluded.purchase_price,
@@ -29582,7 +29582,6 @@ def _process_product_master_csv_text(text: str):
                         tax_setting=excluded.tax_setting,
                         lead_time_days=excluded.lead_time_days,
                         unit=excluded.unit,
-                        category=excluded.category,
                         product_type=excluded.product_type,
                         order_excluded=CASE WHEN ? THEN TRUE ELSE product_master.order_excluded END,
                         updated_at=excluded.updated_at
@@ -29592,7 +29591,6 @@ def _process_product_master_csv_text(text: str):
                       (str(r.get(col.get("tax", "")) or "").strip() or None),
                       _pm_i(r.get(col.get("leadtime", ""))),
                       (str(r.get(col.get("unit", "")) or "").strip() or None),
-                      (str(r.get(col.get("grp", "")) or "").strip() or None),
                       (str(r.get(col.get("ptype", "")) or "").strip() or None),
                       hidden, now,
                       hidden))
