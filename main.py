@@ -29553,6 +29553,17 @@ def _process_product_master_csv_text(text: str):
         seen = set()
         upserted_keys = set()
         success, skipped, errors = 0, 0, []
+        # 동기화가 자동으로 숨긴 (지점|품번) 키 추적 — 재등장 시 자동 복구용. 수동 숨김은 포함되지 않음.
+        auto_excluded = set()
+        try:
+            _ae = conn.execute(
+                "SELECT value FROM system_settings WHERE key='pm_sync_auto_excluded'").fetchone()
+            if _ae:
+                auto_excluded = set(json.loads(_ae["value"] if isinstance(_ae, dict) else _ae[0]))
+        except Exception:
+            auto_excluded = set()
+        auto_excluded_dirty = False
+        reappear = []
         for i, r in enumerate(records):
             try:
                 branch_name = str(r.get(col["loc"]) or "").strip()
@@ -29594,6 +29605,12 @@ def _process_product_master_csv_text(text: str):
                       (str(r.get(col.get("ptype", "")) or "").strip() or None),
                       hidden, now,
                       hidden))
+                _ak = f"{branch_name}|{item_code}"
+                if hidden:
+                    if _ak not in auto_excluded:
+                        auto_excluded.add(_ak); auto_excluded_dirty = True
+                elif _ak in auto_excluded:
+                    reappear.append((branch_name, item_code, _ak))
                 success += 1
             except Exception as e:
                 errors.append(f"행 {i}: {str(e)[:80]}")
@@ -29622,11 +29639,33 @@ def _process_product_master_csv_text(text: str):
                         "WHERE branch_name=? AND item_code=? AND COALESCE(order_excluded,FALSE) IS NOT TRUE",
                         (now, b, c))
                     try:
-                        deactivated += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                        rc = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
                     except Exception:
-                        deactivated += 1
+                        rc = 1
+                    deactivated += rc
+                    if rc:
+                        _ak = f"{b}|{c}"
+                        if _ak not in auto_excluded:
+                            auto_excluded.add(_ak); auto_excluded_dirty = True
         except Exception as e:
             errors.append(f"비활성화 처리 실패: {str(e)[:80]}")
+
+        # 자동 숨김이었던 상품이 스냅샷에 다시 나타나면 order_excluded 자동 해제
+        # (파일에 실제로 존재하는 행만 대상이므로 부분 스냅샷 가드와 무관하게 실행)
+        restored = 0
+        try:
+            for b, c, _ak in reappear:
+                cur = conn.execute(
+                    "UPDATE product_master SET order_excluded=FALSE, updated_at=? "
+                    "WHERE branch_name=? AND item_code=? AND COALESCE(order_excluded,FALSE) IS TRUE",
+                    (now, b, c))
+                try:
+                    restored += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                except Exception:
+                    pass
+                auto_excluded.discard(_ak); auto_excluded_dirty = True
+        except Exception as e:
+            errors.append(f"자동 복구 처리 실패: {str(e)[:80]}")
 
         try:
             conn.execute(
@@ -29635,11 +29674,19 @@ def _process_product_master_csv_text(text: str):
                 (now, now))
         except Exception:
             pass
+        if auto_excluded_dirty:
+            try:
+                conn.execute(
+                    "INSERT INTO system_settings (key, value, updated_at) VALUES ('pm_sync_auto_excluded', ?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (json.dumps(sorted(auto_excluded), ensure_ascii=False), now))
+            except Exception:
+                pass
         conn.commit()
         conn.close()
 
         return {"success": success, "skipped": skipped, "deactivated": deactivated,
-                "deactivation_skipped": deactivation_skipped,
+                "restored": restored, "deactivation_skipped": deactivation_skipped,
                 "errors": errors[:10], "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
