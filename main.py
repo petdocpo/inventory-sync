@@ -20800,7 +20800,7 @@ async def purchase_order_product_settings_page(
         <label style="display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;"><input type="checkbox" name="show_hidden" value="1" {'checked' if show_hidden else ''} onchange="this.form.submit()"> 숨김 상품도 보기</label>
         <button class="btn" type="submit">검색</button>
         <a href="/master/purchase-order/product-settings" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">초기화</a>
-        <a href="/master/purchase-order/new-product-guide" style="padding:10px 14px;background:#F0FDF4;border:1px solid #86EFAC;border-radius:8px;font-size:13px;text-decoration:none;color:#166534;">🆕 신규 상품 체크리스트</a>
+        <a href="/master/purchase-order/new-product-guide" style="padding:10px 14px;background:#16A34A;color:#fff;border-radius:8px;font-size:13px;text-decoration:none;font-weight:bold;">🆕 신규 상품 체크리스트</a>
         <a href="/master/purchase-order/settings-guide" style="padding:10px 14px;background:#EFF6FF;border:1px solid #93C5FD;border-radius:8px;font-size:13px;text-decoration:none;color:#1E40AF;">📖 설정 설명</a>
       </form>
       <p style="font-size:13px;color:#888;margin-bottom:12px;">{len(rows)}건 (최대 300건까지 표시)</p>
