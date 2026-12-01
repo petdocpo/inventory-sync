@@ -20178,9 +20178,10 @@ async def _compute_purchase_order_candidates() -> dict:
 
     conn = get_conn()
 
-    # ── 1) 안전재고 전체 조회 (지점x상품 기준, 발주 대상 후보의 베이스) ──
+    # ── 1) 안전재고 전체 조회 (지점x상품 기준, 발주 대상 후보의 베이스)
+    #    수동값(qty)은 신규·프로모션용 보조 — 자동 계산값이 메인이라 qty=0 행도 후보에 포함한다.
     safety_rows = conn.execute(
-        "SELECT branch_name, item_name, item_code, qty, moq FROM safety_stock WHERE qty > 0"
+        "SELECT branch_name, item_name, item_code, qty, moq FROM safety_stock"
     ).fetchall()
 
     if not safety_rows:
@@ -31811,7 +31812,7 @@ def _compute_safety_recommendations(start_date: str, end_date: str, factor: floa
     conn = get_conn()
     try:
         safety_rows = conn.execute(
-            "SELECT id, branch_name, item_name, item_code, qty FROM safety_stock WHERE branch_name <> '본사'"
+            "SELECT id, branch_name, item_name, item_code, qty, manual_qty_prev FROM safety_stock WHERE branch_name <> '본사'"
         ).fetchall()
         pm_rows = conn.execute(
             "SELECT item_code, MAX(item_name) AS item_name, MIN(NULLIF(lead_time_days, 0)) AS lead_time_days, "
@@ -31833,7 +31834,7 @@ def _compute_safety_recommendations(start_date: str, end_date: str, factor: floa
     sold_map = {(r["branch_name"], r["item_code"]): int(r["sold"] or 0) for r in sales_rows}
     branches = {r["branch_name"] for r in safety_rows}
 
-    def _make_row(row_id, branch, name, code, cur, sold):
+    def _make_row(row_id, branch, name, code, cur, sold, prev=None):
         p = pm.get(code)
         lead = int(p["lead_time_days"]) if p and p["lead_time_days"] else 0
         moq = int(p["moq"]) if p and p["moq"] else 1
@@ -31870,6 +31871,7 @@ def _compute_safety_recommendations(start_date: str, end_date: str, factor: floa
             "id": row_id, "branch_name": branch, "item_name": name, "item_code": code,
             "lead_time": lead, "moq": moq, "sold": sold, "avg_daily": avg, "current": cur,
             "min_used": min_used, "min_custom": item_min is not None,
+            "manual_prev": prev,
             "recommended": rec, "order_qty": order_qty,
             "diff": (rec - cur) if rec is not None else None, "status": status,
         }
@@ -31884,7 +31886,7 @@ def _compute_safety_recommendations(start_date: str, end_date: str, factor: floa
         sold = sold_map.get((branch, code), 0)
         if cur <= 0 and sold <= 0:
             continue
-        out.append(_make_row(r["id"], branch, r["item_name"], code, cur, sold))
+        out.append(_make_row(r["id"], branch, r["item_name"], code, cur, sold, r["manual_qty_prev"]))
 
     # 판매는 있는데 안전재고 행 자체가 없는 조합(신규 후보)
     for (branch, code), sold in sold_map.items():
@@ -32159,6 +32161,7 @@ async def safety_stock_compare_page(
             f'<td class="sc-num">{r["moq"]}</td>'
             f'<td class="sc-num">{min_txt}</td>'
             f'<td class="sc-num">{r["current"]}</td>'
+            f'<td class="sc-num">{r["manual_prev"] if r["manual_prev"] is not None else "-"}</td>'
             f'<td class="sc-num"><b>{rec_txt}</b></td>'
             f'<td class="sc-num">{ord_txt}</td>'
             f'<td class="sc-num {diff_cls}">{diff_txt}</td>'
@@ -32166,7 +32169,7 @@ async def safety_stock_compare_page(
             "</tr>"
         )
     if not body:
-        body = '<tr><td colspan="14" style="text-align:center;padding:20px;color:#888;">조건에 맞는 항목이 없습니다.</td></tr>'
+        body = '<tr><td colspan="15" style="text-align:center;padding:20px;color:#888;">조건에 맞는 항목이 없습니다.</td></tr>'
 
     chips = "".join(f'<div>{_esc(s)} <b>{counts.get(s, 0)}</b></div>' for s in SAFETY_COMPARE_STATUSES)
 
@@ -32231,7 +32234,7 @@ async def safety_stock_compare_page(
         <table class="sc-table">
           <thead><tr>
             <th>선택</th><th>지점</th><th>상품명</th><th>품번</th><th class="sc-num">리드타임</th><th class="sc-num">기간 판매</th>
-            <th class="sc-num">일평균</th><th class="sc-num">MOQ</th><th class="sc-num">최소</th><th class="sc-num">현재</th><th class="sc-num">추천</th><th class="sc-num">발주 시 수량</th><th class="sc-num">증감</th><th>상태</th>
+            <th class="sc-num">일평균</th><th class="sc-num">MOQ</th><th class="sc-num">최소</th><th class="sc-num">현재</th><th class="sc-num" title="수동값 0 전환 전 등록돼 있던 안전재고">기존 수동</th><th class="sc-num">추천</th><th class="sc-num">발주 시 수량</th><th class="sc-num">증감</th><th>상태</th>
           </tr></thead>
           <tbody>{body}</tbody>
         </table>
@@ -32430,7 +32433,7 @@ async def safety_stock_compare_export(
     ws = wb.active
     ws.title = "비교"
     headers = ["지점", "상품명", "품번", "리드타임", "기간 판매", "일평균", "MOQ", "최소값", "최소값 구분",
-               "현재", "추천", "발주 시 수량", "증감", "상태"]
+               "현재", "기존 수동", "추천", "발주 시 수량", "증감", "상태"]
     ws.append(headers)
     for c in ws[1]:
         c.fill = head_fill
@@ -32444,12 +32447,12 @@ async def safety_stock_compare_export(
         ws.append([
             _txt(r["branch_name"]), _txt(r["item_name"]), _txt(r["item_code"]),
             r["lead_time"] or None, r["sold"], round(r["avg_daily"], 4), r["moq"],
-            min_val, min_kind, r["current"], r["recommended"], r["order_qty"], r["diff"], r["status"],
+            min_val, min_kind, r["current"], r["manual_prev"], r["recommended"], r["order_qty"], r["diff"], r["status"],
         ])
     for row in ws.iter_rows(min_row=2, min_col=6, max_col=6):
         for c in row:
             c.number_format = "0.00"
-    widths = [14, 36, 16, 10, 10, 10, 8, 8, 12, 8, 8, 12, 8, 16]
+    widths = [14, 36, 16, 10, 10, 10, 8, 8, 12, 8, 10, 8, 12, 8, 16]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = "A2"
