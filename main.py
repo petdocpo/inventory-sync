@@ -2547,6 +2547,28 @@ def init_db():
             UNIQUE(alias_name, supplier, item_code)
         )
     """)
+
+    # 판매내역 품명→품번 별칭 — 품번 없이 들어오는 프로모션/약어 품명을 정규 품번에 연결
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS sales_item_alias (
+            {pk},
+            alias_name TEXT NOT NULL UNIQUE,
+            item_code TEXT NOT NULL,
+            item_name TEXT NOT NULL DEFAULT '',
+            created_at TEXT,
+            updated_at TEXT
+        )
+    """)
+    _alias_now = datetime.now().isoformat()
+    for _alias, _code, _name in (
+        ("[프로모션]고객센터_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자"),
+        ("[프로모션]광주_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자"),
+    ):
+        conn.execute(
+            "INSERT INTO sales_item_alias (alias_name, item_code, item_name, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(alias_name) DO NOTHING",
+            (_alias, _code, _name, _alias_now, _alias_now)
+        )
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS statement_uploads (
             {pk},
@@ -20248,7 +20270,7 @@ async def _compute_purchase_order_candidates() -> dict:
 
     # ── 4) product_master에서 item_code별 대표 1행 (리드타임/MOQ/소모품여부/전체미발주 - 상품별 공통값) ──
     pm_rows = conn.execute(
-        "SELECT DISTINCT ON (item_code) item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category "
+        "SELECT DISTINCT ON (item_code) id, item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category "
         "FROM product_master WHERE item_code IS NOT NULL AND item_code != '' "
         "ORDER BY item_code, id"
     ).fetchall()
@@ -20313,6 +20335,7 @@ async def _compute_purchase_order_candidates() -> dict:
     monthly = []
     pending_report = []
     auto_detail = []  # 지점x품번별 실효 안전재고 내역 — 포포즈 안전재고 화면 표시용
+    excluded_with_sales = {}  # 숨김(order_excluded)이지만 최근 판매 실적 있는 품번 — 발주서 생성 전 검토용
 
     PENDING_STATUSES = {"접수", "승인"}
 
@@ -20330,6 +20353,17 @@ async def _compute_purchase_order_candidates() -> dict:
 
         # 1. 전체 미발주 제외
         if pm and pm["order_excluded"]:
+            # 숨김이지만 판매 실적이 있으면 생성 전 검토 목록에 수집
+            _st = auto_stats.get((branch_name, item_code))
+            if _st and _st["sale_days"] >= AUTO_SAFETY_MIN_SALE_DAYS:
+                _ek = item_code or item_name
+                _e = excluded_with_sales.setdefault(_ek, {
+                    "item_code": item_code, "item_name": item_name,
+                    "supplier": (pm["supplier"] or "") if pm else "",
+                    "branches": set(), "sale_days": 0, "avg": 0.0})
+                _e["branches"].add(branch_name)
+                _e["sale_days"] = max(_e["sale_days"], _st["sale_days"])
+                _e["avg"] += _st["avg"]
             auto_detail.append({
                 "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
                 "manual_qty": int(safety_qty or 0), "auto_qty": 0,
@@ -20434,11 +20468,17 @@ async def _compute_purchase_order_candidates() -> dict:
         else:
             weekly.append(candidate)
 
+    excluded_review = sorted(
+        ({**e, "branches": sorted(e["branches"]), "branch_cnt": len(e["branches"])}
+         for e in excluded_with_sales.values()),
+        key=lambda x: (-x["sale_days"], x["item_name"] or ""))
+
     return {
         "weekly": weekly,
         "monthly": monthly,
         "pending_report": pending_report,
-        "auto_detail": auto_detail
+        "auto_detail": auto_detail,
+        "excluded_with_sales": excluded_review,
     }
 
 
@@ -20453,6 +20493,7 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
     weekly = result.get("weekly", [])
     monthly = result.get("monthly", [])
     pending_report = result.get("pending_report", [])
+    excluded_review = result.get("excluded_with_sales", [])
     message = result.get("message")
 
     def render_rows(items):
@@ -20486,6 +20527,24 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
             </tr>
             """
         return rows
+
+    excluded_rows_html = ""
+    if excluded_review:
+        for e in excluded_review:
+            branch_list = ", ".join(e["branches"])
+            excluded_rows_html += f"""
+            <tr>
+              <td>{e['item_code']}</td>
+              <td>{e['item_name']}</td>
+              <td style="font-size:11px;color:#888;">{e['supplier'] or '-'}</td>
+              <td style="font-size:11px;">{e['branch_cnt']}개 지점<br><span style="color:#aaa;">{branch_list}</span></td>
+              <td style="text-align:right;">{e['sale_days']}일</td>
+              <td style="text-align:right;">{e['avg']:.1f}</td>
+              <td><button class="btn" style="font-size:11px;padding:4px 8px;background:#22C55E;" onclick="unhidePoItem('{e['item_code']}')">숨김 해제</button></td>
+            </tr>
+            """
+    else:
+        excluded_rows_html = '<tr><td colspan="7" style="text-align:center;padding:20px;color:#888;">판매 실적이 있는 숨김 상품이 없습니다.</td></tr>'
 
     message_html = ""
     if message:
@@ -20527,7 +20586,25 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
       </thead><tbody>
         {render_pending_rows(pending_report)}
       </tbody></table></div>
+
+      <h2>⚠️ 숨김 상품 중 판매 실적 있음 <span class="count-badge">{len(excluded_review)}건</span></h2>
+      <p style="font-size:12px;color:#888;margin:0 0 8px;">상품 설정에서 '숨김(미발주)' 처리됐지만 최근 56일간 판매 실적이 있는 품번입니다. 계속 숨김 유지가 원칙이며, 발주가 필요하면 '숨김 해제'를 누르세요. (안전재고 등록이 없는 품번은 해제해도 바로 발주되지 않습니다)</p>
+      <div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:820px;"><colgroup><col style="width:110px"><col style="width:240px"><col style="width:90px"><col style="width:180px"><col style="width:70px"><col style="width:70px"><col style="width:90px"></colgroup><thead>
+        <tr><th>품번</th><th>품명</th><th>거래처</th><th>판매 지점</th><th>판매일수</th><th>일평균</th><th></th></tr>
+      </thead><tbody>
+        {excluded_rows_html}
+      </tbody></table></div>
     </div>
+    <script>
+      async function unhidePoItem(itemCode) {{
+        if (!confirm('이 품번의 숨김을 해제하시겠습니까? (모든 지점의 해당 품번에 적용되며, 다음 발주 계산부터 발주 대상이 됩니다)')) return;
+        const res = await fetch('/master/purchase-order/product-master/unhide-item', {{
+          method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ item_code: itemCode }})
+        }});
+        if (res.ok) {{ location.reload(); }} else {{ alert('처리 실패'); }}
+      }}
+    </script>
     """
     return HTMLResponse(content=render_page(content, user, "master"))
 
@@ -22258,6 +22335,30 @@ async def purchase_order_product_master_hide(request: Request, session_token: st
     conn.commit()
     conn.close()
     return JSONResponse(content={"status": "ok"})
+
+
+@app.post("/master/purchase-order/product-master/unhide-item")
+async def purchase_order_product_master_unhide_item(request: Request, session_token: str = Cookie(default=None)):
+    """품번 단위 숨김 해제 — 해당 item_code의 모든 product_master 행에 적용 (발주서 생성 전 검토용)."""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+
+    data = await request.json()
+    item_code = (data.get("item_code") or "").strip()
+    if not item_code:
+        return JSONResponse(status_code=400, content={"detail": "품번이 지정되지 않았습니다."})
+
+    now = datetime.now().isoformat()
+    conn = get_conn()
+    cur = conn.execute(
+        "UPDATE product_master SET order_excluded=FALSE, order_excluded_auto=0, updated_at=? WHERE item_code=?",
+        (now, item_code)
+    )
+    conn.commit()
+    n = cur.rowcount
+    conn.close()
+    return JSONResponse(content={"status": "ok", "updated": n})
 
 
 @app.post("/master/purchase-order/vendor-rule/save")
@@ -24455,17 +24556,36 @@ def _parse_sales_csv(raw: bytes):
     return rows, skipped
 
 
+def _sales_alias_map() -> dict:
+    """판매 품명→품번 별칭 맵 (sales_item_alias). 조회 실패 시 빈 맵."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT alias_name, item_code FROM sales_item_alias").fetchall()
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+    return {r["alias_name"]: r["item_code"] for r in rows}
+
+
 def _split_sales_rows(rows: list):
-    """품번 없는 행을 걸러낸다.
+    """품번 없는 행을 걸러낸다. sales_item_alias에 등록된 품명이면 품번을 부여해 유지한다.
     반환: (kept_rows, excluded)  excluded = {(sale_date, item_name): [행수, 수량합]}
     SALES_DROP_NO_CODE가 False면 아무것도 거르지 않는다.
     """
     if not SALES_DROP_NO_CODE:
         return rows, {}
+    alias_map = _sales_alias_map()
     kept = []
     excluded = {}
     for r in rows:
-        if r[5]:
+        code = r[5]
+        if not code:
+            alias_code = alias_map.get(r[4])
+            if alias_code:
+                kept.append(r[:5] + (alias_code,) + r[6:])
+                continue
+        if code:
             kept.append(r)
         else:
             agg = excluded.setdefault((r[0], r[4]), [0, 0])
