@@ -2549,25 +2549,33 @@ def init_db():
     """)
 
     # 판매내역 품명→품번 별칭 — 품번 없이 들어오는 프로모션/약어 품명을 정규 품번에 연결
+    # TODO(임시): match_keyword='키링액자'는 사용자가 "키링액자" 키워드로 전부 묶어달라고 한 임시 조치.
+    #   실제 상품 구성이 정리되면 사용자가 분리 기준을 알려줄 예정 — 그때 개별 alias_name 행으로 분리할 것.
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS sales_item_alias (
             {pk},
             alias_name TEXT NOT NULL UNIQUE,
             item_code TEXT NOT NULL,
             item_name TEXT NOT NULL DEFAULT '',
+            match_keyword TEXT,
             created_at TEXT,
             updated_at TEXT
         )
     """)
+    try:
+        conn.execute("ALTER TABLE sales_item_alias ADD COLUMN match_keyword TEXT")
+    except Exception:
+        pass
     _alias_now = datetime.now().isoformat()
-    for _alias, _code, _name in (
-        ("[프로모션]고객센터_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자"),
-        ("[프로모션]광주_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자"),
+    for _alias, _code, _name, _kw in (
+        ("[프로모션]고객센터_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자", None),
+        ("[프로모션]광주_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자", None),
+        ("키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자", "키링액자"),
     ):
         conn.execute(
-            "INSERT INTO sales_item_alias (alias_name, item_code, item_name, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(alias_name) DO NOTHING",
-            (_alias, _code, _name, _alias_now, _alias_now)
+            "INSERT INTO sales_item_alias (alias_name, item_code, item_name, match_keyword, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(alias_name) DO NOTHING",
+            (_alias, _code, _name, _kw, _alias_now, _alias_now)
         )
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS statement_uploads (
@@ -20174,8 +20182,8 @@ AUTO_SAFETY_CYCLE_COVER = {"weekly": 14, "monthly": 30}  # 발주주기 커버 �
 AUTO_SAFETY_MONTHLY_MAX_DAYS = 35  # 월 발주 품목 자동값 상한 = 일평균 × 35일 (실제 도착 5~10일 고려, 최대 35일치 재고)
 
 # 발주 대상 장례용품 카테고리 — 이 카테고리 품목은 소모품 체크 없이도 발주 대상
-# ('기타'·미분류·시범판매는 소모품 체크된 것만 발주)
-FUNERAL_ORDER_CATEGORIES = {"유골함", "수의보", "수의", "스톤함", "관", "기억머문담", "요람"}
+# ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
+FUNERAL_ORDER_CATEGORIES = {"유골함", "수의보", "수의", "스톤함", "관", "기억머문담", "요람", "시범판매"}
 
 
 def _auto_safety_daily_stats(conn, window_days: int = AUTO_SAFETY_WINDOW_DAYS) -> dict:
@@ -24556,16 +24564,28 @@ def _parse_sales_csv(raw: bytes):
     return rows, skipped
 
 
-def _sales_alias_map() -> dict:
-    """판매 품명→품번 별칭 맵 (sales_item_alias). 조회 실패 시 빈 맵."""
+def _sales_alias_map():
+    """판매 품명→품번 별칭 맵 (sales_item_alias). 조회 실패 시 빈 결과.
+    반환: (exact_map {alias_name: item_code}, keyword_list [(정규화키워드, item_code)])
+    keyword는 공백 제거 후 부분일치 — 임시 '키링액자' 묶음용 (상단 TODO 참조).
+    """
     conn = get_conn()
     try:
-        rows = conn.execute("SELECT alias_name, item_code FROM sales_item_alias").fetchall()
+        rows = conn.execute(
+            "SELECT alias_name, item_code, match_keyword FROM sales_item_alias"
+        ).fetchall()
     except Exception:
-        return {}
+        return {}, []
     finally:
         conn.close()
-    return {r["alias_name"]: r["item_code"] for r in rows}
+    exact = {r["alias_name"]: r["item_code"] for r in rows}
+    keywords = []
+    for r in rows:
+        kw = (r["match_keyword"] or "").strip()
+        if kw:
+            keywords.append(("".join(kw.split()), r["item_code"]))
+    keywords.sort(key=lambda x: -len(x[0]))
+    return exact, keywords
 
 
 def _split_sales_rows(rows: list):
@@ -24575,13 +24595,19 @@ def _split_sales_rows(rows: list):
     """
     if not SALES_DROP_NO_CODE:
         return rows, {}
-    alias_map = _sales_alias_map()
+    alias_map, alias_keywords = _sales_alias_map()
     kept = []
     excluded = {}
     for r in rows:
         code = r[5]
         if not code:
             alias_code = alias_map.get(r[4])
+            if not alias_code:
+                norm_name = "".join(str(r[4]).split())
+                for kw, kw_code in alias_keywords:
+                    if kw in norm_name:
+                        alias_code = kw_code
+                        break
             if alias_code:
                 kept.append(r[:5] + (alias_code,) + r[6:])
                 continue
