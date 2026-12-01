@@ -2562,10 +2562,7 @@ def init_db():
             updated_at TEXT
         )
     """)
-    try:
-        conn.execute("ALTER TABLE sales_item_alias ADD COLUMN match_keyword TEXT")
-    except Exception:
-        pass
+    conn.execute("ALTER TABLE sales_item_alias ADD COLUMN IF NOT EXISTS match_keyword TEXT")
     _alias_now = datetime.now().isoformat()
     for _alias, _code, _name, _kw in (
         ("[프로모션]고객센터_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자", None),
