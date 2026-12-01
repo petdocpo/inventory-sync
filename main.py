@@ -3596,7 +3596,7 @@ _GUIDE_PAGES = [
         "오차 발생 시 사유 입력이 필수입니다. '저장'은 마감 전까지 수정 가능, '마감' 후에는 수정할 수 없습니다.",
         "마감 가능 기간은 해당 날짜와 익일입니다. 미제출·불일치 시 매일 10시에 자동 안내가 발송됩니다.",
         "표 위 ⚙️ 버튼에서 칸 숨기기·너비·글자 크기를 조정할 수 있습니다.",
-        "📕 상단 '공식 가이드 PDF'에서 운영기획팀 배포 매뉴얼(캡처 포함)을 확인할 수 있습니다.",
+        "📕 상단 '가이드 보기'에서 운영기획팀 배포 매뉴얼(캡처 포함)을 확인할 수 있습니다.",
     ]),
     ("/closing/cash-book", "현금 장부", [
         "지점별 현금 수입·지출을 기록하고 마감하는 장부입니다 (마스터 전용).",
@@ -3608,7 +3608,7 @@ _GUIDE_PAGES = [
         "결제 대사 오차가 있으면 불일치 행에 사유를 반드시 기재해야 마감 저장이 됩니다.",
         "현금 매출은 유비플러스에서 자동 집계되고, 기타입금·시재 사용 내역은 직접 입력합니다.",
         "지점은 자기 지점 데이터만, 마스터는 전체 지점을 조회합니다. 미제출·불일치 시 매일 10시 자동 안내가 발송됩니다.",
-        "📕 상단 '공식 가이드 PDF'에서 운영기획팀 배포 매뉴얼(불일치 사유 예시 포함)을 확인할 수 있습니다.",
+        "📕 상단 '가이드 보기'에서 운영기획팀 배포 매뉴얼(불일치 사유 예시 포함)을 확인할 수 있습니다.",
     ]),
     ("/daily-stocktake", "일일 재고 실사", [
         "매일 정해진 품목의 실사 수량을 기록하는 화면입니다.",
@@ -5409,15 +5409,18 @@ async def stock_closing_page(
                 )
             disc_html = (
                 '<div class="card" style="border:1px solid #FCA5A5;background:#FFF7ED;margin-bottom:16px;">'
-                '<h3 style="margin:0 0 4px 0;font-size:14px;">⚠️ 오차 내역</h3>'
-                '<p style="font-size:11px;color:#888;margin:0 0 8px 0;">'
+                '<details>'
+                '<summary style="cursor:pointer;font-size:14px;font-weight:bold;list-style:none;">'
+                '⚠️ 오차 내역 (' + str(len(disc_items)) + '건) '
+                '<span style="font-size:11px;font-weight:normal;color:#B45309;">— 시간 매칭 추정이라 정확도가 낮습니다. 클릭하면 펼쳐집니다</span></summary>'
+                '<p style="font-size:11px;color:#888;margin:8px 0;">'
                 '각 항목 아래에 당일 QR 출고 스캔과 유비플러스 출고를 시간순으로 나열했습니다. '
                 '빨간색은 시간 매칭이 안 된 건으로, 실제 원인과 다를 수 있는 추정입니다.</p>'
                 '<div class="table-scroll-wrap"><table data-colkey="sc-disc" data-colver="2026-11-20" style="table-layout:fixed;min-width:640px;"><colgroup><col style="width:90px"><col style="width:230px"><col style="width:130px"><col style="width:90px"><col style="width:100px"></colgroup><thead><tr>'
                 '<th style="width:10%">지점</th><th style="width:30%">상품명</th>'
                 '<th style="width:14%">' + _ups_label + '수량</th><th style="width:10%">실사수량</th>'
                 '<th style="width:9%">오차</th>'
-                '</tr></thead><tbody>' + disc_rows + '</tbody></table></div></div>'
+                '</tr></thead><tbody>' + disc_rows + '</tbody></table></div></details></div>'
             )
 
     buttons_html = ""
@@ -26181,7 +26184,9 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         '}'
         'var f=document.getElementById("cash-form");'
         'if(f){'
-        'f.addEventListener("submit",function(){cashSerialize();});'
+        'f.addEventListener("submit",function(){cashSerialize();'
+        'var sb=document.querySelector("button[form=\\"cash-form\\"]");'
+        'if(sb){sb.disabled=true;sb.textContent="저장 중…";}});'
         '}'
         # cash_actual 입력칸은 form 밖에 있어(form= 속성으로만 연결) 버블링이 form에 닿지 않음 — document에서 위임
         'document.addEventListener("input",function(e){'
@@ -26223,8 +26228,6 @@ def _closing_guide_bar(user: dict, page: str) -> str:
         '<span style="font-size:13px;color:#555;">📄 마감 가이드</span>'
         '<a class="btn" href="/closing-guide/view?page=' + _esc(page) + '" target="_blank" '
         'style="text-decoration:none;display:inline-block;background:#1E2761;">가이드 보기</a>'
-        '<a class="btn" href="/closing-guide/official" target="_blank" '
-        'style="text-decoration:none;display:inline-block;background:#7C3AED;">📕 공식 가이드 PDF</a>'
     )
     if user and user.get("role") == "master":
         h += (
@@ -26622,7 +26625,6 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
         _closer_top = bool(
             data and not (is_all and not branch_sel)
             and user["role"] != "master"
-            and data["receipts"].get(view_key) is not None
             and _closing_get_save(conn, view_key, date) is None
         )
 
@@ -28328,8 +28330,16 @@ async def closing_guide_view(page: str = "closing", session_token: str = Cookie(
     h = ['<h2 style="margin-bottom:8px;">📄 ' + _esc(page_label) + ' 가이드</h2>']
     h.append('<div style="margin-bottom:12px;"><a href="/' + page + '" class="btn" '
              'style="text-decoration:none;display:inline-block;background:#6B7280;">← ' + _esc(page_label) + '으로</a></div>')
+
+    # 공식 가이드 PDF — 항상 브라우저 내장 뷰어로 표시 (다운로드 아님)
+    h.append('<div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">'
+             '<div style="padding:8px 12px;font-size:12px;color:#666;border-bottom:1px solid #eee;">'
+             '📕 공식 가이드 — (운영기획팀) 일마감 프로세스 변경안 및 가이드</div>'
+             '<iframe src="/closing-guide/official" '
+             'style="width:100%;height:78vh;border:0;display:block;"></iframe></div>')
+
     if not row:
-        h.append('<div class="card">등록된 가이드가 없습니다.'
+        h.append('<div class="card">업로드된 추가 가이드는 없습니다.'
                  + (' (마스터 계정에서 파일을 업로드할 수 있습니다)' if user.get("role") == "master" else "")
                  + '</div>')
         if user.get("role") == "master":
@@ -28342,6 +28352,7 @@ async def closing_guide_view(page: str = "closing", session_token: str = Cookie(
     is_img = ctype.startswith("image/")
     meta = (_esc(row["original_name"] or "guide") + " · " + _esc(row["uploaded_by"] or "-")
             + " · " + _esc((row["uploaded_at"] or "")[:16]))
+    h.append('<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">📎 업로드된 가이드</div>')
     h.append('<div class="card" style="padding:12px 14px;margin-bottom:10px;font-size:12px;color:#666;">' + meta + '</div>')
     if is_pdf or is_img:
         h.append('<div class="card" style="padding:0;overflow:hidden;">'

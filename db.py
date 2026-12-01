@@ -62,8 +62,9 @@ def get_conn() -> ConnWrapper:
     else:
         db_path = os.getenv("QR_DB_PATH", "./data/qr_inventory.db")
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        raw = sqlite3.connect(db_path)
+        raw = sqlite3.connect(db_path, timeout=15)
         raw.row_factory = sqlite3.Row
+        raw.execute("PRAGMA busy_timeout=15000")
         return ConnWrapper(raw)
 
 
