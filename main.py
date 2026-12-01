@@ -20413,6 +20413,12 @@ async def _compute_purchase_order_candidates() -> dict:
                 auto_qty = min(auto_qty, int(safety_qty) * AUTO_SAFETY_MAX_RATIO)
         item_min = min_safe_map.get(item_code) or 0
         eff_safety = max(safety_qty, auto_qty, item_min)
+        # 판매량 부족으로 안전재고가 0에 수렴하는 비소모품은 최소 1 LOT까지 유지
+        # (하한 = MOQ, MOQ=1이면 3개 — 소진 시 재주문이 걸리도록)
+        if not _is_consumable_item:
+            _floor = moq if moq > 1 else 3
+            if eff_safety < _floor:
+                eff_safety = _floor
         auto_detail.append({
             "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
             "manual_qty": int(safety_qty or 0), "auto_qty": auto_qty,
@@ -21635,6 +21641,7 @@ async def purchase_order_settings_guide(
         &nbsp;&nbsp;- 발주주기 커버: 주간 발주(매주 화→목) +7일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한(실제 도착 5~10일)<br>
         &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
         &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지)<br>
+        &nbsp;&nbsp;- 최소 하한: 비소모품은 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개) — 판매 없어도 소진 시 재주문<br>
         · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
         · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br>
         <b>예시</b> (일평균 10개/일, 실제 리드타임 3일, 주간 발주):<br>
@@ -32790,6 +32797,7 @@ async def safety_stock_page(
           &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·실제 리드타임 3일·주간 → 10×(3+7)=100개 (12/2 화 주문→12/4 목 도착, 다음 주문 12/9→12/11 도착이라 도착 후 약 7일 공백)<br>
           &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만 사용), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
           &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지), 하한 = 상품별 최소 안전재고<br>
+          &nbsp;&nbsp;- 비소모품 최소 하한: 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개)<br>
           · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
           · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br><br>
           <b>긴급발주 계산식 (안전재고와 별개, 실시간 소진 기준)</b><br>
