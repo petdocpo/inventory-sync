@@ -16811,9 +16811,9 @@ async def cron_check_new_purchase(authorization: str = Header(default="")):
         return JSONResponse(status_code=500, content={"detail": err_msg})
 
 EOD_ALERT_DEDUP_DAYS = 7  # 최근 N일 내 알림 발송된 지점×품번은 긴급발주 후보에서 제외
-EOD_ORDER_CYCLE_DAYS = 14  # 격주 화요일 발주 주기
+EOD_ORDER_CYCLE_DAYS = 7   # 매주 화요일 발주 주기
 EOD_LEAD_DAYS = 3          # 화요일 발주 → 목요일 도착
-EOD_BASE_COVER_DAYS = EOD_ORDER_CYCLE_DAYS + EOD_LEAD_DAYS  # 기본 발주량 = 17일치
+EOD_BASE_COVER_DAYS = EOD_ORDER_CYCLE_DAYS + EOD_LEAD_DAYS  # 기본 발주량 = 10일치
 
 
 def _eod_alert_candidates(lookback_days: int = 56) -> dict:
@@ -16910,7 +16910,7 @@ def _eod_alert_candidates(lookback_days: int = 56) -> dict:
             continue
         shortage = need - stock
         moq = pm["moq"] or 1
-        # 발주 제안 수량 = 17일치(14일 주기+3일 리드타임) + 소진예정~도착예정 공백 일수, MOQ 올림
+        # 발주 제안 수량 = 10일치(7일 주기+3일 리드타임) + 소진예정~도착예정 공백 일수, MOQ 올림
         depletion = today if stock <= 0 else today + timedelta(days=math.ceil(stock / daily))
         gap_days = max(0, (thu - depletion).days)
         cover_days = EOD_BASE_COVER_DAYS + gap_days
@@ -20175,7 +20175,7 @@ AUTO_SAFETY_MIN_SALE_DAYS = 14    # 이 일수 미만 판매 이력 → 자동�
 AUTO_SAFETY_FULL_DAYS = 28        # 이 일수 이상 → 자동값 100% 반영, 사이는 판매일수/28 비율로 단계 적용
 AUTO_SAFETY_DAY_CAP_MULT = 3.0    # 일 판매량 캡 = 판매일 중앙값 × 3 (프로모션 급등 완화)
 AUTO_SAFETY_MAX_RATIO = 3.0       # 자동값 상한 = 수동 안전재고 × 3 (수동값>0일 때, 급등 과대발주 방지)
-AUTO_SAFETY_CYCLE_COVER = {"weekly": 14, "monthly": 30}  # 발주주기 커버 일수 (다음 발주까지 버텨야 함) — 주간은 실제 약 2주 간격
+AUTO_SAFETY_CYCLE_COVER = {"weekly": 7, "monthly": 30}  # 발주주기 커버 일수 (다음 발주까지 버텨야 함) — 주간은 매주 화→목 발주라 도착 후 약 7일
 AUTO_SAFETY_MONTHLY_MAX_DAYS = 35  # 월 발주 품목 자동값 상한 = 일평균 × 35일 (실제 도착 5~10일 고려, 최대 35일치 재고)
 
 # 발주 대상 장례용품 카테고리 — 이 카테고리 품목은 소모품 체크 없이도 발주 대상
@@ -21018,7 +21018,7 @@ async def purchase_order_product_settings_page(
           <th class="pm-col-tax">과세설정</th>
           <th class="pm-col-leadtime" style="cursor:pointer;" onclick="sortPm('lead_time_days')">리드타임(일) {'▲' if sort_by=='lead_time_days' and sort_dir=='asc' else ('▼' if sort_by=='lead_time_days' else '')}</th>
           <th class="pm-col-moq" style="cursor:pointer;" onclick="sortPm('moq')">MOQ {'▲' if sort_by=='moq' and sort_dir=='asc' else ('▼' if sort_by=='moq' else '')}</th>
-          <th class="pm-col-cycle" title="발주 방식: 정기(격주)/월 발주/미발주. 미발주는 전체 미발주(숨김)와 연동됩니다. 지점 월 발주 예외(지방점 주발주 제외)는 이 설정보다 우선합니다.">발주 방식</th>
+          <th class="pm-col-cycle" title="발주 방식: 정기(주간)/월 발주/미발주. 미발주는 전체 미발주(숨김)와 연동됩니다. 지점 월 발주 예외(지방점 주발주 제외)는 이 설정보다 우선합니다.">발주 방식</th>
           <th class="pm-col-minsafe" title="상품별 최소 안전재고. 비워두면 안전재고 판매 기반 비교의 공통 최소값을 씁니다.">최소 안전재고</th>
           <th class="pm-col-consumable" style="cursor:pointer;" onclick="sortPm('is_consumable')">소모품(체크 시, 발주) {'▲' if sort_by=='is_consumable' and sort_dir=='asc' else ('▼' if sort_by=='is_consumable' else '')}</th>
           <th class="pm-col-category">품류</th>
@@ -21618,7 +21618,7 @@ async def purchase_order_settings_guide(
       <ol style="font-size:13px;color:#1E3A8A;margin:0;padding-left:20px;line-height:1.8;">
         <li><b>전체 미발주</b>(order_excluded=예) → 항상 제외</li>
         <li><b>현재고 ≥ 실효 안전재고</b> → 제외 (재고 충분) — 실효 안전재고는 아래 계산식 참고</li>
-        <li><b>소모품 체크</b> → 소모품·기타 품목은 체크 시에만 발주 대상. 장례용품(유골함·수의·스톤함·관·요람·기억머문담)은 체크 없이도 발주 대상 (모든 지점 공통)</li>
+        <li><b>소모품 체크</b> → 소모품·기타 품목은 체크 시에만 발주 대상. 장례용품(유골함·수의·스톤함·관·요람·기억머문담·시범판매)은 체크 없이도 발주 대상 (모든 지점 공통)</li>
         <li><b>미입고 발주(접수/승인)</b> 존재 → 제외 + 별도 보고</li>
         <li>통과 시 <b>주/월 분류</b>: 상품별 발주 방식(order_cycle)·월예외 등록·리드타임 ≥35일 → 월발주, 나머지 주발주</li>
         <li>최종수량 = 실효 안전재고를 <b>MOQ 배수</b>로 올림</li>
@@ -21632,14 +21632,14 @@ async def purchase_order_settings_guide(
         · 자동 계산값 = 일평균 판매량 × (실제 리드타임 + 발주주기) — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
         &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
         (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
-        &nbsp;&nbsp;- 발주주기 커버: 주간 발주(약 2주 간격) +14일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한(실제 도착 5~10일)<br>
+        &nbsp;&nbsp;- 발주주기 커버: 주간 발주(매주 화→목) +7일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한(실제 도착 5~10일)<br>
         &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
         &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지)<br>
         · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
         · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br>
         <b>예시</b> (일평균 10개/일, 실제 리드타임 3일, 주간 발주):<br>
-        · 자동 안전재고 = 10 × (3+14) = 170개<br>
-        · 11/24(화) 주문 → 11/27(목) 도착 / 다음 주문 12/8(화) → 12/11(목) 도착 → 11/24 주문분이 약 12/10까지 유지되는 것이 목표이므로 도착 후 약 2주를 추가로 버팀<br>
+        · 자동 안전재고 = 10 × (3+7) = 100개<br>
+        · 12/2(화) 주문 → 12/4(목) 도착 / 다음 주문 12/9(화) → 12/11(목) 도착 → 12/4 도착분이 약 12/10까지 유지되는 것이 목표이므로 도착 후 약 7일을 추가로 버팀<br>
         · 안전재고 아래로 떨어지면 예정일 전이라도 수시 발주 가능 (긴급발주는 별도 기준)
       </div>
     </div>
@@ -21651,9 +21651,13 @@ async def purchase_order_settings_guide(
         · 필요량 = 일평균 판매량 × 이번 주 목요일까지 남은 일수<br>
         · 대상 조건: 현재고 &lt; 필요량 (안전재고 무관)<br>
         &nbsp;&nbsp;제외: 상품 마스터 미등록 / 소모품 / 전체미발주 / 판매 0 / 긴급발주 제외 등록 / 미입고 발주(접수·승인) 존재<br>
-        · 발주 제안 수량 = (일평균 × (17일 + 소진예정~도착예정 공백 일수)) ÷ MOQ 올림
-          — 17일 = 격주 발주주기 14일 + 리드타임 3일. 소진이 도착보다 늦으면 공백 일수만큼 가산<br>
-        · 소진 예상일 = 현재고 ÷ 일평균 판매량 후 경과 일수
+        · 발주 제안 수량 = (일평균 × (10일 + 소진예정~도착예정 공백 일수)) ÷ MOQ 올림
+          — 10일 = 주간 발주주기 7일 + 리드타임 3일. 소진이 도착보다 늦으면 공백 일수만큼 가산<br>
+        · 소진 예상일 = 현재고 ÷ 일평균 판매량 후 경과 일수<br>
+        <b>예시</b> (일평균 10개/일, 현재고 8개, 목요일까지 2일 남음):<br>
+        · 필요량 = 10 × 2 = 20개 &gt; 현재고 8개 → <b>긴급발주 대상</b><br>
+        · 소진예정 = 8 ÷ 10 ≈ 1일 후(수요일), 도착 = 목요일 → 공백 1일<br>
+        · 발주 제안 수량 = 10 × (10+1) = <b>110개</b> (MOQ 1 기준)
       </div>
     </div>
 
@@ -21662,7 +21666,7 @@ async def purchase_order_settings_guide(
       · 소모품 / 리드타임 / MOQ / 최소 안전재고 / 전체 미발주(숨기기) →
         <a href="/master/purchase-order/product-settings" style="color:#1E40AF;">상품 설정</a> 페이지 (품번 단위 일괄 적용 권장)<br>
       · 월 1회 예외(지점×상품) → 상품 설정 표의 '지방점 주발주 제외' 열 '설정' 버튼<br>
-      · <b>발주 대상 = 장례용품(유골함·수의·스톤함·관·요람·기억머문담) + 소모품 체크 품목</b>입니다. 그 외 미체크 품목은 모든 지점에서 발주 제외됩니다.</p>
+      · <b>발주 대상 = 장례용품(유골함·수의·스톤함·관·요람·기억머문담·시범판매) + 소모품 체크 품목</b>입니다. 그 외 미체크 품목은 모든 지점에서 발주 제외됩니다.</p>
     </div>
 
     <div class="card">
@@ -32782,16 +32786,18 @@ async def safety_stock_page(
           · 자동 계산값 = 일평균 판매량 × (실제 리드타임 + 발주주기) — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
           &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
           (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
-          &nbsp;&nbsp;- 발주주기 커버: 주간 발주(약 2주 간격) +14일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한<br>
-          &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·실제 리드타임 3일·주간 → 10×(3+14)=170개 (11/24 주문→11/27 도착, 다음 주문 12/8→12/11 도착이라 도착 후 약 2주 공백)<br>
+          &nbsp;&nbsp;- 발주주기 커버: 주간 발주(매주 화→목) +7일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한<br>
+          &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·실제 리드타임 3일·주간 → 10×(3+7)=100개 (12/2 화 주문→12/4 목 도착, 다음 주문 12/9→12/11 도착이라 도착 후 약 7일 공백)<br>
           &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만 사용), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
           &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지), 하한 = 상품별 최소 안전재고<br>
           · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
           · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br><br>
           <b>긴급발주 계산식 (안전재고와 별개, 실시간 소진 기준)</b><br>
           · 현재고 &lt; 최근 56일 일평균 판매량 × 이번 주 목요일까지 남은 일수 → 긴급발주 대상<br>
-          · 발주 제안 수량 = 일평균 × (17일 + 소진~도착 공백 일수) ÷ MOQ 올림
-          (17일 = 격주 주기 14일 + 리드타임 3일 — 다음 발주 도착까지 버티는 양)
+          · 발주 제안 수량 = 일평균 × (10일 + 소진~도착 공백 일수) ÷ MOQ 올림
+          (10일 = 주간 주기 7일 + 리드타임 3일 — 다음 발주 도착까지 버티는 양)<br>
+          · 예시: 일평균 10개·현재고 8개·목요일까지 2일 → 필요량 20 &gt; 8로 대상,
+          소진 수요일·도착 목요일로 공백 1일 → 발주 수량 10×(10+1)=110개
         </div>
       </details>
     </div>
