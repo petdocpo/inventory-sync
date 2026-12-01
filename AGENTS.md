@@ -12,3 +12,8 @@
 - Python/FastAPI 단일 `main.py`(3만 줄+) + `auth/`, `order_policy.py`, `db.py`. Postgres(Supabase).
 - 크론 엔드포인트는 `Authorization: Bearer $CRON_SECRET` 인증, 외부 스케줄러(cron-job.org)가 호출한다.
 - 포포즈(smallbiz-app)용 API: `/api/popose/*` — CRON_SECRET Bearer 인증.
+
+## 보류 작업 (사용자 후속 지시 대기)
+
+- `sales_item_alias.match_keyword='키링액자'` — 품번 없는 판매 품명 중 '키링액자'가 포함된 것을 전부 `ACAC01-000001`([아모리펫] 키링 양면 액자)에 묶는 **임시 조치**(2026-12-01). 사용자가 실제 상품 구성을 정리한 뒤 분리 기준을 알려주면 개별 `alias_name` 행으로 분리할 것. 관련 코드: `main.py` init_db 시드부 TODO 주석, `_sales_alias_map`/`_split_sales_rows`.
+- 안전재고 커버일수: `AUTO_SAFETY_CYCLE_COVER["weekly"]=14` → 7일 축소 시뮬레이션 결과 ~3% 발주량 감소, 실질 부족 위험 2건 수준(2026-12-01 분석 `_verify_out/_safety_sim.py`). 사용자가 적용 결정 시 상수만 변경.
