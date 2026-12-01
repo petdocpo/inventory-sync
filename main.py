@@ -477,6 +477,172 @@ async def delete_old_purchase_history(days: int = 21):
     except Exception as e:
         return 0, f"삭제 중 오류: {str(e)}"
 
+
+# ═══════════ purchase_history ↔ purchase_records 링크/삭제 동기화 ═══════════
+
+def _link_norm(s) -> str:
+    """매칭용 정규화 — 공백·괄호류 제거."""
+    return re.sub(r"[\s\[\](){}<>]", "", str(s or ""))
+
+
+def _link_parse_date(s):
+    """'YYYY-MM-DD HH:MM' / ISO 등에서 date 추출. 실패 시 None."""
+    s = str(s or "")[:10].replace("/", "-").replace(".", "-")
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+async def _sync_purchase_links():
+    """purchase_history(메일 발주) ↔ purchase_records(유비플러스 구매) 매칭 및 삭제 전파.
+
+    - 매칭: 지점+상품명(정규화)+수량+날짜±1일 → purchase_link upsert
+    - 히스토리→레코드: 보관기간(21일) 내인데 히스토리에서 사라진 링크는 수동 삭제로 판정
+      → 연결된 레코드가 '접수' 상태면 레코드도 삭제 (승인/입고는 실제 구매라 유지)
+    """
+    stats = {"history": 0, "records": 0, "matched": 0, "links_removed": 0,
+             "records_deleted": 0, "errors": []}
+    rows, err = await fetch_purchase_history(limit=5000)
+    if err:
+        stats["errors"].append(f"history 조회 실패: {err}")
+        return stats
+    stats["history"] = len(rows)
+
+    from datetime import timedelta
+    cutoff = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d")
+    conn = get_conn()
+    try:
+        recs = conn.execute(
+            "SELECT id, purchase_datetime, branch_name, vendor, item_name, item_code, quantity, status "
+            "FROM purchase_records WHERE purchase_datetime >= ?", (cutoff,)).fetchall()
+        stats["records"] = len(recs)
+
+        # (정규화 지점, 정규화 상품명) → 레코드 후보 목록
+        idx = {}
+        rec_by_id = {}
+        for r in recs:
+            rec_by_id[r["id"]] = r
+            try:
+                q = float(r["quantity"] or 0)
+            except Exception:
+                q = 0.0
+            idx.setdefault((_link_norm(r["branch_name"]), _link_norm(r["item_name"])), []).append({
+                "id": r["id"],
+                "date": _link_parse_date(r["purchase_datetime"]),
+                "qty": q,
+                "key": (
+                    str(r["purchase_datetime"] or "")[:19],
+                    str(r["branch_name"] or "").strip(),
+                    str(r["item_name"] or "").strip(),
+                    str(r["item_code"] or "").strip(),
+                    q,
+                ),
+            })
+
+        now = datetime.now().isoformat()
+        used_rec_ids = set()
+        upserts = []
+        for h in rows:
+            oid = str(h.get("order_id") or "")
+            if not oid:
+                continue
+            hdate = _link_parse_date(h.get("order_datetime") or h.get("registered_at"))
+            try:
+                hq = float(h.get("quantity") or 0)
+            except Exception:
+                hq = 0.0
+            cands = idx.get((_link_norm(h.get("branch")), _link_norm(h.get("product_name"))), [])
+            best = None
+            for c in cands:
+                if c["id"] in used_rec_ids or c["date"] is None or hdate is None:
+                    continue
+                if abs(c["qty"] - hq) > 0.001:
+                    continue
+                dd = abs((c["date"] - hdate).days)
+                if dd > 1:
+                    continue
+                if best is None or dd < best[0]:
+                    best = (dd, c)
+            if best is None:
+                continue
+            c = best[1]
+            used_rec_ids.add(c["id"])
+            upserts.append((
+                oid, c["id"], c["key"][0], c["key"][1], c["key"][2], c["key"][3],
+                c["qty"], str(h.get("registered_at") or ""), now, now,
+            ))
+
+        for u in upserts:
+            conn.execute("""
+                INSERT INTO purchase_link
+                    (order_id, record_id, purchase_datetime, branch_name, item_name,
+                     item_code, quantity, history_registered_at, match_method, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?)
+                ON CONFLICT(order_id, record_id) DO UPDATE SET
+                    purchase_datetime=excluded.purchase_datetime,
+                    branch_name=excluded.branch_name,
+                    item_name=excluded.item_name,
+                    item_code=excluded.item_code,
+                    quantity=excluded.quantity,
+                    history_registered_at=excluded.history_registered_at,
+                    updated_at=excluded.updated_at
+            """, u)
+        stats["matched"] = len(upserts)
+
+        # ── stale 링크 처리: 히스토리에 없는 order_id ──
+        links = conn.execute("SELECT * FROM purchase_link").fetchall()
+        hist_ids = {str(h.get("order_id") or "") for h in rows if h.get("order_id")}
+        for lk in links:
+            oid = str(lk["order_id"] or "")
+            if oid in hist_ids:
+                continue
+            reg = _link_parse_date(lk["history_registered_at"]) if lk["history_registered_at"] else None
+            # 21일 자동삭제로 사라진 경우 → 링크만 정리
+            if reg is None or (datetime.now().date() - reg).days > 21:
+                conn.execute("DELETE FROM purchase_link WHERE id=?", (lk["id"],))
+                stats["links_removed"] += 1
+                continue
+            # 보관기간 내 수동 삭제 → 레코드가 '접수'면 함께 삭제
+            rec = rec_by_id.get(lk["record_id"])
+            if rec is None:
+                rec = conn.execute(
+                    "SELECT id, status FROM purchase_records WHERE id=?",
+                    (lk["record_id"],)).fetchone()
+            if rec is not None and str(rec["status"] or "") == "접수":
+                conn.execute("DELETE FROM purchase_records WHERE id=?", (lk["record_id"],))
+                stats["records_deleted"] += 1
+            conn.execute("DELETE FROM purchase_link WHERE id=?", (lk["id"],))
+            stats["links_removed"] += 1
+
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.raw.rollback()
+        except Exception:
+            pass
+        stats["errors"].append(str(e)[:300])
+    finally:
+        conn.close()
+
+    # 히스토리 수동 삭제 건을 purchase_history에서도 제거 (service_role 필요)
+    # — 위에서 links_removed 중 수동 삭제분은 이미 DB 링크만 정리됨.
+    #   히스토리 측 삭제는 사용자가 직접 수행한 것이므로 추가 삭제 불필요.
+    return stats
+
+
+@app.get("/api/cron/sync-purchase-links")
+async def cron_sync_purchase_links(request: Request):
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-purchase-links"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    result = await _sync_purchase_links()
+    return JSONResponse(content=result)
+
+
 @app.post("/purchase-history/delete")
 async def purchase_history_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
@@ -2563,6 +2729,40 @@ def init_db():
         )
     """)
     conn.execute("ALTER TABLE sales_item_alias ADD COLUMN IF NOT EXISTS match_keyword TEXT")
+
+    # purchase_records: created_at=최초등록 시각, updated_at=내용 최종 변경 시각,
+    # csv_seen_at=CSV에서 마지막으로 확인된 시각, csv_absent_since=CSV에서 처음 빠진 시각
+    for _ddl in (
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS updated_at TEXT",
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS csv_seen_at TEXT",
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS csv_absent_since TEXT",
+    ):
+        try:
+            conn.execute(_ddl)
+        except Exception:
+            try:
+                conn.execute(_ddl.replace(" IF NOT EXISTS", ""))
+            except Exception:
+                pass
+
+    # purchase_history(메일 발주) ↔ purchase_records(유비플러스 구매) 링크
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS purchase_link (
+            {pk},
+            order_id TEXT NOT NULL,
+            record_id INTEGER NOT NULL,
+            purchase_datetime TEXT,
+            branch_name TEXT,
+            item_name TEXT,
+            item_code TEXT,
+            quantity REAL,
+            history_registered_at TEXT,
+            match_method TEXT NOT NULL DEFAULT 'auto',
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(order_id, record_id)
+        )
+    """)
     _alias_now = datetime.now().isoformat()
     for _alias, _code, _name, _kw in (
         ("[프로모션]고객센터_키링액자", "ACAC01-000001", "[아모리펫] 키링 양면 액자", None),
@@ -29786,8 +29986,13 @@ async def _fetch_and_process_purchase_records_csv():
             return {"success": 0, "skipped": 0, "errors": ["CSV에서 '구매일시' 헤더를 찾을 수 없습니다."]}
 
         now = datetime.now().isoformat()
+        now_dt = datetime.now()
+        from datetime import timedelta
         success, skipped, errors = 0, 0, []
         data_start_row = header_row_idx + 1
+        csv_min_dt = None
+        deleted_count = 0
+        history_deleted_count = 0
 
         conn = get_conn()
         for idx in range(data_start_row, len(rows_raw)):
@@ -29808,6 +30013,8 @@ async def _fetch_and_process_purchase_records_csv():
                 if not branch_name or not item_name:
                     skipped += 1
                     continue
+                if csv_min_dt is None or purchase_datetime < csv_min_dt:
+                    csv_min_dt = purchase_datetime
 
                 conn.execute("""
                     INSERT INTO purchase_records
@@ -29828,6 +30035,13 @@ async def _fetch_and_process_purchase_records_csv():
                           (excluded.vendor, excluded.item_name, excluded.item_code,
                            excluded.unit_price, excluded.total_price, excluded.status)
                 """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now, now))
+                # CSV 확인 시각 기록 — 삭제 감지의 기준 (내용 무관하게 항상 갱신)
+                conn.execute("""
+                    UPDATE purchase_records
+                    SET csv_seen_at=?, csv_absent_since=NULL
+                    WHERE purchase_datetime=? AND branch_name=? AND item_name=?
+                      AND item_code=? AND quantity=?
+                """, (now, purchase_datetime, branch_name, item_name, item_code, quantity))
                 success += 1
             except Exception as e:
                 errors.append(f"행 {idx}: {str(e)[:50]}")
@@ -29835,13 +30049,55 @@ async def _fetch_and_process_purchase_records_csv():
 
         conn.commit()
 
-        from datetime import timedelta
+        # ── CSV 기간 내 부재 행 삭제 동기화 ──
+        # csv_seen_at이 갱신되지 않은 행(=CSV에 없음)에 absent_since를 찍고,
+        # 24시간 이상 계속 부재하면 유비플러스에서 삭제된 것으로 판정해 제거한다.
+        # 수동 업로드 행은 csv_seen_at이 없어 대상에서 제외된다.
+        if csv_min_dt:
+            conn.execute("""
+                UPDATE purchase_records
+                SET csv_absent_since=COALESCE(csv_absent_since, ?)
+                WHERE csv_seen_at IS NOT NULL AND csv_seen_at < ?
+                  AND purchase_datetime >= ?
+            """, (now, now, csv_min_dt))
+            del_cutoff = (now_dt - timedelta(hours=24)).isoformat()
+            del_rows = conn.execute("""
+                SELECT id, purchase_datetime, branch_name, item_name, item_code, quantity, status
+                FROM purchase_records
+                WHERE csv_absent_since IS NOT NULL AND csv_absent_since <= ?
+            """, (del_cutoff,)).fetchall()
+            hist_order_ids = []
+            for dr in del_rows:
+                for lk in conn.execute(
+                        "SELECT order_id FROM purchase_link WHERE record_id=?",
+                        (dr["id"],)).fetchall():
+                    hist_order_ids.append(str(lk["order_id"]))
+                conn.execute("DELETE FROM purchase_link WHERE record_id=?", (dr["id"],))
+                conn.execute("DELETE FROM purchase_records WHERE id=?", (dr["id"],))
+                deleted_count += 1
+            conn.commit()
+            if hist_order_ids:
+                ok, herr = await delete_purchase_history_rows(hist_order_ids)
+                if ok:
+                    history_deleted_count = len(hist_order_ids)
+                else:
+                    errors.append(f"연결된 발주내역 삭제 실패: {str(herr)[:200]}")
+
         cutoff = (datetime.now() - timedelta(days=90)).isoformat()
         conn.execute("DELETE FROM purchase_records WHERE purchase_datetime < ?", (cutoff,))
         conn.commit()
         conn.close()
 
-        return {"success": success, "skipped": skipped, "errors": errors[:10], "synced_at": now}
+        # 매칭/링크 동기화 — 실패해도 구매내역 수신 자체는 성공으로 반환
+        link_stats = None
+        try:
+            link_stats = await _sync_purchase_links()
+        except Exception as le:
+            link_stats = {"errors": [str(le)[:200]]}
+
+        return {"success": success, "skipped": skipped, "errors": errors[:10],
+                "deleted": deleted_count, "history_deleted": history_deleted_count,
+                "links": link_stats, "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
         report_cron_failure("sync-purchase-records", err_msg)
@@ -33404,6 +33660,7 @@ CRON_MANAGE_JOBS = [
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),
     ("cleanup-old-data", "오래된 데이터 정리", "보관기간 지난 scan/adjustment 등 삭제", "주기적", "집계/정리", "cleanup-old-data", False),
     ("cleanup-purchase-history", "발주내역 정리", "21일 경과 purchase_history 삭제", "매일", "집계/정리", "cleanup-purchase-history", False),
+    ("sync-purchase-links", "발주-구매내역 매칭", "purchase_history ↔ purchase_records 링크 + 삭제 동기화", "매일", "집계/정리", "sync-purchase-links", True),
 ]
 
 
@@ -33746,6 +34003,8 @@ async def master_cron_manage_run(request: Request, session_token: str = Cookie(d
             result = await _fetch_and_process_s3_csv()
         elif job == "sync-purchase-records":
             result = await _fetch_and_process_purchase_records_csv()
+        elif job == "sync-purchase-links":
+            result = await _sync_purchase_links()
         else:
             return JSONResponse(status_code=400, content={"detail": "수동 실행을 지원하지 않는 작업입니다."})
         return JSONResponse(content={"status": "done", "result": result})
