@@ -29512,16 +29512,23 @@ async def _process_purchase_records_upload(file: UploadFile):
 
             conn.execute("""
                 INSERT INTO purchase_records
-                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                 DO UPDATE SET
                     vendor=excluded.vendor,
+                    item_name=excluded.item_name,
+                    item_code=excluded.item_code,
                     unit_price=excluded.unit_price,
                     total_price=excluded.total_price,
                     status=excluded.status,
-                    created_at=excluded.created_at
-            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now))
+                    updated_at=excluded.updated_at
+                WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
+                       purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
+                  IS DISTINCT FROM
+                      (excluded.vendor, excluded.item_name, excluded.item_code,
+                       excluded.unit_price, excluded.total_price, excluded.status)
+            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now, now))
             success += 1
         except Exception as e:
             errors.append(f"행 {idx}: {str(e)[:50]}")
@@ -29804,16 +29811,23 @@ async def _fetch_and_process_purchase_records_csv():
 
                 conn.execute("""
                     INSERT INTO purchase_records
-                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                     DO UPDATE SET
                         vendor=excluded.vendor,
+                        item_name=excluded.item_name,
+                        item_code=excluded.item_code,
                         unit_price=excluded.unit_price,
                         total_price=excluded.total_price,
                         status=excluded.status,
-                        created_at=excluded.created_at
-                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now))
+                        updated_at=excluded.updated_at
+                    WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
+                           purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
+                      IS DISTINCT FROM
+                          (excluded.vendor, excluded.item_name, excluded.item_code,
+                           excluded.unit_price, excluded.total_price, excluded.status)
+                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now, now))
                 success += 1
             except Exception as e:
                 errors.append(f"행 {idx}: {str(e)[:50]}")
