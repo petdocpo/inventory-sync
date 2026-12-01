@@ -14065,8 +14065,6 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
     section_blocks_html = ""
     for sec_id, sec_name in section_order:
         sec_questions = [q for q in question_rows if q["section_id"] == sec_id]
-        if not sec_questions:
-            continue
 
         section_key = f"sec_{sec_id if sec_id is not None else 'none'}"
         cards_html = ""
@@ -14209,7 +14207,7 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
       <div id="qSaveResult" style="margin-top:8px;font-size:13px;"></div>
     </div>
 
-    <p style="font-size:12px;color:#888;margin:12px 0 4px;">💡 문항 카드의 ⠿ 아이콘을 드래그하면 같은 분야 안에서 순서를 바꿀 수 있습니다.</p>
+    <p style="font-size:12px;color:#888;margin:12px 0 4px;">💡 문항 카드의 ⠿ 아이콘을 드래그하면 분야 상관없이 순서를 바꾸고, 다른 분야 영역에 놓으면 해당 분야로 이동합니다.</p>
     {section_blocks_html}
 
     <script>
@@ -14474,7 +14472,7 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
         }}
       }}
 
-      // ── 드래그 정렬 (같은 분야 섹션 내에서만) ──
+      // ── 드래그 정렬 (분야 상관없이 전체 리스트 기준) ──
       let draggedEl = null;
 
       function onQDragStart(e) {{
@@ -14490,14 +14488,10 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
       function onQDragOver(e) {{
         e.preventDefault();
         if (!draggedEl) return;
-        const targetSection = e.currentTarget.dataset.section;
-        const draggedSection = draggedEl.dataset.section;
-        if (targetSection !== draggedSection) return;
-
         const dropzone = e.currentTarget.classList.contains('sv-q-dropzone')
           ? e.currentTarget
-          : e.currentTarget.parentElement;
-        if (!dropzone || dropzone.dataset.section !== draggedSection) return;
+          : e.currentTarget.closest('.sv-q-dropzone');
+        if (!dropzone) return;
 
         const afterEl = getDragAfterElement(dropzone, e.clientY);
         if (afterEl == null) {{
@@ -14523,15 +14517,17 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
       async function onQDrop(e) {{
         e.preventDefault();
         if (!draggedEl) return;
-        const section = draggedEl.dataset.section;
-        const dropzone = document.querySelector('.sv-q-dropzone[data-section="' + section + '"]');
-        if (!dropzone) return;
-        const orderedIds = [...dropzone.querySelectorAll('.sv-q-card')].map(el => parseInt(el.dataset.qid));
+        const items = [];
+        document.querySelectorAll('.sv-q-dropzone').forEach(dz => {{
+          dz.querySelectorAll('.sv-q-card').forEach(card => {{
+            items.push({{ id: parseInt(card.dataset.qid), section: dz.dataset.section }});
+          }});
+        }});
         draggedEl = null;
 
         const res = await fetch('/master/survey/' + surveyId + '/question/reorder', {{
           method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ ordered_ids: orderedIds }})
+          body: JSON.stringify({{ items: items }})
         }});
         if (!res.ok) {{
           alert('순서 저장에 실패했습니다. 새로고침 후 다시 시도해주세요.');
@@ -14629,16 +14625,41 @@ async def master_survey_question_reorder(survey_id: int, request: Request, sessi
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
-    ordered_ids = data.get("ordered_ids", [])
-    if not ordered_ids:
-        return JSONResponse(status_code=400, content={"detail": "순서 정보가 없습니다."})
-
     conn = get_conn()
-    for idx, qid in enumerate(ordered_ids):
-        conn.execute(
-            "UPDATE survey_question SET display_order=? WHERE id=? AND survey_id=?",
-            (idx, qid, survey_id)
-        )
+
+    items = data.get("items")
+    if items:
+        valid_sections = {r["id"] for r in conn.execute(
+            "SELECT id FROM survey_section WHERE survey_id=?", (survey_id,)).fetchall()}
+        for idx, it in enumerate(items):
+            qid = it.get("id")
+            sec_key = it.get("section") or ""
+            if sec_key == "sec_none":
+                section_id = None
+            elif sec_key.startswith("sec_"):
+                try:
+                    section_id = int(sec_key[4:])
+                except ValueError:
+                    section_id = None
+            else:
+                section_id = None
+            if section_id is not None and section_id not in valid_sections:
+                section_id = None
+            conn.execute(
+                "UPDATE survey_question SET display_order=?, section_id=? WHERE id=? AND survey_id=?",
+                (idx, section_id, qid, survey_id)
+            )
+    else:
+        ordered_ids = data.get("ordered_ids", [])
+        if not ordered_ids:
+            conn.close()
+            return JSONResponse(status_code=400, content={"detail": "순서 정보가 없습니다."})
+        for idx, qid in enumerate(ordered_ids):
+            conn.execute(
+                "UPDATE survey_question SET display_order=? WHERE id=? AND survey_id=?",
+                (idx, qid, survey_id)
+            )
+
     conn.commit()
     conn.close()
     return JSONResponse(content={"status": "ok"})
