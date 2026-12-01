@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 
 from fastapi import FastAPI, Request, Form, File, UploadFile, Cookie, HTTPException, Depends, Header, Query
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 import openpyxl
@@ -13458,6 +13458,7 @@ async def master_survey_list_page(session_token: str = Cookie(default=None)):
                   <a href="/master/survey/{s['id']}/questions" class="btn" style="font-size:11px;padding:4px 8px;text-decoration:none;">문항관리</a>
                   <a href="/master/survey/{s['id']}/responses" class="btn" style="font-size:11px;padding:4px 8px;text-decoration:none;background:#64748B;">제출현황</a>
                   <button class="btn" style="font-size:11px;padding:4px 8px;background:#0EA5E9;" onclick="copySurveyLink({s['id']}, this)">🔗 링크복사</button>
+                  <a href="/master/survey/{s['id']}/qr" target="_blank" class="btn" style="font-size:11px;padding:4px 8px;text-decoration:none;background:#10B981;">📱 QR</a>
                   <button class="btn" style="font-size:11px;padding:4px 8px;background:#8B5CF6;" onclick="copyAnswerKeyLink({s['id']}, this)">🔑 정답링크복사</button>
                   <button class="btn" style="font-size:11px;padding:4px 8px;background:#22C55E;" onclick="duplicateSurvey({s['id']}, '{safe_title}', this)">📋 설문복사</button>
                   <button class="btn" style="font-size:11px;padding:4px 8px;background:#8B5CF6;" onclick="toggleSurvey({s['id']}, {str(not s['active']).lower()})">{'비활성화' if s['active'] else '활성화'}</button>
@@ -13743,6 +13744,34 @@ async def master_survey_answer_key_link(survey_id: int, session_token: str = Coo
 
     conn.close()
     return JSONResponse(content={"token": token})
+
+
+@app.get("/master/survey/{survey_id}/qr")
+async def master_survey_qr(survey_id: int, session_token: str = Cookie(default=None)):
+    """설문 응답 링크의 QR 코드 PNG 반환."""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+
+    conn = get_conn()
+    survey = conn.execute("SELECT id FROM survey WHERE id=?", (survey_id,)).fetchone()
+    conn.close()
+    if not survey:
+        return RedirectResponse(url="/master/survey", status_code=303)
+
+    import io
+    import qrcode
+    base = os.environ.get("PUBLIC_SERVER_URL", "https://inventory-sync-teal.vercel.app").rstrip("/")
+    url = f"{base}/survey/{survey_id}"
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return Response(content=buf.getvalue(), media_type="image/png",
+                    headers={"Content-Disposition": f'inline; filename="survey_{survey_id}_qr.png"'})
 
 
 @app.get("/survey/answer-key/{token}", response_class=HTMLResponse)
