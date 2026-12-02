@@ -26086,7 +26086,7 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         else:
             result_html = ('<div style="margin-top:10px;padding:10px 12px;background:#FEF2F2;border:1px solid #FECACA;'
                            'border-radius:8px;font-size:14px;"><b style="color:#991B1B;">⚠️ 오차 {diff:+,}원</b> '
-                           f'— 예상(정답) {_money(expected)}원 / 실제 시재 {_money(actual or 0)}원</div>')
+                           f'(예상(정답) {_money(expected)}원 / 실제 시재 {_money(actual or 0)}원)</div>')
         result_html += (f'<div style="font-size:11px;color:#888;margin-top:4px;">'
                         f'마지막 저장: {cash["updated_by"] or "-"} · {_esc(cash["updated_at"] or "")} · '
                         '입력하면 자동 저장되고, 값을 바꾼 뒤 다시 저장하면 갱신됩니다.</div>')
