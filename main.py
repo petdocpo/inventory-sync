@@ -25929,11 +25929,11 @@ def _closing_cash_load(conn, branch_key: str, pay_date: str) -> dict:
 
 
 def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
-    """전일 누적 시재 — 직전 7일 안에 저장된 가장 최근 실제 시재. 없으면 0."""
+    """전일 누적 시재 — 직전 30일 안에 저장된 가장 최근 실제 시재. 없으면 0."""
     try:
         from datetime import datetime as _dt, timedelta as _td
         base = _dt.strptime(pay_date, "%Y-%m-%d").date()
-        for i in range(1, 8):
+        for i in range(1, 31):
             d = (base - _td(days=i)).strftime("%Y-%m-%d")
             r = conn.execute(
                 "SELECT actual_cash FROM closing_cash WHERE branch_key=? AND pay_date=?",
