@@ -731,6 +731,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("adjustment_log", "adjusted_at", 100, True),
         ("notification_events", "created_at", 100, False),
         ("purchase_tracking_snapshot", "created_at", 180, True),
+        ("raw_inventory_history", "synced_at", 90, True),
     ]
 
     results = {}
