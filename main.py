@@ -3615,7 +3615,6 @@ _GUIDE_PAGES = [
     ("/stock-closing/verify", "마감 후 반영 확인", [
         "재고 마감을 완료한 뒤 유비플러스에서 재고를 실사 수량에 맞춰 수정했는지 확인하는 화면입니다.",
         "마감 시각 이후 15분 주기 UPS 동기화 이력에서 실사수량과 처음 일치한 시점이 '반영 시각'으로 표시됩니다.",
-        "QR 스캔이 0인데 반영된 품목은 '(수동조정 추정)'으로 표시됩니다 — 유비플러스에서 사람이 직접 고친 것으로 추정됩니다.",
         "이력은 기능 도입 이후 마감분부터 쌓이므로 과거 마감은 현재 UPS 비교로만 판정됩니다.",
     ]),
     ("/closing/cash-book", "현금 장부", [
@@ -5665,10 +5664,8 @@ async def stock_closing_verify(
             delta_txt = (f"{delta:+,}" if delta is not None else "-")
             remain_txt = f"{remain:+,}"
             refl_txt = reflected_at if reflected_at else "-"
-            # QR 스캔 0인데 UPS가 실사값으로 바뀐 경우 = 유비플러스 수동 재고조정으로 추정
-            manual_hint = " (수동조정 추정)" if (reflected_at and not (scan_qty or 0)) else ""
             if reflected_at:
-                verdict, vcolor = "✅ 반영됨 " + reflected_at[11:16] + manual_hint, "#166534"
+                verdict, vcolor = "✅ 반영됨 " + reflected_at[11:16], "#166534"
             elif remain == 0:
                 verdict, vcolor = "✅ 반영됨", "#166534"
             elif delta == 0:
@@ -5760,10 +5757,10 @@ async def stock_closing_verify_sample(session_token: str = Cookie(default=None))
                 f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
                 "</tr>")
 
-    # 판정 케이스별 샘플: 반영됨(판매흐름) / 반영됨+수동조정추정 / 잔여오차 / 변동없음 / UPS없음 / 과거마감(이력없음)
+    # 판정 케이스별 샘플: 반영됨(이력 있음) / 반영됨(이력 없음=현재값 비교) / 잔여오차 / 변동없음 / UPS없음
     rows_html = "".join([
         _row("가양점", "유품함 대형 브라운", 3, 12, 15, 12, "-3", "+0", "12-03 14:32", "✅ 반영됨 14:32", "#166534"),
-        _row("가양점", "수첩 클래식 A5", 0, 8, 20, 8, "-12", "+0", "12-03 15:05", "✅ 반영됨 15:05 (수동조정 추정)", "#166534"),
+        _row("가양점", "수첩 클래식 A5", 0, 8, 20, 8, "-12", "+0", "12-03 15:05", "✅ 반영됨 15:05", "#166534"),
         _row("송파점", "명함지갑 소가죽", 2, 5, 9, 7, "-2", "-2", "-", "⚠️ 잔여 오차 -2", "#B45309"),
         _row("송파점", "볼펜 리필 0.5", 0, 30, 30, 30, "+0", "+0", "-", "변동 없음", "#B45309"),
         _row("마포점", "여권커버 네이비", 1, 4, None, None, "-", "-", "-", "❓ UPS 데이터 없음", "#6B7280"),
@@ -5782,7 +5779,6 @@ async def stock_closing_verify_sample(session_token: str = Cookie(default=None))
     legend = ('<div class="card" style="margin-bottom:12px;font-size:12px;color:#555;line-height:1.8;">'
               '<b>샘플 데이터 안내</b> — 실제 이력은 배포 이후 마감분부터 쌓입니다.<br>'
               '· <b>반영 시각</b>: 마감 후 UPS 변동 이력(raw_inventory_history) 중 실사수량과 처음 일치한 동기화 시각<br>'
-              '· <b>(수동조정 추정)</b>: QR 스캔 0인데 UPS가 실사값으로 바뀐 경우 — 유비플러스에서 수동 재고조정한 것으로 추정<br>'
               '· 이력 없는 과거 마감분은 현재 UPS 비교만으로 판정 (반영 시각 "-")</div>')
 
     body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인 <span style="font-size:12px;background:#FEF3C7;color:#92400E;padding:2px 8px;border-radius:6px;vertical-align:middle;">샘플</span></h2>'
@@ -27171,9 +27167,6 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                     )
                 else:
                     cmp_rows = _closing_compare(pg, rg)
-                    _crow = _closing_cash_compare_row(conn, date, slot, view_key)
-                    if _crow is not None:
-                        cmp_rows.append(_crow)
                     memos = _closing_get_memos(conn, view_key, date)
                     need_closer = user["role"] != "master"
                     closer_check_js = ("var _c=document.getElementById('closingCloser');"
@@ -28036,9 +28029,6 @@ async def closing_save(request: Request, session_token: str = Cookie(default=Non
         pay = data["pay"].get(key)
         pg = pay["groups"] if pay else {}
         rows = _closing_compare(pg, rc["groups"])
-        _crow = _closing_cash_compare_row(conn, pay_date, data["slot"], key)
-        if _crow is not None:
-            rows.append(_crow)
         mism = [r for r in rows if r[1] != r[3] or r[2] != r[4]]
         memos = _closing_get_memos(conn, key, pay_date)
         if any(not (memos.get(r[0], "").strip()) for r in mism):
