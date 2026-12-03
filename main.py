@@ -31371,25 +31371,33 @@ def _qr_init_find_header(ws):
         "branch": ["지점"],
         "item_name": ["상품명", "품명", "품목명"],
         "item_code": ["품번", "품목코드", "상품코드"],
-        "qty": ["초기수량", "수량", "현재고", "기말수량"],
+        "qty": ["초기수량", "수량", "현재고", "현재재고", "기말수량", "기말재고", "재고"],
     }
-    QTY_EXCLUDE = ("증가", "조정", "입고", "출고")
+    # 수량 컬럼에서 제외할 이동/기초 컬럼 — 기말수량 같은 '현재고'만 남겨야 함
+    QTY_EXCLUDE = ("증가", "감소", "기초", "조정", "입고", "출고")
+    # 복수 후보 시 우선할 헤더 키워드 (기말/현재/재고 > 일반 '수량')
+    QTY_PREFER = ("기말", "현재", "재고")
     for row_idx in range(1, 6):
         row_vals = next(ws.iter_rows(min_row=row_idx, max_row=row_idx, values_only=True), None)
         if not row_vals:
             continue
         found = {}
+        qty_cands = []
         for col_idx, cell_val in enumerate(row_vals):
             if not cell_val:
                 continue
             text = str(cell_val).strip()
-            for key in ("branch", "item_name", "item_code", "qty"):
+            if any(kw in text for kw in KEYWORDS["qty"]):
+                if not any(x in text for x in QTY_EXCLUDE):
+                    qty_cands.append((col_idx, text))
+            for key in ("branch", "item_name", "item_code"):
                 if key in found:
-                    continue
-                if key == "qty" and any(x in text for x in QTY_EXCLUDE):
                     continue
                 if any(kw in text for kw in KEYWORDS[key]):
                     found[key] = col_idx
+        if qty_cands:
+            qty_cands.sort(key=lambda c: (0 if any(w in c[1] for w in QTY_PREFER) else 1, c[0]))
+            found["qty"] = qty_cands[0][0]
         if all(k in found for k in ("branch", "item_name", "item_code")):
             return row_idx, found
     return None, None
