@@ -2518,6 +2518,7 @@ def init_db():
             updated_at TEXT
         )
     """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_closing_cash_lines_bp ON closing_cash_lines(branch_key, pay_date)")
 
     # 마감 가이드 파일 (매출/재고 마감 페이지 상단에서 열람, 마스터만 업로드)
     conn.execute(f"""
@@ -5475,6 +5476,8 @@ async def stock_closing_page(
             return;
           }
         }
+        if (window.__scSubmitting) return;
+        window.__scSubmitting = true;
         try {
           var collected = scCollect();
           var res = await fetch('/stock-closing/save', {
@@ -5491,6 +5494,8 @@ async def stock_closing_page(
           location.reload();
         } catch (e) {
           alert('오류가 발생했습니다. 잠시 후 다시 시도해주세요.');
+        } finally {
+          window.__scSubmitting = false;
         }
       }
 
@@ -26136,7 +26141,10 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         '}'
         'var f=document.getElementById("cash-form");'
         'if(f){'
-        'f.addEventListener("submit",function(){cashSerialize();'
+        'f.addEventListener("submit",function(){'
+        # 수동 제출은 반드시 일반 POST(리다이렉트)여야 함 — 자동 저장의 ajax=1이 남아있으면 JSON이 화면에 표시되는 오류 발생
+        'document.getElementById("cash-ajax").value="";'
+        'cashSerialize();'
         'var sb=document.querySelector("button[form=\\"cash-form\\"]");'
         'if(sb){sb.disabled=true;sb.textContent="저장 중…";}});'
         '}'
@@ -26857,7 +26865,8 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                     parts.append('<div class="card">해당 일자의 결제내역이 없습니다.</div>')
                 elif rc is None:
                     parts.append(
-                        '<form method="post" action="/closing/receipt-groups">'
+                        '<form method="post" action="/closing/receipt-groups" '
+                        'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">'
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg), False, None, None, True)
@@ -26884,7 +26893,8 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                             lines_b.append("메모가 비어 있는 항목: " + ", ".join(miss))
                         bottom_box = _closing_box(lines_b, "bad")
                     parts.append(
-                        '<form method="post" action="/closing/save" id="closingSaveForm">'
+                        '<form method="post" action="/closing/save" id="closingSaveForm" '
+                        'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">'
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<div class="card">' + _closing_compare_table_html(cmp_rows, True, "edit", memos, True)
@@ -26924,7 +26934,8 @@ def _closing_receipt_form_html(branch_name: str, branch_param: str, pay_date: st
              + (' · <span style="color:#065F46;">저장된 값을 수정합니다</span>' if exists else '') + '</div>')
     if error:
         h.append('<div class="card" style="background:#FEE2E2;color:#991B1B;">' + _esc(error) + '</div>')
-    h.append('<form method="post" action="/closing/receipt">')
+    h.append('<form method="post" action="/closing/receipt" '
+             'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">')
     h.append('<input type="hidden" name="date" value="' + _esc(pay_date) + '">')
     h.append('<input type="hidden" name="branch" value="' + _esc(branch_param) + '">')
     h.append('<div class="card"><div style="font-size:13px;color:#666;margin-bottom:10px;">'
