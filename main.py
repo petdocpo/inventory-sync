@@ -5507,12 +5507,20 @@ async def stock_closing_page(
     </script>
     """
 
+    verify_link = ""
+    if view_mode == "closed" and save:
+        verify_link = ('<div style="margin-bottom:10px;"><a class="btn" '
+                       'href="/stock-closing/verify?date=' + sel_date_str + '" '
+                       'style="text-decoration:none;display:inline-block;background:#0E7490;">'
+                       '🔍 마감 후 UPS 반영 확인 →</a></div>')
+
     content = (
         '<h2 style="margin:0 0 8px 0;">📦 재고 마감</h2>'
         + _closing_guide_bar(user, "stock-closing")
         + _sc_closer_box(view_mode, save, can_write)
         + filter_html
         + notices_html
+        + verify_link
         + disc_html
         + '<div class="card"><div class="table-scroll-wrap"><table data-colkey="sc-main" data-colver="2026-11">'
         "<thead><tr>"
@@ -5528,6 +5536,140 @@ async def stock_closing_page(
         + script
     )
     return HTMLResponse(render_page(content, user, active="stock-closing"))
+
+
+@app.get("/stock-closing/verify", response_class=HTMLResponse)
+async def stock_closing_verify(
+    session_token: str = Cookie(default=None),
+    date: str = "",
+):
+    """마감 후 유비플러스 재고 반영 확인 — 마감 시점 UPS vs 현재 UPS(15분 주기 갱신) vs 실사수량 비교."""
+    import html as _html
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    is_master_user = user["role"] == "master"
+    my_branch = "" if is_master_user else (user.get("branch_code") or "")
+
+    kst = _tz(_td(hours=9))
+    today_kst = _dt.now(kst).date()
+    sel_date = today_kst - _td(days=1)
+    if date:
+        try:
+            sel_date = _dt.strptime(date, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    date_str = sel_date.strftime("%Y-%m-%d")
+
+    conn = get_conn()
+    try:
+        sql = ("SELECT id, branch_code, closer_name, closed_at FROM stock_closing_saves "
+               "WHERE close_date=? AND status='closed'")
+        params = [date_str]
+        if my_branch:
+            sql += " AND branch_code=?"
+            params.append(my_branch)
+        sql += " ORDER BY branch_code"
+        saves = conn.execute(sql, tuple(params)).fetchall()
+        lines = []
+        if saves:
+            ids = [s["id"] for s in saves]
+            ph = ",".join(["?"] * len(ids))
+            lines = conn.execute(
+                "SELECT save_id, branch_code, item_code, item_name, ups_qty, counted_qty, diff_qty "
+                "FROM stock_closing_lines WHERE save_id IN (" + ph + ") ORDER BY branch_code, item_name",
+                tuple(ids)
+            ).fetchall()
+    finally:
+        conn.close()
+
+    # 현재 UPS 재고 (raw_inventory — master 소스 우선 병합)
+    raw_map = {}
+    try:
+        for r in fetch_raw_inventory():
+            raw_map[str(r["branch_code"]) + "|" + str(r["item_code"])] = r.get("quantity")
+    except Exception:
+        pass
+
+    save_by_id = {s["id"]: s for s in saves}
+    rows_html = ""
+    bsum = {}
+    for l in lines:
+        s = save_by_id.get(l["save_id"]) or {}
+        bk = str(l["branch_code"])
+        ups_close = l["ups_qty"]
+        counted = l["counted_qty"]
+        ups_now = raw_map.get(bk + "|" + str(l["item_code"]))
+        if ups_now is None or counted is None:
+            verdict, vcolor = "UPS 데이터 없음", "#888"
+            delta_txt = remain_txt = "-"
+        else:
+            ups_now = int(ups_now)
+            counted = int(counted)
+            ups_close_i = int(ups_close) if ups_close is not None else None
+            delta = (ups_now - ups_close_i) if ups_close_i is not None else None
+            remain = counted - ups_now
+            delta_txt = (f"{delta:+,}" if delta is not None else "-")
+            remain_txt = f"{remain:+,}"
+            if remain == 0:
+                verdict, vcolor = "✅ 반영됨", "#166534"
+            elif delta == 0:
+                verdict, vcolor = "변동 없음", "#B45309"
+            else:
+                verdict, vcolor = "⚠️ 잔여 오차", "#DC2626"
+        st = bsum.setdefault(bk, {"ok": 0, "warn": 0, "none": 0, "total": 0})
+        st["total"] += 1
+        if "반영됨" in verdict:
+            st["ok"] += 1
+        elif "없음" in verdict or "변동" in verdict:
+            st["warn"] += 1
+        else:
+            st["none"] += 1
+        rows_html += (
+            "<tr>"
+            f"<td>{_html.escape(str(s.get('branch_code') or bk))}</td>"
+            f"<td>{_html.escape(str(l['item_name'] or ''))}</td>"
+            f"<td style='text-align:right;'>{counted if counted is not None else '-'}</td>"
+            f"<td style='text-align:right;'>{ups_close if ups_close is not None else '-'}</td>"
+            f"<td style='text-align:right;font-weight:bold;'>{ups_now if ups_now is not None else '-'}</td>"
+            f"<td style='text-align:right;'>{delta_txt}</td>"
+            f"<td style='text-align:right;'>{remain_txt}</td>"
+            f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
+            "</tr>"
+        )
+
+    sum_html = ""
+    if bsum:
+        chips = " ".join(
+            f"<span style='display:inline-block;margin:2px 8px 2px 0;padding:4px 10px;border-radius:8px;"
+            f"background:#F1F5F9;font-size:12px;'><b>{_html.escape(b)}</b> "
+            f"✅{v['ok']} ⚠️{v['warn']} ❓{v['none']} / {v['total']}품목</span>"
+            for b, v in sorted(bsum.items())
+        )
+        sum_html = ('<div class="card" style="margin-bottom:12px;font-size:13px;">'
+                    '<b>지점별 요약</b><div style="margin-top:6px;">' + chips + '</div>'
+                    '<div style="font-size:11px;color:#888;margin-top:6px;">'
+                    '✅ 반영됨 = 현재 UPS 재고가 실사수량과 일치 · ⚠️ = 마감 후 UPS 변동 있으나 실사와 불일치 남음 · '
+                    '❓ = UPS 데이터 없음/마감 후 변동 없음</div></div>')
+
+    if not saves:
+        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 UPS 반영 확인</h2>'
+                '<div class="card">' + date_str + ' 마감 완료된 재고 마감이 없습니다.</div>')
+    else:
+        nav = ('<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;">'
+               '<a class="btn" href="/stock-closing?date=' + date_str + '" style="text-decoration:none;display:inline-block;background:#64748B;">← 재고 마감으로</a>'
+               '<span style="font-size:13px;color:#555;">기준일: <b>' + date_str + '</b> · 현재 UPS는 최근 동기화 값</span></div>')
+        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 UPS 반영 확인</h2>' + nav + sum_html
+                + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
+                '<col style="width:90px"><col style="width:200px"><col style="width:80px"><col style="width:90px">'
+                '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:110px"></colgroup><thead><tr>'
+                '<th>지점</th><th>상품명</th><th style="text-align:right;">실사수량</th>'
+                '<th style="text-align:right;">마감시 UPS</th><th style="text-align:right;">현재 UPS</th>'
+                '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th><th>판정</th>'
+                '</tr></thead><tbody>' + rows_html + '</tbody></table></div></div>')
+    return HTMLResponse(render_page(body, user, active="stock-closing"))
 
 
 @app.get("/master/sc-estimate-test", response_class=HTMLResponse)
