@@ -3791,8 +3791,9 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     # 사용자 가이드 — 헤더 링크는 항상 표시, 가이드 모드(guide_mode=on 쿠키)면 배너+설명 패널 추가
     import html as _html
     guide_link = (
-        '<a href="/guide" style="color:rgba(255,255,255,.85);font-size:12px;font-weight:normal;'
-        'text-decoration:underline;margin-right:10px;white-space:nowrap;">사용자 가이드</a>')
+        '<a href="/guide" style="background:rgba(255,255,255,.15);color:white;'
+        'padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;'
+        'margin-right:8px;white-space:nowrap;display:inline-block;">📖 사용자 가이드</a>')
     guide_banner_html = ""
     guide_panel_html = ""
     try:
