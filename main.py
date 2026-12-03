@@ -5791,26 +5791,29 @@ async def stock_closing_save(request: Request, session_token: str = Cookie(defau
         ).fetchone()
         if existing and (existing["status"] or "draft") == "closed":
             raise HTTPException(status_code=400, detail="이미 마감된 날짜입니다. 마감 후에는 수정할 수 없습니다.")
-        if existing:
-            save_id = existing["id"]
+        if not existing:
+            # 동시 저장 경합 대비: unique 충돌 시 무시하고 다시 읽는다 (500 방지)
             conn.execute(
-                "UPDATE stock_closing_saves SET status=?, saved_by=?, saved_at=?, closed_by=?, closed_at=?, "
-                "item_count=?, mismatch_count=?, reason=? WHERE id=?",
-                (status, login, now_str, closed_by, closed_at, len(lines), mismatch, reason or None, save_id)
+                "INSERT INTO stock_closing_saves (branch_code, close_date, status) VALUES (?, ?, 'draft') "
+                "ON CONFLICT (branch_code, close_date) DO NOTHING",
+                (branch_code, date_str)
             )
-            conn.execute("DELETE FROM stock_closing_lines WHERE save_id=?", (save_id,))
-        else:
-            conn.execute(
-                "INSERT INTO stock_closing_saves (branch_code, close_date, status, saved_by, saved_at, "
-                "closed_by, closed_at, item_count, mismatch_count, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (branch_code, date_str, status, login, now_str, closed_by, closed_at, len(lines), mismatch, reason or None)
-            )
-            row = conn.execute(
-                "SELECT id FROM stock_closing_saves WHERE branch_code=? AND close_date=?",
+            existing = conn.execute(
+                "SELECT id, status FROM stock_closing_saves WHERE branch_code=? AND close_date=?",
                 (branch_code, date_str)
             ).fetchone()
-            save_id = row["id"]
-        conn.execute("UPDATE stock_closing_saves SET closer_name=? WHERE id=?", (closer_name or None, save_id))
+            if existing and (existing["status"] or "draft") == "closed":
+                raise HTTPException(status_code=400, detail="이미 마감된 날짜입니다. 마감 후에는 수정할 수 없습니다.")
+            if not existing:
+                raise HTTPException(status_code=409, detail="동시에 저장 요청이 처리 중입니다. 잠시 후 다시 시도해주세요.")
+        save_id = existing["id"]
+        conn.execute(
+            "UPDATE stock_closing_saves SET status=?, saved_by=?, saved_at=?, closed_by=?, closed_at=?, "
+            "item_count=?, mismatch_count=?, reason=?, closer_name=? WHERE id=?",
+            (status, login, now_str, closed_by, closed_at, len(lines), mismatch, reason or None,
+             closer_name or None, save_id)
+        )
+        conn.execute("DELETE FROM stock_closing_lines WHERE save_id=?", (save_id,))
         for ln in lines:
             conn.execute(
                 "INSERT INTO stock_closing_lines (save_id, branch_code, close_date, item_code, item_name, "

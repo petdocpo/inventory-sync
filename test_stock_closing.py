@@ -156,32 +156,24 @@ class FakeConn:
             return rows
 
         # stock_closing_saves
-        if "UPDATE stock_closing_saves SET closer_name=?" in q:
-            name, sid = p
-            for s in self.saves:
-                if s["id"] == sid:
-                    s["closer_name"] = name
-            self.rowcount = 1
-            return []
         if "UPDATE stock_closing_saves SET status=?" in q:
             (status, saved_by, saved_at, closed_by, closed_at,
-             item_count, mismatch_count, reason, sid) = p
+             item_count, mismatch_count, reason, closer_name, sid) = p
             for s in self.saves:
                 if s["id"] == sid:
                     s.update({"status": status, "saved_by": saved_by, "saved_at": saved_at,
                               "closed_by": closed_by, "closed_at": closed_at,
                               "item_count": item_count, "mismatch_count": mismatch_count,
-                              "reason": reason})
+                              "reason": reason, "closer_name": closer_name})
             self.rowcount = 1
             return []
         if "INSERT INTO stock_closing_saves" in q:
-            (branch, cdate, status, saved_by, saved_at, closed_by, closed_at,
-             item_count, mismatch, reason) = p
+            branch, cdate = p[0], p[1]
             row = {"id": self._next_id, "branch_code": branch, "close_date": cdate,
-                   "status": status, "saved_by": saved_by, "saved_at": saved_at,
-                   "closed_by": closed_by, "closed_at": closed_at,
-                   "item_count": item_count, "mismatch_count": mismatch,
-                   "closer_name": None, "reason": reason}
+                   "status": "draft", "saved_by": None, "saved_at": None,
+                   "closed_by": None, "closed_at": None,
+                   "item_count": 0, "mismatch_count": 0,
+                   "closer_name": None, "reason": None}
             self._next_id += 1
             self.saves.append(row)
             self.rowcount = 1
