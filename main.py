@@ -5730,6 +5730,70 @@ async def stock_closing_verify(
     return HTMLResponse(render_page(body, user, active="stock-closing"))
 
 
+@app.get("/stock-closing/verify-sample", response_class=HTMLResponse)
+async def stock_closing_verify_sample(session_token: str = Cookie(default=None)):
+    """마감 후 반영 확인 샘플 페이지 — 실제 이력이 쌓이기 전 화면 구성/판정 미리보기 (마스터 전용)"""
+    import html as _html
+
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+
+    def _row(branch, name, scan, counted, ups_close, ups_now, delta, remain, refl, verdict, vcolor):
+        return ("<tr>"
+                f"<td>{_html.escape(branch)}</td>"
+                f"<td>{_html.escape(name)}</td>"
+                f"<td style='text-align:right;'>{scan}</td>"
+                f"<td style='text-align:right;'>{counted}</td>"
+                f"<td style='text-align:right;'>{ups_close}</td>"
+                f"<td style='text-align:right;font-weight:bold;'>{ups_now}</td>"
+                f"<td style='text-align:right;'>{delta}</td>"
+                f"<td style='text-align:right;'>{remain}</td>"
+                f"<td style='text-align:right;'>{refl}</td>"
+                f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
+                "</tr>")
+
+    # 판정 케이스별 샘플: 반영됨(판매흐름) / 반영됨+수동조정추정 / 잔여오차 / 변동없음 / UPS없음 / 과거마감(이력없음)
+    rows_html = "".join([
+        _row("가양점", "유품함 대형 브라운", 3, 12, 15, 12, "-3", "+0", "12-03 14:32", "✅ 반영됨 14:32", "#166534"),
+        _row("가양점", "수첩 클래식 A5", 0, 8, 20, 8, "-12", "+0", "12-03 15:05", "✅ 반영됨 15:05 (수동조정 추정)", "#166534"),
+        _row("송파점", "명함지갑 소가죽", 2, 5, 9, 7, "-2", "-2", "-", "⚠️ 잔여 오차 -2", "#B45309"),
+        _row("송파점", "볼펜 리필 0.5", 0, 30, 30, 30, "+0", "+0", "-", "변동 없음", "#B45309"),
+        _row("마포점", "여권커버 네이비", 1, 4, None, None, "-", "-", "-", "❓ UPS 데이터 없음", "#6B7280"),
+        _row("마포점", "포스트잇 팩 3색", 0, 15, 22, 15, "-7", "+0", "-", "✅ 반영됨", "#166534"),
+    ])
+
+    sum_html = ('<div class="card" style="margin-bottom:12px;font-size:13px;">'
+                '<b>지점별 요약</b><div style="margin-top:6px;">'
+                "<span style='display:inline-block;margin:2px 8px 2px 0;padding:4px 10px;border-radius:8px;background:#F1F5F9;font-size:12px;'><b>가양점</b> ✅2 ⚠️0 ❓0 / 2품목</span>"
+                "<span style='display:inline-block;margin:2px 8px 2px 0;padding:4px 10px;border-radius:8px;background:#F1F5F9;font-size:12px;'><b>송파점</b> ✅0 ⚠️1 ❓0 / 2품목</span>"
+                "<span style='display:inline-block;margin:2px 8px 2px 0;padding:4px 10px;border-radius:8px;background:#F1F5F9;font-size:12px;'><b>마포점</b> ✅1 ⚠️0 ❓1 / 2품목</span>"
+                '</div><div style="font-size:11px;color:#888;margin-top:6px;">'
+                '✅ 반영됨 = 현재 UPS 재고가 실사수량과 일치 · ⚠️ = 마감 후 UPS 변동 있으나 실사와 불일치 남음 · '
+                '❓ = UPS 데이터 없음/마감 후 변동 없음</div></div>')
+
+    legend = ('<div class="card" style="margin-bottom:12px;font-size:12px;color:#555;line-height:1.8;">'
+              '<b>샘플 데이터 안내</b> — 실제 이력은 배포 이후 마감분부터 쌓입니다.<br>'
+              '· <b>반영 시각</b>: 마감 후 UPS 변동 이력(raw_inventory_history) 중 실사수량과 처음 일치한 동기화 시각<br>'
+              '· <b>(수동조정 추정)</b>: QR 스캔 0인데 UPS가 실사값으로 바뀐 경우 — 유비플러스에서 수동 재고조정한 것으로 추정<br>'
+              '· 이력 없는 과거 마감분은 현재 UPS 비교만으로 판정 (반영 시각 "-")</div>')
+
+    body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인 <span style="font-size:12px;background:#FEF3C7;color:#92400E;padding:2px 8px;border-radius:6px;vertical-align:middle;">샘플</span></h2>'
+            '<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">'
+            '<a class="btn" href="/stock-closing" style="text-decoration:none;display:inline-block;background:#64748B;">← 재고 마감으로</a>'
+            '<span style="font-size:13px;color:#555;">마감일: <b>2025-12-03</b> · 샘플 데이터 (실제 DB 아님)</span></div>'
+            + legend + sum_html
+            + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
+            '<col style="width:90px"><col style="width:200px"><col style="width:70px"><col style="width:80px"><col style="width:90px">'
+            '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:150px"></colgroup><thead><tr>'
+            '<th>지점</th><th>상품명</th><th style="text-align:right;">QR스캔</th><th style="text-align:right;">실사수량</th>'
+            '<th style="text-align:right;">마감시 UPS</th><th style="text-align:right;">현재 UPS</th>'
+            '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th>'
+            '<th style="text-align:right;">반영 시각</th><th>판정</th>'
+            '</tr></thead><tbody>' + rows_html + '</tbody></table></div></div>')
+    return HTMLResponse(render_page(body, user, active="stock-closing"))
+
+
 @app.get("/master/sc-estimate-test", response_class=HTMLResponse)
 async def master_sc_estimate_test(
     session_token: str = Cookie(default=None),
