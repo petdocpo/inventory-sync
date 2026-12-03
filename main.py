@@ -5591,7 +5591,7 @@ async def stock_closing_verify(
             ids = [s["id"] for s in saves]
             ph = ",".join(["?"] * len(ids))
             lines = conn.execute(
-                "SELECT save_id, branch_code, item_code, item_name, ups_qty, counted_qty, diff_qty "
+                "SELECT save_id, branch_code, item_code, item_name, ups_qty, counted_qty, diff_qty, scan_qty "
                 "FROM stock_closing_lines WHERE save_id IN (" + ph + ") ORDER BY branch_code, item_name",
                 tuple(ids)
             ).fetchall()
@@ -5629,6 +5629,7 @@ async def stock_closing_verify(
         bk = str(l["branch_code"])
         ups_close = l["ups_qty"]
         counted = l["counted_qty"]
+        scan_qty = l["scan_qty"]
         ups_now = raw_map.get(bk + "|" + str(l["item_code"]))
         hlist = hist.get(bk + "|" + str(l["item_code"])) or []
         # 마감 시각(closed_at, KST) 이후 동기화 이력 중 실사수량과 처음 일치한 시점 = 반영 시각
@@ -5657,8 +5658,10 @@ async def stock_closing_verify(
             delta_txt = (f"{delta:+,}" if delta is not None else "-")
             remain_txt = f"{remain:+,}"
             refl_txt = reflected_at if reflected_at else "-"
+            # QR 스캔 0인데 UPS가 실사값으로 바뀐 경우 = 유비플러스 수동 재고조정으로 추정
+            manual_hint = " (수동조정 추정)" if (reflected_at and not (scan_qty or 0)) else ""
             if reflected_at:
-                verdict, vcolor = "✅ 반영됨 " + reflected_at[11:16], "#166534"
+                verdict, vcolor = "✅ 반영됨 " + reflected_at[11:16] + manual_hint, "#166534"
             elif remain == 0:
                 verdict, vcolor = "✅ 반영됨", "#166534"
             elif delta == 0:
@@ -5677,6 +5680,7 @@ async def stock_closing_verify(
             "<tr>"
             f"<td>{_html.escape(str(s.get('branch_code') or bk))}</td>"
             f"<td>{_html.escape(str(l['item_name'] or ''))}</td>"
+            f"<td style='text-align:right;'>{scan_qty if scan_qty is not None else '-'}</td>"
             f"<td style='text-align:right;'>{counted if counted is not None else '-'}</td>"
             f"<td style='text-align:right;'>{ups_close if ups_close is not None else '-'}</td>"
             f"<td style='text-align:right;font-weight:bold;'>{ups_now if ups_now is not None else '-'}</td>"
@@ -5716,9 +5720,9 @@ async def stock_closing_verify(
                '<span style="font-size:13px;color:#555;">마감일: <b>' + date_str + '</b> · 현재 UPS는 최근 동기화 값</span></div>')
         body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + sum_html
                 + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
-                '<col style="width:90px"><col style="width:200px"><col style="width:80px"><col style="width:90px">'
-                '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:120px"></colgroup><thead><tr>'
-                '<th>지점</th><th>상품명</th><th style="text-align:right;">실사수량</th>'
+                '<col style="width:90px"><col style="width:200px"><col style="width:70px"><col style="width:80px"><col style="width:90px">'
+                '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:130px"></colgroup><thead><tr>'
+                '<th>지점</th><th>상품명</th><th style="text-align:right;">QR스캔</th><th style="text-align:right;">실사수량</th>'
                 '<th style="text-align:right;">마감시 UPS</th><th style="text-align:right;">현재 UPS</th>'
                 '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th>'
                 '<th style="text-align:right;">반영 시각</th><th>판정</th>'
