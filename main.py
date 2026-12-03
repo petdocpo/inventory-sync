@@ -2352,6 +2352,18 @@ def init_db():
         )
     """)
 
+    # UPS 재고 변동 이력 — 15분 동기화 때 값이 바뀐 행만 기록 (마감 후 반영 시점 추적용)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS raw_inventory_history (
+            {pk},
+            branch_code TEXT NOT NULL,
+            item_code TEXT NOT NULL,
+            quantity INTEGER,
+            synced_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
+
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS qr_init_log (
             {pk},
@@ -5582,6 +5594,21 @@ async def stock_closing_verify(
                 "FROM stock_closing_lines WHERE save_id IN (" + ph + ") ORDER BY branch_code, item_name",
                 tuple(ids)
             ).fetchall()
+        # 마감 이후 UPS 변동 이력 (raw_inventory_history — 값이 바뀐 동기화만 기록됨)
+        hist = {}
+        if lines:
+            branches = sorted({str(l["branch_code"]) for l in lines})
+            bph = ",".join(["?"] * len(branches))
+            try:
+                for h in conn.execute(
+                    "SELECT branch_code, item_code, quantity, synced_at FROM raw_inventory_history "
+                    "WHERE branch_code IN (" + bph + ") AND synced_at >= ? ORDER BY synced_at",
+                    # synced_at은 UTC ISO — KST 마감일 경계 보정으로 하루 전부터 가져온다
+                    tuple(branches) + ((sel_date - _td(days=1)).strftime("%Y-%m-%d"),)
+                ).fetchall():
+                    hist.setdefault(str(h["branch_code"]) + "|" + str(h["item_code"]), []).append(h)
+            except Exception:
+                hist = {}
     finally:
         conn.close()
 
@@ -5602,9 +5629,24 @@ async def stock_closing_verify(
         ups_close = l["ups_qty"]
         counted = l["counted_qty"]
         ups_now = raw_map.get(bk + "|" + str(l["item_code"]))
+        hlist = hist.get(bk + "|" + str(l["item_code"])) or []
+        # 마감 시각(closed_at, KST) 이후 동기화 이력 중 실사수량과 처음 일치한 시점 = 반영 시각
+        reflected_at = ""
+        if counted is not None:
+            ca = str(s.get("closed_at") or "")
+            try:
+                hstart = ((_dt.strptime(ca[:19], "%Y-%m-%d %H:%M:%S") - _td(hours=9))
+                          .strftime("%Y-%m-%dT%H:%M:%S")) if ca else (date_str + "T00:00:00")
+            except Exception:
+                hstart = date_str + "T00:00:00"
+            for h in hlist:
+                hs = str(h["synced_at"] or "")
+                if hs >= hstart and h["quantity"] is not None and int(h["quantity"]) == counted:
+                    reflected_at = hs[:16].replace("T", " ")
+                    break
         if ups_now is None or counted is None:
             verdict, vcolor = "UPS 데이터 없음", "#888"
-            delta_txt = remain_txt = "-"
+            delta_txt = remain_txt = refl_txt = "-"
         else:
             ups_now = int(ups_now)
             counted = int(counted)
@@ -5613,7 +5655,10 @@ async def stock_closing_verify(
             remain = counted - ups_now
             delta_txt = (f"{delta:+,}" if delta is not None else "-")
             remain_txt = f"{remain:+,}"
-            if remain == 0:
+            refl_txt = reflected_at if reflected_at else "-"
+            if reflected_at:
+                verdict, vcolor = "✅ 반영됨 " + reflected_at[11:16], "#166534"
+            elif remain == 0:
                 verdict, vcolor = "✅ 반영됨", "#166534"
             elif delta == 0:
                 verdict, vcolor = "변동 없음", "#B45309"
@@ -5636,6 +5681,7 @@ async def stock_closing_verify(
             f"<td style='text-align:right;font-weight:bold;'>{ups_now if ups_now is not None else '-'}</td>"
             f"<td style='text-align:right;'>{delta_txt}</td>"
             f"<td style='text-align:right;'>{remain_txt}</td>"
+            f"<td style='text-align:right;font-size:11px;color:#666;'>{refl_txt}</td>"
             f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
             "</tr>"
         )
@@ -5670,10 +5716,11 @@ async def stock_closing_verify(
         body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + sum_html
                 + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
                 '<col style="width:90px"><col style="width:200px"><col style="width:80px"><col style="width:90px">'
-                '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:110px"></colgroup><thead><tr>'
+                '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:120px"></colgroup><thead><tr>'
                 '<th>지점</th><th>상품명</th><th style="text-align:right;">실사수량</th>'
                 '<th style="text-align:right;">마감시 UPS</th><th style="text-align:right;">현재 UPS</th>'
-                '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th><th>판정</th>'
+                '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th>'
+                '<th style="text-align:right;">반영 시각</th><th>판정</th>'
                 '</tr></thead><tbody>' + rows_html + '</tbody></table></div></div>')
     return HTMLResponse(render_page(body, user, active="stock-closing"))
 
@@ -23753,12 +23800,23 @@ async def _fetch_and_process_s3_csv():
             return {"success": 0, "skipped": 0, "errors": ["CSV에서 유효한 지점 데이터를 찾지 못했습니다."]}
 
         conn = get_conn()
+        # UPS 변동 이력용 — 삭제 전에 현재 수량 맵을 떠 둔다 (값이 바뀐 행만 history에 기록)
+        prev_qty = {}
+        try:
+            for r in conn.execute(
+                "SELECT branch_code, item_code, quantity FROM raw_inventory WHERE source='auto_s3'"
+            ).fetchall():
+                prev_qty[str(r["branch_code"]) + "|" + str(r["item_code"])] = r["quantity"]
+        except Exception:
+            prev_qty = {}
+
         for bc in branches_in_file:
             conn.execute("DELETE FROM raw_inventory WHERE branch_code=?", (bc,))
         old_hq_rows = conn.execute("SELECT * FROM hq_bonus_log").fetchall()
         old_hq_map = {f"{r['branch_code']}|{r['item_code']}": r["last_hq_total"] for r in old_hq_rows}
         for bc in branches_in_file:
             conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (bc,))
+
         # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입이 끝날 때까지
         # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
 
@@ -23792,6 +23850,18 @@ async def _fetch_and_process_s3_csv():
                       source=excluded.source,
                       uploaded_at=excluded.uploaded_at
                 """, (branch_code, branch_name, item_name, item_code, raw_quantity, now))
+
+                # 값이 바뀐 경우에만 UPS 변동 이력 기록 (마감 후 반영 시점 추적용)
+                _hk = str(branch_code) + "|" + str(item_code)
+                _pq = prev_qty.get(_hk)
+                if _pq is None or int(_pq) != raw_quantity:
+                    try:
+                        conn.execute(
+                            "INSERT INTO raw_inventory_history (branch_code, item_code, quantity, synced_at) "
+                            "VALUES (?, ?, ?, ?)",
+                            (branch_code, item_code, raw_quantity, now))
+                    except Exception:
+                        pass
 
                 existing_item = conn.execute(
                     "SELECT id FROM items WHERE branch_code=? AND item_code=?",
