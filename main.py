@@ -5345,59 +5345,18 @@ async def stock_closing_page(
             "전일 날짜 마감입니다. 재고 값은 위에 표시된 기준 시각을 따릅니다.</div>"
         )
 
-    # 저장된 내역 기준 오차 분석 — 유비플러스 출고 vs QR 출고 스캔 시간 매칭 추정
+    # 저장된 내역 기준 오차 내역 — 유비플러스 수량 vs 실사 수량 차이만 표시 (시간 매칭 추정은 제거)
     disc_html = ""
     if save and target_branch:
-        disc_items = _sc_discrepancy_analysis(target_branch, sel_date, snap_lines)
+        disc_items = [l for l in snap_lines if (l["diff_qty"] or 0) != 0]
         if disc_items:
-            def _chip(t, bg, fg="#1F2937", extra=""):
-                return ('<span style="display:inline-block;margin:2px;padding:2px 6px;border-radius:4px;'
-                        'font-size:11px;background:' + bg + ';color:' + fg + ';">'
-                        + _html.escape(str(t) + extra) + '</span>')
-
             disc_rows = ""
-            for d in disc_items:
+            for l in disc_items:
+                d = {"branch_code": l["branch_code"], "item_name": l["item_name"] or "",
+                     "ups_qty": l["ups_qty"], "counted_qty": l["counted_qty"],
+                     "diff_qty": l["diff_qty"]}
                 dcolor = "#EF4444" if (d["diff_qty"] or 0) < 0 else "#F59E0B"
                 dsign = "+" if (d["diff_qty"] or 0) > 0 else ""
-                qr_ev = d.get("qr_events") or []
-                ups_ev = d.get("ups_events") or []
-                missed = d.get("missed") or []
-                extra = d.get("extra") or []
-                # 타임라인 칩 (각 행 최대 60개 표시)
-                qr_chips = " ".join(_chip(t, "#DBEAFE") for t in qr_ev[:60])
-                if len(qr_ev) > 60:
-                    qr_chips += _chip("외 " + str(len(qr_ev) - 60) + "건", "#E2E8F0", "#64748B")
-                ups_chips = " ".join(_chip(e["t"] + " " + (e.get("customer") or ""), "#DCFCE7")
-                                    for e in ups_ev[:60])
-                if len(ups_ev) > 60:
-                    ups_chips += _chip("외 " + str(len(ups_ev) - 60) + "건", "#E2E8F0", "#64748B")
-                if not qr_chips:
-                    qr_chips = '<span style="color:#aaa;">없음</span>'
-                if not ups_chips:
-                    ups_chips = '<span style="color:#aaa;">없음</span>'
-                miss_chips = " ".join(
-                    _chip(m["t"] + " " + (m.get("customer") or "") + " QR누락?", "#FEE2E2", "#991B1B")
-                    for m in missed[:20])
-                ext_chips = " ".join(
-                    _chip(t + " 오등록?", "#FEE2E2", "#991B1B") for t in extra[:20])
-                unmatch = ""
-                if miss_chips or ext_chips:
-                    unmatch = ('<div style="margin-top:4px;"><b style="color:#DC2626;font-size:11px;">미매칭 추정:</b> '
-                               + miss_chips + ext_chips + '</div>')
-                has_tl = bool(qr_ev or ups_ev)
-                # 1행: 요약 / 2행: 타임라인(항상 표시)
-                tl_row = ""
-                if has_tl:
-                    tl_row = (
-                        '<tr><td colspan="5" style="background:#F8FAFC;padding:8px 10px;">'
-                        '<div style="font-size:12px;">'
-                        '<div style="margin-bottom:4px;"><b>QR 스캔:</b> ' + qr_chips + '</div>'
-                        '<div style="margin-bottom:4px;"><b>유비플러스:</b> ' + ups_chips + '</div>'
-                        + unmatch + '</div></td></tr>'
-                    )
-                else:
-                    tl_row = ('<tr><td colspan="5" style="background:#F8FAFC;padding:6px 10px;'
-                              'color:#aaa;font-size:12px;">출고 내역 없음</td></tr>')
                 disc_rows += (
                     "<tr>"
                     f"<td>{_html.escape(str(d['branch_code']))}</td>"
@@ -5405,22 +5364,16 @@ async def stock_closing_page(
                     f"<td>{_fmt_num(d['ups_qty'])}</td>"
                     f"<td>{_fmt_num(d['counted_qty'])}</td>"
                     f"<td style='font-weight:bold;color:{dcolor};white-space:nowrap;'>{dsign}{d['diff_qty']}</td>"
-                    "</tr>" + tl_row
+                    "</tr>"
                 )
             disc_html = (
                 '<div class="card" style="border:1px solid #FCA5A5;background:#FFF7ED;margin-bottom:16px;">'
-                '<details>'
-                '<summary style="cursor:pointer;font-size:14px;font-weight:bold;list-style:none;">'
-                '⚠️ 오차 내역 (' + str(len(disc_items)) + '건) '
-                '<span style="font-size:11px;font-weight:normal;color:#B45309;">— 시간 매칭 추정이라 정확도가 낮습니다. 클릭하면 펼쳐집니다</span></summary>'
-                '<p style="font-size:11px;color:#888;margin:8px 0;">'
-                '각 항목 아래에 당일 QR 출고 스캔과 유비플러스 출고를 시간순으로 나열했습니다. '
-                '빨간색은 시간 매칭이 안 된 건으로, 실제 원인과 다를 수 있는 추정입니다.</p>'
+                '<div style="font-size:14px;font-weight:bold;">⚠️ 오차 내역 (' + str(len(disc_items)) + '건)</div>'
                 '<div class="table-scroll-wrap"><table data-colkey="sc-disc" data-colver="2026-11-20" style="table-layout:fixed;min-width:640px;"><colgroup><col style="width:90px"><col style="width:230px"><col style="width:130px"><col style="width:90px"><col style="width:100px"></colgroup><thead><tr>'
                 '<th style="width:10%">지점</th><th style="width:30%">상품명</th>'
                 '<th style="width:14%">' + _ups_label + '수량</th><th style="width:10%">실사수량</th>'
                 '<th style="width:9%">오차</th>'
-                '</tr></thead><tbody>' + disc_rows + '</tbody></table></div></details></div>'
+                '</tr></thead><tbody>' + disc_rows + '</tbody></table></div></div>'
             )
 
     buttons_html = ""
