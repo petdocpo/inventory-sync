@@ -25886,16 +25886,15 @@ def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
     try:
         from datetime import datetime as _dt, timedelta as _td
         base = _dt.strptime(pay_date, "%Y-%m-%d").date()
-        for i in range(1, 31):
-            d = (base - _td(days=i)).strftime("%Y-%m-%d")
-            r = conn.execute(
-                "SELECT actual_cash FROM closing_cash WHERE branch_key=? AND pay_date=?",
-                (branch_key, d)).fetchone()
-            if r and r["actual_cash"] is not None:
-                return int(r["actual_cash"])
+        lo = (base - _td(days=30)).strftime("%Y-%m-%d")
+        r = conn.execute(
+            "SELECT actual_cash FROM closing_cash "
+            "WHERE branch_key=? AND pay_date<? AND pay_date>=? AND actual_cash IS NOT NULL "
+            "ORDER BY pay_date DESC LIMIT 1",
+            (branch_key, pay_date, lo)).fetchone()
+        return int(r["actual_cash"]) if r else 0
     except Exception:
-        pass
-    return 0
+        return 0
 
 
 def _closing_cash_expected(cash_sale_amt: int, lines: list, prev_actual: int = 0) -> int:
