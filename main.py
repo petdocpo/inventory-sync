@@ -5512,7 +5512,7 @@ async def stock_closing_page(
         verify_link = ('<div style="margin-bottom:10px;"><a class="btn" '
                        'href="/stock-closing/verify?date=' + sel_date_str + '" '
                        'style="text-decoration:none;display:inline-block;background:#0E7490;">'
-                       '🔍 마감 후 UPS 반영 확인 →</a></div>')
+                       '🔍 마감 후 반영 확인 →</a></div>')
 
     content = (
         '<h2 style="margin:0 0 8px 0;">📦 재고 마감</h2>'
@@ -5654,14 +5654,20 @@ async def stock_closing_verify(
                     '✅ 반영됨 = 현재 UPS 재고가 실사수량과 일치 · ⚠️ = 마감 후 UPS 변동 있으나 실사와 불일치 남음 · '
                     '❓ = UPS 데이터 없음/마감 후 변동 없음</div></div>')
 
+    date_nav = ('<form method="get" action="/stock-closing/verify" style="display:flex;gap:6px;align-items:center;">'
+                '<input type="date" name="date" value="' + date_str + '" style="padding:6px;border:1px solid #CBD5E1;border-radius:6px;">'
+                '<button class="btn" type="submit" style="background:#0E7490;">조회</button></form>')
+
     if not saves:
-        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 UPS 반영 확인</h2>'
+        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>'
+                + date_nav +
                 '<div class="card">' + date_str + ' 마감 완료된 재고 마감이 없습니다.</div>')
     else:
-        nav = ('<div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;">'
+        nav = ('<div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">'
                '<a class="btn" href="/stock-closing?date=' + date_str + '" style="text-decoration:none;display:inline-block;background:#64748B;">← 재고 마감으로</a>'
-               '<span style="font-size:13px;color:#555;">기준일: <b>' + date_str + '</b> · 현재 UPS는 최근 동기화 값</span></div>')
-        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 UPS 반영 확인</h2>' + nav + sum_html
+               + date_nav +
+               '<span style="font-size:13px;color:#555;">마감일: <b>' + date_str + '</b> · 현재 UPS는 최근 동기화 값</span></div>')
+        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + sum_html
                 + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
                 '<col style="width:90px"><col style="width:200px"><col style="width:80px"><col style="width:90px">'
                 '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:110px"></colgroup><thead><tr>'
