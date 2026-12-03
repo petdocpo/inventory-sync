@@ -3612,6 +3612,12 @@ _GUIDE_PAGES = [
         "표 위 ⚙️ 버튼에서 칸 숨기기·너비·글자 크기를 조정할 수 있습니다.",
         "📕 상단 '가이드 보기'에서 운영기획팀 배포 매뉴얼(캡처 포함)을 확인할 수 있습니다.",
     ]),
+    ("/stock-closing/verify", "마감 후 반영 확인", [
+        "재고 마감을 완료한 뒤 유비플러스에서 재고를 실사 수량에 맞춰 수정했는지 확인하는 화면입니다.",
+        "마감 시각 이후 15분 주기 UPS 동기화 이력에서 실사수량과 처음 일치한 시점이 '반영 시각'으로 표시됩니다.",
+        "QR 스캔이 0인데 반영된 품목은 '(수동조정 추정)'으로 표시됩니다 — 유비플러스에서 사람이 직접 고친 것으로 추정됩니다.",
+        "이력은 기능 도입 이후 마감분부터 쌓이므로 과거 마감은 현재 UPS 비교로만 판정됩니다.",
+    ]),
     ("/closing/cash-book", "현금 장부", [
         "지점별 현금 수입·지출을 기록하고 마감하는 장부입니다 (마스터 전용).",
         "매출 마감의 결제 대사와 함께 사용합니다.",
@@ -3785,8 +3791,8 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     # 사용자 가이드 — 헤더 링크는 항상 표시, 가이드 모드(guide_mode=on 쿠키)면 배너+설명 패널 추가
     import html as _html
     guide_link = (
-        '<a href="/guide" style="font-size:10px;font-weight:normal;opacity:.85;'
-        'text-decoration:underline;margin-left:8px;white-space:nowrap;">사용자 가이드</a>')
+        '<a href="/guide" style="color:rgba(255,255,255,.85);font-size:12px;font-weight:normal;'
+        'text-decoration:underline;margin-right:10px;white-space:nowrap;">사용자 가이드</a>')
     guide_banner_html = ""
     guide_panel_html = ""
     try:
@@ -4107,9 +4113,9 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     </head>
     <body>
       <div class="topbar">
-        <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}{guide_link}</span>
+        <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
         <div style="display:flex;align-items:center;">
-          {ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
+          {guide_link}{ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
           {smallbiz_btn}{sbz_tmp_btn}
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
