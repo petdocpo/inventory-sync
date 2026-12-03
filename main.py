@@ -5740,7 +5740,10 @@ async def stock_closing_verify_sample(session_token: str = Cookie(default=None))
     import html as _html
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    # 마스터 본인 또는 마스터의 지점 화면 보기(view-as) 모드에서 허용
+    _is_master = bool(user) and (user["role"] == "master"
+                                 or (user.get("_view_as") and user.get("_view_role") == "master"))
+    if not _is_master:
         return RedirectResponse(url="/login", status_code=303)
 
     def _row(branch, name, scan, counted, ups_close, ups_now, delta, remain, refl, verdict, vcolor):
@@ -28581,12 +28584,13 @@ async def closing_guide_view(page: str = "closing", session_token: str = Cookie(
     h.append('<div style="margin-bottom:12px;"><a href="/' + page + '" class="btn" '
              'style="text-decoration:none;display:inline-block;background:#6B7280;">← ' + _esc(page_label) + '으로</a></div>')
 
-    # 공식 가이드 PDF — 항상 브라우저 내장 뷰어로 표시 (다운로드 아님)
-    h.append('<div class="card" style="padding:0;overflow:hidden;margin-bottom:10px;">'
-             '<div style="padding:8px 12px;font-size:12px;color:#666;border-bottom:1px solid #eee;">'
+    # 공식 가이드 PDF — iframe 임베드는 모바일/PWA에서 다운로드로 빠질 수 있어 직접 열기 링크 사용
+    h.append('<div class="card" style="padding:16px;margin-bottom:10px;">'
+             '<div style="font-size:13px;color:#666;margin-bottom:10px;">'
              '📕 공식 가이드 — (운영기획팀) 일마감 프로세스 변경안 및 가이드</div>'
-             '<iframe src="/closing-guide/official" '
-             'style="width:100%;height:78vh;border:0;display:block;"></iframe></div>')
+             '<a class="btn" href="/closing-guide/official" target="_blank" '
+             'style="text-decoration:none;display:inline-block;background:#1E2761;">가이드 열기 (PDF)</a>'
+             '<span style="font-size:11px;color:#888;margin-left:8px;">새 탭에서 브라우저 뷰어로 표시됩니다</span></div>')
 
     if not row:
         h.append('<div class="card">업로드된 추가 가이드는 없습니다.'
@@ -28604,7 +28608,13 @@ async def closing_guide_view(page: str = "closing", session_token: str = Cookie(
             + " · " + _esc((row["uploaded_at"] or "")[:16]))
     h.append('<div style="font-size:13px;font-weight:bold;margin:10px 0 4px;">📎 업로드된 가이드</div>')
     h.append('<div class="card" style="padding:12px 14px;margin-bottom:10px;font-size:12px;color:#666;">' + meta + '</div>')
-    if is_pdf or is_img:
+    if is_pdf:
+        # PDF는 iframe 임베드 대신 새 탭 직접 열기 — iframe에서는 다운로드로 빠지는 환경이 있음
+        h.append('<div class="card" style="padding:16px;">'
+                 '<a class="btn" href="/closing-guide/file?id=' + str(fid) + '" target="_blank" '
+                 'style="text-decoration:none;display:inline-block;background:#1E2761;">가이드 열기 (PDF)</a>'
+                 '<span style="font-size:11px;color:#888;margin-left:8px;">새 탭에서 브라우저 뷰어로 표시됩니다</span></div>')
+    elif is_img:
         h.append('<div class="card" style="padding:0;overflow:hidden;">'
                  '<iframe src="/closing-guide/file?id=' + str(fid) + '" '
                  'style="width:100%;height:78vh;border:0;display:block;"></iframe></div>')
