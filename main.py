@@ -26548,10 +26548,28 @@ CLOSING_GUIDE_TYPES = {
 def _closing_guide_bar(user: dict, page: str) -> str:
     """매출/재고 마감 페이지 최상단의 '마감 가이드' 바 — 보기 버튼 + (마스터만) 업로드 폼."""
     from html import escape as _esc
+    # 업로드된 가이드가 있으면: pdf/이미지는 바로 열고, 미리보기 불가 형식은 뷰 페이지로
+    target = "/closing-guide/official"
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                "SELECT id, content_type FROM closing_guide_files WHERE page=? "
+                "ORDER BY id DESC LIMIT 1", (page,)).fetchone()
+        finally:
+            conn.close()
+        if row:
+            ct = row["content_type"] or ""
+            if ct == "application/pdf" or ct.startswith("image/"):
+                target = "/closing-guide/file?id=" + str(row["id"])
+            else:
+                target = "/closing-guide/view?page=" + _esc(page)
+    except Exception:
+        pass
     h = (
         '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">'
         '<span style="font-size:13px;color:#555;">📄 마감 가이드</span>'
-        '<a class="btn" href="/closing-guide/view?page=' + _esc(page) + '" target="_blank" '
+        '<a class="btn" href="' + _esc(target) + '" target="_blank" '
         'style="text-decoration:none;display:inline-block;background:#1E2761;">가이드 보기</a>'
     )
     if user and user.get("role") == "master":
