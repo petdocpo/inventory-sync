@@ -26508,6 +26508,7 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         'if(f){'
         'f.addEventListener("submit",function(){'
         # 수동 제출은 반드시 일반 POST(리다이렉트)여야 함 — 자동 저장의 ajax=1이 남아있으면 JSON이 화면에 표시되는 오류 발생
+        'clearTimeout(__cashTimer);'
         'document.getElementById("cash-ajax").value="";'
         'cashSerialize();'
         'var sb=document.querySelector("button[form=\\"cash-form\\"]");'
@@ -27638,6 +27639,11 @@ async def closing_cash_save(request: Request, session_token: str = Cookie(defaul
         key, name = resolved
         if _closing_get_save(conn, key, pay_date):
             return _back("locked")
+
+        # 자동 저장(fetch)과 수동 저장(폼 POST)이 동시에 들어오면 DELETE+INSERT가
+        # 엇갈려 수기 행이 중복 삽입될 수 있다 — 지점×일자 단위 advisory lock으로 직렬화
+        if USE_POSTGRES:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (key + "|" + pay_date,))
 
         conn.execute(
             "INSERT INTO closing_cash (branch_key, branch_name, pay_date, actual_cash, updated_by, updated_at) "
