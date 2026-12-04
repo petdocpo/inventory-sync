@@ -34094,12 +34094,12 @@ def _cron_source_url(job: str) -> str:
 # 크론 작업 메타: (path, 이름, 설명, 스케줄, 그룹, 실패로그 prefix, 수동실행 가능)
 CRON_MANAGE_JOBS = [
     # ── 외부 데이터 수신 ──
-    ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯)", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
-    ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분)", "매일", "외부 데이터 수신", "sync-sales-records", True),
-    ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
-    ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
-    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존)", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
-    ("sync-vendor-master", "거래처마스터 수신", "유비플러스 구매처(Tb_Company) 전체 필드 → vendor_master (PC가 POST 업로드)", "매일 10:30", "외부 데이터 수신", "sync-vendor-master", False),
+    ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯). S3 우선, PC fallback 페이로드 있으면 대체 소비", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
+    ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분). S3 우선, PC fallback 페이로드 있으면 대체 소비", "매일", "외부 데이터 수신", "sync-sales-records", True),
+    ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
+    ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
+    ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존). DB 직접 접속 실패 시 SOAP 경로 자동 전환", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
+    ("sync-vendor-master", "거래처마스터 수신", "유비플러스 구매처(Tb_Company) 전체 필드 → vendor_master (PC가 POST 업로드). DB 직접 접속 실패 시 SOAP 경로 자동 전환", "매일 10:30", "외부 데이터 수신", "sync-vendor-master", False),
     # ── 알림/리마인더 ──
     ("stock-closing-reminder", "재고 마감 리마인더", "전일 재고 마감 미제출 지점 자동 발송", "매일 10:00", "알림/리마인더", "stock-closing-reminder", False),
     ("closing-reminder", "매출 마감 리마인더", "전일 매출 마감 미제출·불일치 지점 자동 발송", "매일 10:00", "알림/리마인더", "closing-reminder", False),
@@ -34175,6 +34175,13 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             "SELECT value AS t FROM system_settings WHERE key='product_master_synced_at'")
         vm_sync = _cron_q(conn,
             "SELECT value AS t FROM system_settings WHERE key='vendor_master_synced_at'")
+        fb_pending = _cron_q(conn,
+            "SELECT COUNT(*) AS c FROM fallback_payloads WHERE consumed_at IS NULL")
+        from datetime import timedelta as _td_fb
+        fb_consumed = _cron_q(conn,
+            "SELECT COUNT(*) AS c FROM fallback_payloads "
+            "WHERE consumed_at IS NOT NULL AND consumed_at >= ?",
+            ((_kst_now() - _td_fb(days=1)).strftime("%Y-%m-%d %H:%M:%S"),))
     finally:
         conn.close()
 
@@ -34346,6 +34353,18 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         <thead><tr><th>작업</th><th>수신 주소</th><th>상태</th><th></th></tr></thead>
         <tbody>{src_rows_html}</tbody>
       </table>
+    </div>
+    <div class="card" style="background:#FFFBEB;border:1px solid #FDE68A;">
+      <div style="font-size:14px;font-weight:bold;margin-bottom:4px;">💻 PC 로컬 수집 스크립트 (fallback)</div>
+      <p style="font-size:12px;color:#92400E;line-height:1.6;margin-bottom:8px;">
+        S3 외부 파이프라인 장애 시 <b>사무실 PC</b>(C:/Users/PETDOC/ubiplus/)가 유비플러스 DB를 직접 읽어
+        서버로 POST하는 백업 경로입니다. 평시에는 S3가 우선이고, PC는 watchdog이 stale을 감지할 때만 동작합니다.<br>
+        · DB 접속: 직접 MSSQL 우선 → 실패 시 adowebService SOAP 자동 전환 (SELECT 전용)<br>
+        · 예약 작업: <b>UbiPlus-Fallback-Watchdog</b>(30분) · ProductMaster-Export(10:10) · Vendor-Export(10:30)<br>
+        · 상태 확인: <code>GET /api/cron/fallback-status</code> (Bearer CRON_SECRET) · 문서: ubiplus 폴더의
+        UPLUS_PULL_GUIDE.md / FALLBACK_RUNBOOK.md<br>
+        대기 페이로드: <b>{fb_pending["c"] if fb_pending else 0}건</b> · 최근 24시간 소비: <b>{fb_consumed["c"] if fb_consumed else 0}건</b>
+      </p>
     </div>
     <div class="card">
       <table>
