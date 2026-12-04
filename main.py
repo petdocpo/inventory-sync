@@ -2365,6 +2365,19 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
 
+    # 외부 연동 실패 시 PC fallback 수집기가 올리는 CSV 페이로드 — sync 크론이 다음 실행 때 S3 대신 소비
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS fallback_payloads (
+            {pk},
+            job TEXT NOT NULL,
+            target_key TEXT NOT NULL DEFAULT 'latest',
+            payload TEXT NOT NULL,
+            created_at TEXT,
+            consumed_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_fallback_payloads ON fallback_payloads(job, target_key, consumed_at)")
+
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS qr_init_log (
             {pk},
@@ -23791,6 +23804,45 @@ def _cleanup_orphan_inventory(branch_codes, source_label: str) -> dict:
         conn.close()
 
 
+FALLBACK_INGEST_JOBS = ("sync-raw-inventory", "sync-purchase-records",
+                       "sync-sales-records", "sync-payment-records")
+
+
+def _fallback_put(job: str, target_key: str, text: str):
+    """fallback CSV 페이로드 저장 — 같은 job+target의 미소비 페이로드는 최신 것으로 교체."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "DELETE FROM fallback_payloads WHERE job=? AND target_key=? AND consumed_at IS NULL",
+            (job, target_key))
+        conn.execute(
+            "INSERT INTO fallback_payloads (job, target_key, payload, created_at) VALUES (?, ?, ?, ?)",
+            (job, target_key, text, _kst_now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _fallback_take(job: str, target_key: str):
+    """미소비 fallback 페이로드 1건을 꺼내 consumed 처리 후 반환. 없으면 None."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, payload FROM fallback_payloads "
+            "WHERE job=? AND target_key=? AND consumed_at IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (job, target_key)).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE fallback_payloads SET consumed_at=? WHERE id=?",
+            (_kst_now().strftime("%Y-%m-%d %H:%M:%S"), row["id"]))
+        conn.commit()
+        return row["payload"]
+    finally:
+        conn.close()
+
+
 async def _fetch_and_process_s3_csv():
     """S3의 유비플러스 재고현황 CSV를 다운로드하여 재고수불부 형식과 동일하게 파싱/반영"""
     import httpx
@@ -23800,16 +23852,21 @@ async def _fetch_and_process_s3_csv():
     try:
         CSV_URL = _cron_source_url("sync-raw-inventory")
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(CSV_URL)
-            resp.raise_for_status()
-            raw_bytes = resp.content
+        # PC fallback 페이로드가 있으면 S3 다운로드 대신 사용 (외부 연동 장애 대체)
+        fb_text = _fallback_take("sync-raw-inventory", "latest")
+        if fb_text is not None:
+            text = fb_text
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.get(CSV_URL)
+                resp.raise_for_status()
+                raw_bytes = resp.content
 
-        # 인코딩 자동 판별 (한글 CSV는 보통 cp949 또는 utf-8-sig)
-        try:
-            text = raw_bytes.decode('utf-8-sig')
-        except UnicodeDecodeError:
-            text = raw_bytes.decode('cp949')
+            # 인코딩 자동 판별 (한글 CSV는 보통 cp949 또는 utf-8-sig)
+            try:
+                text = raw_bytes.decode('utf-8-sig')
+            except UnicodeDecodeError:
+                text = raw_bytes.decode('cp949')
 
         reader = csv.reader(io_module.StringIO(text))
         rows_raw = list(reader)
@@ -25169,10 +25226,16 @@ async def _sync_sales_records(target_date: str = "") -> dict:
 
     # 1) 다운로드 + 적재
     try:
-        try:
-            raw = await asyncio.to_thread(_sales_http_get, url)
-        except urllib.error.HTTPError as he:
-            raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
+        # PC fallback 페이로드 우선 — 없으면 S3 다운로드
+        fb_text = _fallback_take("sync-sales-records", target_date)
+        if fb_text is not None:
+            raw = fb_text.encode("utf-8")
+            result["source"] = "fallback"
+        else:
+            try:
+                raw = await asyncio.to_thread(_sales_http_get, url)
+            except urllib.error.HTTPError as he:
+                raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
         rows, skipped = _parse_sales_csv(raw)
         if not rows:
             raise ValueError(f"유효한 판매 행이 없습니다 (건너뜀 {len(skipped)}건): {url}")
@@ -25666,12 +25729,18 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
 
     # 1) 다운로드 + 적재
     try:
-        if not _src_base:
+        # PC fallback 페이로드 우선 — 없으면 S3 다운로드 (meta는 freshness 판정용, fallback은 비워둠)
+        fb_text = _fallback_take("sync-payment-records", f"{target_date}:{slot}")
+        if fb_text is None and not _src_base:
             raise RuntimeError("결제내역 수신 주소가 설정되지 않았습니다(크론 관리 페이지 또는 main.py).")
-        try:
-            raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
-        except urllib.error.HTTPError as he:
-            raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
+        if fb_text is not None:
+            raw, meta = fb_text.encode("utf-8"), {}
+            result["source"] = "fallback"
+        else:
+            try:
+                raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
+            except urllib.error.HTTPError as he:
+                raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
         rows, skipped, unknown_cards = _parse_payment_csv(raw, target_iso)
         if not rows:
             raise ValueError(f"유효한 결제 행이 없습니다 (건너뜀 {len(skipped)}건): {url}")
@@ -30229,19 +30298,24 @@ async def _fetch_and_process_purchase_records_csv():
     import io as io_module
 
     try:
+        # PC fallback 페이로드가 있으면 다운로드 대신 사용 (외부 연동 장애 대체)
+        fb_text = _fallback_take("sync-purchase-records", "latest")
         csv_url = (_cron_source_url("sync-purchase-records") or "").strip()
-        if not csv_url:
+        if fb_text is None and not csv_url:
             return {"success": 0, "skipped": 0, "errors": ["구매내역 수신 주소가 설정되지 않았습니다(크론 관리 페이지 또는 PURCHASE_RECORDS_CSV_URL 환경변수)."]}
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(csv_url)
-            resp.raise_for_status()
-            raw_bytes = resp.content
+        if fb_text is not None:
+            text = fb_text
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.get(csv_url)
+                resp.raise_for_status()
+                raw_bytes = resp.content
 
-        try:
-            text = raw_bytes.decode('utf-8-sig')
-        except UnicodeDecodeError:
-            text = raw_bytes.decode('cp949')
+            try:
+                text = raw_bytes.decode('utf-8-sig')
+            except UnicodeDecodeError:
+                text = raw_bytes.decode('cp949')
 
         reader = csv.reader(io_module.StringIO(text))
         rows_raw = list(reader)
@@ -30385,6 +30459,107 @@ async def cron_sync_purchase_records(request: Request):
 
     result = await _fetch_and_process_purchase_records_csv()
     return JSONResponse(content=result)
+
+
+@app.post("/api/cron/fallback-ingest")
+async def cron_fallback_ingest(request: Request, job: str = "", target: str = "",
+                               file: UploadFile = File(None)):
+    """PC fallback 수집기가 올린 CSV를 저장 — 다음 sync 크론 실행 때 S3 대신 소비된다.
+    - job: sync-raw-inventory | sync-purchase-records | sync-sales-records | sync-payment-records
+    - target: sales=YYYYMMDD, payment=YYYYMMDD:슬롯(21|22|24), raw/purchase는 생략(latest)
+    - body: multipart file=... 또는 text/csv raw body"""
+    import re as _re
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+
+    job = (job or "").strip()
+    if job not in FALLBACK_INGEST_JOBS:
+        return JSONResponse(status_code=400, content={
+            "detail": "job은 " + "|".join(FALLBACK_INGEST_JOBS) + " 중 하나여야 합니다."})
+    target = (target or "").strip()
+
+    if file is not None:
+        raw = await file.read()
+    else:
+        raw = await request.body()
+    if not raw:
+        return JSONResponse(status_code=400, content={"detail": "빈 파일입니다."})
+    if len(raw) > 20 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"detail": "파일이 너무 큽니다(20MB 초과)."})
+
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp949")
+
+    if job in ("sync-raw-inventory", "sync-purchase-records"):
+        target_key = "latest"
+    elif job == "sync-sales-records":
+        if not _re.fullmatch(r"\d{8}", target):
+            return JSONResponse(status_code=400, content={"detail": "sales target은 YYYYMMDD 형식이어야 합니다."})
+        target_key = target
+    else:  # sync-payment-records
+        if not _re.fullmatch(r"\d{8}:(21|22|24)", target):
+            return JSONResponse(status_code=400, content={"detail": "payment target은 YYYYMMDD:슬롯(21|22|24) 형식이어야 합니다."})
+        target_key = target
+
+    _fallback_put(job, target_key, text)
+    return {"status": "ok", "job": job, "target": target_key, "bytes": len(raw)}
+
+
+@app.get("/api/cron/fallback-status")
+async def cron_fallback_status(authorization: str = Header(default="")):
+    """PC watchdog용 — job별 마지막 성공 시각 + 대기 중인 fallback 페이로드 목록."""
+    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
+    if authorization != expected:
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+
+    conn = get_conn()
+    try:
+        from datetime import timedelta as _td
+        def _scalar(sql, params=()):
+            row = conn.execute(sql, params).fetchone()
+            return row["v"] if row else None
+
+        jobs = {
+            "sync-raw-inventory": {
+                "last_success": _scalar("SELECT MAX(uploaded_at) AS v FROM raw_inventory"),
+                "note": "15분 주기 — uploaded_at 최신값",
+            },
+            "sync-sales-records": {
+                "last_success": _scalar("SELECT MAX(created_at) AS v FROM sales_records"),
+                "note": "매일 1회 — created_at 최신값",
+            },
+            "sync-payment-records": {
+                "last_success": _scalar(
+                    "SELECT MAX(run_at) AS v FROM payment_sync_log WHERE status='success'"),
+                "note": "슬롯별 — payment_sync_log 성공 최신값",
+            },
+            "sync-purchase-records": {
+                "last_success": _scalar(
+                    "SELECT MAX(COALESCE(updated_at, csv_seen_at, created_at)) AS v FROM purchase_records"),
+                "note": "csv_seen_at/updated_at 최신값",
+            },
+        }
+        pending = conn.execute(
+            "SELECT job, target_key, created_at FROM fallback_payloads "
+            "WHERE consumed_at IS NULL ORDER BY id DESC LIMIT 20").fetchall()
+        consumed_24h = conn.execute(
+            "SELECT COUNT(*) AS c FROM fallback_payloads "
+            "WHERE consumed_at IS NOT NULL AND consumed_at >= ?",
+            ((_kst_now() - _td(days=1)).strftime("%Y-%m-%d %H:%M:%S"),)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return {
+        "jobs": jobs,
+        "pending_payloads": [dict(r) for r in pending],
+        "consumed_last_24h": int(consumed_24h["c"]) if consumed_24h else 0,
+        "server_time": _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
 
 _PRODUCT_MASTER_HEADER_ALIASES = {
