@@ -34360,10 +34360,25 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         S3 외부 파이프라인 장애 시 <b>사무실 PC</b>(C:/Users/PETDOC/ubiplus/)가 유비플러스 DB를 직접 읽어
         서버로 POST하는 백업 경로입니다. 평시에는 S3가 우선이고, PC는 watchdog이 stale을 감지할 때만 동작합니다.<br>
         · DB 접속: 직접 MSSQL 우선 → 실패 시 adowebService SOAP 자동 전환 (SELECT 전용)<br>
-        · 예약 작업: <b>UbiPlus-Fallback-Watchdog</b>(30분) · ProductMaster-Export(10:10) · Vendor-Export(10:30)<br>
-        · 상태 확인: <code>GET /api/cron/fallback-status</code> (Bearer CRON_SECRET) · 문서: ubiplus 폴더의
-        UPLUS_PULL_GUIDE.md / FALLBACK_RUNBOOK.md<br>
-        대기 페이로드: <b>{fb_pending["c"] if fb_pending else 0}건</b> · 최근 24시간 소비: <b>{fb_consumed["c"] if fb_consumed else 0}건</b>
+        · 상태 확인: <code>GET /api/cron/fallback-status</code> (Bearer CRON_SECRET)<br>
+        · 대기 페이로드: <b>{fb_pending["c"] if fb_pending else 0}건</b> · 최근 24시간 소비: <b>{fb_consumed["c"] if fb_consumed else 0}건</b>
+      </p>
+      <table style="font-size:12px;">
+        <thead><tr><th>구분</th><th>스크립트 (C:/Users/PETDOC/ubiplus/)</th><th>서버 엔드포인트</th><th>스케줄</th></tr></thead>
+        <tbody>
+          <tr><td>재고 fallback</td><td><code>stock_export.py</code></td><td>POST fallback-ingest?job=sync-raw-inventory</td><td rowspan="4">watchdog 30분 감지 시</td></tr>
+          <tr><td>판매 fallback</td><td><code>sale_export.py</code></td><td>POST fallback-ingest?job=sync-sales-records&target=YYYYMMDD</td></tr>
+          <tr><td>결제 fallback</td><td><code>payment_export.py</code></td><td>POST fallback-ingest?job=sync-payment-records&target=YYYYMMDD:슬롯</td></tr>
+          <tr><td>구매 fallback</td><td><code>purchase_export.py</code></td><td>POST fallback-ingest?job=sync-purchase-records</td></tr>
+          <tr><td>상품마스터</td><td><code>product_master_export.py</code></td><td>POST /api/cron/upload-product-master</td><td>매일 10:10</td></tr>
+          <tr><td>거래처마스터</td><td><code>vendor_export.py</code></td><td>POST /api/cron/upload-vendor-master</td><td>매일 10:30</td></tr>
+          <tr><td>watchdog/오케스트레이터</td><td><code>fallback_watchdog.py</code> · <code>fallback_backfill.py</code></td><td>GET /api/cron/fallback-status</td><td>30분 / 수동 백필</td></tr>
+          <tr><td>공통/접속 모듈</td><td><code>fb_export_common.py</code> · <code>soap_db.py</code> · <code>secure_cred.py</code> · <code>ubiplus_db.py</code></td><td>—</td><td>—</td></tr>
+          <tr><td>문서/설정</td><td><code>UPLUS_PULL_GUIDE.md</code> · <code>FALLBACK_RUNBOOK.md</code> · <code>UBIPLUS_DB_AGENT_GUIDE.md</code><br><code>pm_export_config.json.enc</code> · <code>.dbcred</code></td><td>—</td><td>—</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:11px;color:#92400E;margin-top:6px;">
+        ※ 직접 MSSQL 복구 시 자동으로 원래 경로로 복귀 (SOAP는 실패 시 폴백). 예약작업: UbiPlus-Fallback-Watchdog · UbiPlus-ProductMaster-Export · UbiPlus-Vendor-Export
       </p>
     </div>
     <div class="card">
