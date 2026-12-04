@@ -2546,6 +2546,35 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_closing_cash_lines_bp ON closing_cash_lines(branch_key, pay_date)")
 
+    # 문의 접수 (헤더 '문의' 버튼 — 이름/연락처/이메일/내용/사진, 마스터가 /master/inquiries에서 확인)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS inquiries (
+            {pk},
+            name TEXT NOT NULL,
+            contact TEXT,
+            email TEXT,
+            branch_code TEXT,
+            branch_name TEXT,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new',
+            created_by TEXT,
+            created_at TEXT,
+            read_at TEXT,
+            read_by TEXT
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS inquiry_photos (
+            {pk},
+            inquiry_id INTEGER NOT NULL,
+            storage_path TEXT NOT NULL,
+            original_name TEXT,
+            content_type TEXT,
+            size_bytes INTEGER
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_inquiries_status ON inquiries(status, created_at)")
+
     # 마감 가이드 파일 (매출/재고 마감 페이지 상단에서 열람, 마스터만 업로드)
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS closing_guide_files (
@@ -3806,6 +3835,10 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         '<a href="/guide" style="background:rgba(255,255,255,.15);color:white;'
         'padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;'
         'margin-right:8px;white-space:nowrap;display:inline-block;">📖 사용자 가이드</a>')
+    inquiry_link = (
+        '<a href="/inquiry" style="background:rgba(255,255,255,.15);color:white;'
+        'padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;'
+        'margin-right:8px;white-space:nowrap;display:inline-block;">📩 문의</a>')
     guide_banner_html = ""
     guide_panel_html = ""
     try:
@@ -4128,7 +4161,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
       <div class="topbar">
         <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
         <div style="display:flex;align-items:center;">
-          {guide_link}{ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
+          {inquiry_link}{guide_link}{ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
           {smallbiz_btn}{sbz_tmp_btn}
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
@@ -28769,6 +28802,335 @@ async def closing_guide_file(id: int = 0, session_token: str = Cookie(default=No
             "Content-Disposition": "inline; filename*=UTF-8''" + _q(fname),
         },
     )
+
+
+# ── 문의 접수 (/inquiry) — 헤더 '문의' 버튼. 마스터는 /master/inquiries에서 확인·읽음 처리 ──
+INQUIRY_PHOTO_MAX = 3
+INQUIRY_PHOTO_MAX_BYTES = 3 * 1024 * 1024
+INQUIRY_NOTIFY_BRANCH = os.getenv("INQUIRY_NOTIFY_BRANCH", "admin_ops").strip() or "admin_ops"
+
+
+@app.get("/inquiry", response_class=HTMLResponse)
+async def inquiry_page(session_token: str = Cookie(default=None), msg: str = ""):
+    """문의 등록 폼 + 본인 지점의 최근 문의 목록."""
+    from html import escape as _esc
+
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    banner = ""
+    if msg == "ok":
+        banner = ('<div class="card" style="border-left:4px solid #166534;background:#F0FDF4;">'
+                  '✅ 문의가 등록되었습니다. 확인 후 연락드리겠습니다.</div>')
+    elif msg == "need_content":
+        banner = ('<div class="card" style="border-left:4px solid #DC2626;background:#FEF2F2;">'
+                  '⚠️ 문의 내용을 입력해주세요.</div>')
+
+    is_master = user.get("role") == "master" or user.get("branch_type") == "hq"
+    prefill_name = _esc(str(user.get("branch_name") or user.get("login_id") or ""))
+
+    # 본인 지점(또는 본인 계정) 최근 문의 — 상태만 표시
+    mine_html = ""
+    conn = get_conn()
+    try:
+        if is_master:
+            rows = conn.execute(
+                "SELECT id, name, content, status, created_at FROM inquiries "
+                "WHERE created_by=? ORDER BY id DESC LIMIT 10", (user["login_id"],)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, name, content, status, created_at FROM inquiries "
+                "WHERE branch_code=? ORDER BY id DESC LIMIT 10", (user.get("branch_code") or "",)
+            ).fetchall()
+    finally:
+        conn.close()
+    if rows:
+        st_map = {"new": ("새 문의", "#FEE2E2", "#991B1B"), "read": ("확인됨", "#D1FAE5", "#065F46")}
+        lis = ""
+        for r in rows:
+            st_lbl, st_bg, st_fg = st_map.get(r["status"], (r["status"], "#F1F5F9", "#555"))
+            lis += (
+                '<div style="border-bottom:1px solid #F1F5F9;padding:8px 0;font-size:12px;">'
+                '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">'
+                f'<span style="font-weight:bold;">{_esc(r["name"])}</span>'
+                f'<span style="font-size:11px;color:#888;white-space:nowrap;">{_esc((r["created_at"] or "")[:16])}</span></div>'
+                f'<div style="color:#555;margin:2px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{_esc(r["content"])}</div>'
+                f'<span style="display:inline-block;font-size:11px;padding:1px 8px;border-radius:10px;background:{st_bg};color:{st_fg};">{st_lbl}</span>'
+                '</div>'
+            )
+        mine_html = ('<h3 style="margin:18px 0 8px;">내 문의 내역</h3><div class="card" style="padding:6px 14px;">'
+                     + lis + '</div>')
+
+    h = [
+        '<h2 style="margin-bottom:8px;">📩 문의 등록</h2>',
+        '<p style="font-size:12px;color:#666;margin-bottom:12px;">'
+        '시스템 이용 중 불편한 점이나 요청사항을 남겨주세요. 담당자가 확인 후 연락드립니다.</p>',
+        banner,
+        '<div class="card">'
+        '<form method="post" action="/inquiry" enctype="multipart/form-data">'
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">'
+        '<div><label style="font-size:12px;color:#555;">이름 *</label>'
+        f'<input type="text" name="name" required maxlength="50" value="{prefill_name}" placeholder="홍길동"></div>'
+        '<div><label style="font-size:12px;color:#555;">연락처</label>'
+        '<input type="text" name="contact" maxlength="50" placeholder="010-0000-0000"></div>'
+        '<div style="grid-column:1/-1;"><label style="font-size:12px;color:#555;">이메일</label>'
+        '<input type="email" name="email" maxlength="100" placeholder="name@example.com"></div>'
+        '</div>'
+        '<div style="margin-top:10px;"><label style="font-size:12px;color:#555;">문의 내용 *</label>'
+        '<textarea name="content" required maxlength="2000" rows="6" style="width:100%;margin-top:4px;'
+        'padding:8px;border:1px solid #ddd;border-radius:8px;font-size:12px;resize:vertical;" '
+        'placeholder="어떤 문제가 있었는지, 어떤 기능이 필요한지 자유롭게 적어주세요."></textarea></div>'
+        '<div style="margin-top:10px;"><label style="font-size:12px;color:#555;">사진 첨부 (최대 '
+        + str(INQUIRY_PHOTO_MAX) + '장, 장당 3MB · jpg/png/webp)</label>'
+        '<input type="file" name="photos" accept="image/jpeg,image/png,image/webp" multiple '
+        'style="margin-top:4px;"></div>'
+        '<div style="margin-top:14px;"><button type="submit" class="btn">문의 등록</button></div>'
+        '</form></div>',
+        mine_html,
+    ]
+    return HTMLResponse(content=render_page("".join(h), user, ""))
+
+
+@app.post("/inquiry")
+async def inquiry_submit(request: Request, session_token: str = Cookie(default=None)):
+    """문의 접수 — 텍스트 저장 + 사진은 Supabase 비공개 버킷에 업로드 후 Teams 알림."""
+    import uuid
+
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    form = await request.form()
+    name = str(form.get("name") or "").strip()[:50]
+    contact = str(form.get("contact") or "").strip()[:50]
+    email = str(form.get("email") or "").strip()[:100]
+    content = str(form.get("content") or "").strip()[:2000]
+    if not name or not content:
+        return RedirectResponse(url="/inquiry?msg=need_content", status_code=303)
+
+    is_master = user.get("role") == "master" or user.get("branch_type") == "hq"
+    branch_code = "" if is_master else (user.get("branch_code") or "")
+    branch_name = "" if is_master else (user.get("branch_name") or branch_code)
+
+    # 사진 업로드 — 개수/크기/형식 검증 후 버킷에 저장, 실패한 사진은 건너뛴다
+    photos = []
+    if os.environ.get("PURCHASE_SUPABASE_SERVICE_ROLE_KEY", ""):
+        files = form.getlist("photos")
+        for f in files[:INQUIRY_PHOTO_MAX]:
+            try:
+                raw = await f.read()
+            except Exception:
+                continue
+            if not raw or len(raw) > INQUIRY_PHOTO_MAX_BYTES:
+                continue
+            kind = _closing_sniff_image(raw)
+            if not kind:
+                continue
+            ext, ctype = kind
+            path = "inquiries/" + uuid.uuid4().hex + "." + ext
+            upload_url = (CLOSING_SUPABASE_URL + "/storage/v1/object/" + CLOSING_IMG_BUCKET + "/" + path)
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    resp = await client.put(upload_url, content=raw,
+                                             headers=_closing_storage_headers(ctype))
+                if resp.status_code < 300:
+                    photos.append({
+                        "path": path, "name": (getattr(f, "filename", "") or "")[:120],
+                        "ctype": ctype, "size": len(raw),
+                    })
+            except Exception:
+                continue
+
+    now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO inquiries (name, contact, email, branch_code, branch_name, content, "
+            "status, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?) RETURNING id",
+            (name, contact, email, branch_code, branch_name, content,
+             user["login_id"], now_iso)
+        )
+        _r = cur.fetchone()
+        inq_id = int(_r["id"]) if _r else None
+        for p in photos:
+            if inq_id:
+                conn.execute(
+                    "INSERT INTO inquiry_photos (inquiry_id, storage_path, original_name, content_type, size_bytes) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (inq_id, p["path"], p["name"], p["ctype"], p["size"])
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Teams 알림 — 실패해도 접수는 유지
+    try:
+        msg_lines = [f"이름: {name}"]
+        if contact:
+            msg_lines.append(f"연락처: {contact}")
+        if email:
+            msg_lines.append(f"이메일: {email}")
+        msg_lines.append(f"지점: {branch_name or '-'}")
+        msg_lines.append("")
+        msg_lines.append(content[:500] + ("…" if len(content) > 500 else ""))
+        if photos:
+            msg_lines.append(f"\n📎 사진 {len(photos)}장 첨부")
+        send_teams_notification(
+            INQUIRY_NOTIFY_BRANCH, "📩 새 문의 등록",
+            "\n".join(msg_lines), "/master/inquiries", "문의 확인하기",
+            sent_by=user["login_id"])
+    except Exception:
+        pass
+
+    return RedirectResponse(url="/inquiry?msg=ok", status_code=303)
+
+
+@app.get("/master/inquiries", response_class=HTMLResponse)
+async def master_inquiries_page(session_token: str = Cookie(default=None), f: str = ""):
+    """문의 목록 — 마스터 전용. f=new 이면 새 문의만."""
+    from html import escape as _esc
+
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    if user.get("role") != "master":
+        return RedirectResponse(url="/", status_code=303)
+
+    only_new = (f == "new")
+    conn = get_conn()
+    try:
+        if only_new:
+            rows = conn.execute(
+                "SELECT * FROM inquiries WHERE status='new' ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM inquiries ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        photos_map = {}
+        if rows:
+            ids = ",".join(str(int(r["id"])) for r in rows)
+            for p in conn.execute(
+                "SELECT id, inquiry_id, original_name FROM inquiry_photos WHERE inquiry_id IN (" + ids + ")"
+            ).fetchall():
+                photos_map.setdefault(int(p["inquiry_id"]), []).append(p)
+    finally:
+        conn.close()
+
+    st_map = {"new": ("새 문의", "#FEE2E2", "#991B1B"), "read": ("확인됨", "#D1FAE5", "#065F46")}
+    items = ""
+    for r in rows:
+        st_lbl, st_bg, st_fg = st_map.get(r["status"], (r["status"], "#F1F5F9", "#555"))
+        meta = " · ".join(x for x in [
+            _esc(r["name"] or ""),
+            _esc(r["contact"] or ""),
+            _esc(r["email"] or ""),
+            _esc(r["branch_name"] or r["branch_code"] or "본사"),
+        ] if x)
+        photos_html = ""
+        for p in photos_map.get(int(r["id"]), []):
+            photos_html += (f'<a href="/inquiry/photo?id={int(p["id"])}" target="_blank">'
+                            f'<img src="/inquiry/photo?id={int(p["id"])}" loading="lazy" '
+                            'style="width:72px;height:72px;object-fit:cover;border-radius:6px;'
+                            'border:1px solid #E2E8F0;margin:2px;"></a>')
+        read_btn = ""
+        if r["status"] == "new":
+            read_btn = (
+                '<form method="post" action="/master/inquiries/read" style="display:inline;">'
+                f'<input type="hidden" name="id" value="{int(r["id"])}">'
+                f'<input type="hidden" name="f" value="{_esc(f)}">'
+                '<button type="submit" class="btn" style="padding:4px 10px;font-size:11px;background:#64748B;">읽음</button></form>'
+            )
+        items += (
+            '<div class="card" style="padding:12px 14px;margin-bottom:10px;'
+            + ('border-left:4px solid #DC2626;' if r["status"] == "new" else "") + '">'
+            '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">'
+            f'<div style="font-size:12px;color:#666;">{meta}</div>'
+            f'<div style="font-size:11px;color:#888;white-space:nowrap;">'
+            f'{_esc((r["created_at"] or "")[:16])} · {_esc(r["created_by"] or "-")} · '
+            f'<span style="display:inline-block;font-size:11px;padding:1px 8px;border-radius:10px;'
+            f'background:{st_bg};color:{st_fg};">{st_lbl}</span></div></div>'
+            f'<div style="margin-top:8px;font-size:13px;white-space:pre-wrap;line-height:1.6;">{_esc(r["content"])}</div>'
+            + (f'<div style="margin-top:8px;">{photos_html}</div>' if photos_html else "")
+            + (f'<div style="margin-top:8px;font-size:11px;color:#888;">읽음: {_esc(r["read_by"] or "-")} · {_esc((r["read_at"] or "")[:16])}</div>'
+               if r["status"] == "read" else "")
+            + f'<div style="margin-top:8px;">{read_btn}</div></div>'
+        )
+    if not items:
+        items = '<div class="card">등록된 문의가 없습니다.</div>'
+
+    tabs = (
+        '<div style="margin-bottom:10px;display:flex;gap:6px;">'
+        f'<a class="btn" href="/master/inquiries" style="text-decoration:none;display:inline-block;'
+        f'background:{"#1E2761" if not only_new else "#64748B"};">전체</a>'
+        f'<a class="btn" href="/master/inquiries?f=new" style="text-decoration:none;display:inline-block;'
+        f'background:{"#1E2761" if only_new else "#64748B"};">새 문의만</a></div>'
+    )
+    h = ['<h2 style="margin-bottom:8px;">📩 문의 목록</h2>', tabs, items]
+    return HTMLResponse(content=render_page("".join(h), user, ""))
+
+
+@app.post("/master/inquiries/read")
+async def master_inquiries_read(request: Request, session_token: str = Cookie(default=None)):
+    """문의 읽음 처리 — 마스터 전용."""
+    user = get_session(session_token)
+    if not user or user.get("role") != "master":
+        return RedirectResponse(url="/", status_code=303)
+    form = await request.form()
+    try:
+        inq_id = int(str(form.get("id") or "0"))
+    except ValueError:
+        inq_id = 0
+    back = "/master/inquiries?f=new" if str(form.get("f") or "") == "new" else "/master/inquiries"
+    if inq_id > 0:
+        now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+        conn = get_conn()
+        try:
+            conn.execute(
+                "UPDATE inquiries SET status='read', read_at=?, read_by=? WHERE id=?",
+                (now_iso, user["login_id"], inq_id)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return RedirectResponse(url=back, status_code=303)
+
+
+@app.get("/inquiry/photo")
+async def inquiry_photo(id: int = 0, session_token: str = Cookie(default=None)):
+    """문의 사진 — 마스터 또는 해당 지점 계정만 열람."""
+    from fastapi.responses import Response
+
+    user = get_session(session_token)
+    if not user:
+        return Response(status_code=401)
+    is_master = user.get("role") == "master" or user.get("branch_type") == "hq"
+
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT p.storage_path, p.content_type, i.branch_code, i.created_by "
+            "FROM inquiry_photos p JOIN inquiries i ON i.id = p.inquiry_id WHERE p.id=?",
+            (id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return Response(status_code=404)
+    if not is_master and row["branch_code"] != (user.get("branch_code") or "") \
+            and row["created_by"] != user.get("login_id"):
+        return Response(status_code=403)
+
+    url = (CLOSING_SUPABASE_URL + "/storage/v1/object/authenticated/" + CLOSING_IMG_BUCKET
+           + "/" + row["storage_path"])
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(url, headers=_closing_storage_headers())
+    if resp.status_code != 200:
+        return Response(status_code=404)
+    return Response(content=resp.content, media_type=row["content_type"] or "image/jpeg",
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/closing/receipt-view", response_class=HTMLResponse)
