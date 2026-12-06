@@ -153,6 +153,31 @@ async def _ui_v2_html_inject(request: Request, call_next):
 
 
 VENDOR_EVAL_EXCLUDED_BRANCH_CODES = ("admin_hs",)
+VENDOR_EVAL_TARGET_VENDOR_WHERE = (
+    "(vendor_name IN ('블루어','아모리펫','숨의','하얀나래') "
+    "OR substr(vendor_name,1,4)='펫네스트')"
+)
+VENDOR_EVAL_TARGET_VENDOR_SELECT = (
+    "SELECT DISTINCT vendor_name FROM vendor_master "
+    f"WHERE {VENDOR_EVAL_TARGET_VENDOR_WHERE} ORDER BY vendor_name"
+)
+
+
+def _vendor_eval_target_vendor_count(conn):
+    return conn.execute(
+        "SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_master "
+        f"WHERE {VENDOR_EVAL_TARGET_VENDOR_WHERE}"
+    ).fetchone()["cnt"]
+
+
+def _vendor_eval_completed_target_count(conn, branch_code, eval_month):
+    return conn.execute(
+        "SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_evaluation_v2 "
+        "WHERE branch_code = ? AND eval_month = ? AND status = 'completed' "
+        f"AND {VENDOR_EVAL_TARGET_VENDOR_WHERE}",
+        (branch_code, eval_month),
+    ).fetchone()["cnt"]
+
 
 NOTIFICATION_TYPES = {
     "qr_raw_mismatch":     {"label": "재고 불일치 알림",      "desc": "QR-RAW 재고 불일치 시 (3시간마다 검사)"},
@@ -11727,8 +11752,7 @@ async def vendor_eval_page(session_token: str = Cookie(default=None), eval_month
                          "requires_comment": bool(o["requires_comment"])} for o in options]
         })
 
-    all_vendors = conn.execute(
-        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR substr(vendor_name,1,4)='펫네스트' ORDER BY vendor_name").fetchall()
+    all_vendors = conn.execute(VENDOR_EVAL_TARGET_VENDOR_SELECT).fetchall()
 
     existing_round = conn.execute("""
         SELECT eval_month FROM vendor_evaluation_v2
@@ -12262,8 +12286,7 @@ async def vendor_eval_edit_submit(evaluation_id: int, request: Request, session_
 
     branch_code = ev["branch_code"]
     eval_month = ev["eval_month"]
-    all_vendors = conn.execute(
-        "SELECT vendor_name FROM vendor_master WHERE vendor_name IN ('블루어','아모리펫','숨의','하얀나래') OR substr(vendor_name,1,4)='펫네스트' ORDER BY vendor_name").fetchall()
+    all_vendors = conn.execute(VENDOR_EVAL_TARGET_VENDOR_SELECT).fetchall()
     done_vendors = conn.execute("""
         SELECT DISTINCT vendor_name FROM vendor_evaluation_v2
         WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
@@ -12318,16 +12341,13 @@ async def master_vendor_eval_status(session_token: str = Cookie(default=None), m
         month = f"{prev_month_year}-{prev_month_num:02d}"
 
     conn = get_conn()
-    total_vendors = conn.execute("SELECT COUNT(*) as cnt FROM vendor_master").fetchone()["cnt"]
+    total_vendors = _vendor_eval_target_vendor_count(conn)
 
     rows_html = ""
     submitted_count = 0
     branches = [b for b in get_branches() if b["branch_code"] not in VENDOR_EVAL_EXCLUDED_BRANCH_CODES]
     for b in branches:
-        done_cnt = conn.execute("""
-            SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_evaluation_v2
-            WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
-        """, (b["branch_code"], month)).fetchone()["cnt"]
+        done_cnt = _vendor_eval_completed_target_count(conn, b["branch_code"], month)
 
         is_complete = (done_cnt >= total_vendors and total_vendors > 0)
         if is_complete:
@@ -12453,15 +12473,12 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
     summary_month = f"{_prev_month_year}-{_prev_month_num:02d}"
 
     conn3 = get_conn()
-    summary_total_vendors = conn3.execute("SELECT COUNT(*) as cnt FROM vendor_master").fetchone()["cnt"]
+    summary_total_vendors = _vendor_eval_target_vendor_count(conn3)
 
     summary_chips_html = ""
     all_branches = [b for b in get_branches(branch_type='branch') if b["branch_code"] not in VENDOR_EVAL_EXCLUDED_BRANCH_CODES]
     for b in all_branches:
-        done_cnt = conn3.execute("""
-            SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_evaluation_v2
-            WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
-        """, (b["branch_code"], summary_month)).fetchone()["cnt"]
+        done_cnt = _vendor_eval_completed_target_count(conn3, b["branch_code"], summary_month)
 
         is_complete = (done_cnt >= summary_total_vendors and summary_total_vendors > 0)
         if is_complete:
@@ -17062,15 +17079,12 @@ async def cron_send_unsubmitted_reminder(authorization: str = Header(default="")
         prev_month_year = today.year if today.month > 1 else today.year - 1
         month = f"{prev_month_year}-{prev_month_num:02d}"
 
-        total_vendors = conn.execute("SELECT COUNT(*) as cnt FROM vendor_master").fetchone()["cnt"]
+        total_vendors = _vendor_eval_target_vendor_count(conn)
 
         unsubmitted_branches = []
         branches = [b for b in get_branches(branch_type='branch') if b["branch_code"] not in VENDOR_EVAL_EXCLUDED_BRANCH_CODES]
         for b in branches:
-            done_cnt = conn.execute("""
-                SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_evaluation_v2
-                WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
-            """, (b["branch_code"], month)).fetchone()["cnt"]
+            done_cnt = _vendor_eval_completed_target_count(conn, b["branch_code"], month)
 
             is_complete = (done_cnt >= total_vendors and total_vendors > 0)
             if not is_complete:
@@ -17762,15 +17776,12 @@ async def master_test_unsubmitted_reminder(request: Request, session_token: str 
     month = f"{prev_month_year}-{prev_month_num:02d}"
 
     conn = get_conn()
-    total_vendors = conn.execute("SELECT COUNT(*) as cnt FROM vendor_master").fetchone()["cnt"]
+    total_vendors = _vendor_eval_target_vendor_count(conn)
 
     unsubmitted_branches = []
-    branches = get_branches(branch_type='branch')
+    branches = [b for b in get_branches(branch_type='branch') if b["branch_code"] not in VENDOR_EVAL_EXCLUDED_BRANCH_CODES]
     for b in branches:
-        done_cnt = conn.execute("""
-            SELECT COUNT(DISTINCT vendor_name) as cnt FROM vendor_evaluation_v2
-            WHERE branch_code = ? AND eval_month = ? AND status = 'completed'
-        """, (b["branch_code"], month)).fetchone()["cnt"]
+        done_cnt = _vendor_eval_completed_target_count(conn, b["branch_code"], month)
 
         is_complete = (done_cnt >= total_vendors and total_vendors > 0)
         if not is_complete:
