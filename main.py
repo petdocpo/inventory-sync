@@ -2652,7 +2652,7 @@ def init_db():
     # 제외는 고정되며, 이후 판매/구매 활동이 생기면 재등록 알럿 대상이 된다.
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS safety_stock_dormant (
-            {{pk}},
+            {pk},
             branch_name TEXT NOT NULL,
             branch_code TEXT,
             item_code TEXT,
@@ -26646,6 +26646,87 @@ def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key:
         c0, a0 = groups.get(g, (0, 0))
         groups[g] = (c0 + int(r["net_cnt"] or 0), a0 + int(r["net_amt"] or 0))
     return groups
+
+
+def _closing_payment_detail_rows(conn, pay_date: str, slot: str, branch_key: str) -> list:
+    """특정 슬롯의 한 지점 결제 원시행을 마감 비교 대상과 같은 제외 기준으로 돌려준다."""
+    if not slot:
+        return []
+    ex_sql, ex_params = _closing_excluded_sql()
+    rows = conn.execute(
+        "SELECT pay_datetime, branch_name, customer_name, pay_type, approve_amount, "
+        "card_company, approval_no, card_no_masked, pay_status, receipt_no "
+        "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? AND " + ex_sql +
+        " ORDER BY pay_datetime, receipt_no, approval_no, id",
+        tuple([pay_date, slot, branch_key] + ex_params)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _closing_payment_identity(row: dict) -> str:
+    """결제 정정 전후를 잇는 최선의 키. 영수증번호가 기준이고, 분할결제는 승인/카드 정보로 구분한다."""
+    def _v(k):
+        return str(row.get(k) or "").strip()
+    receipt = _v("receipt_no")
+    if receipt:
+        return "R|" + receipt + "|" + _v("approval_no") + "|" + _v("card_no_masked")
+    return "N|" + _v("pay_datetime") + "|" + _v("customer_name") + "|" + _v("approval_no") + "|" + _v("card_no_masked")
+
+
+def _closing_payment_diff_rows(before_rows: list, after_rows: list) -> list:
+    """마감 시점 슬롯과 비교 슬롯의 원시 결제행을 건별로 비교한다."""
+    def _keyed(rows):
+        out = {}
+        counts = {}
+        for r in rows:
+            base = _closing_payment_identity(r)
+            n = counts.get(base, 0)
+            counts[base] = n + 1
+            key = base + "#" + str(n)
+            out[key] = r
+        return out
+
+    def _norm(field, value):
+        if field == "approve_amount":
+            try:
+                return int(value or 0)
+            except Exception:
+                return 0
+        return str(value or "").strip()
+
+    before = _keyed(before_rows or [])
+    after = _keyed(after_rows or [])
+    labels = {
+        "pay_datetime": "시간",
+        "customer_name": "고객",
+        "pay_type": "결제구분",
+        "approve_amount": "금액",
+        "card_company": "카드/수단",
+        "approval_no": "승인번호",
+        "pay_status": "상태",
+    }
+    diffs = []
+    for key in sorted(set(before) | set(after)):
+        b = before.get(key)
+        a = after.get(key)
+        if b is None:
+            diffs.append({"kind": "added", "before": None, "after": a, "changes": []})
+        elif a is None:
+            diffs.append({"kind": "removed", "before": b, "after": None, "changes": []})
+        else:
+            changes = []
+            for field, label in labels.items():
+                if _norm(field, b.get(field)) != _norm(field, a.get(field)):
+                    changes.append({"field": field, "label": label,
+                                    "before": b.get(field), "after": a.get(field)})
+            if changes:
+                diffs.append({"kind": "changed", "before": b, "after": a, "changes": changes})
+
+    def _sort_key(d):
+        r = d.get("after") or d.get("before") or {}
+        return (str(r.get("pay_datetime") or ""), str(r.get("customer_name") or ""), str(r.get("receipt_no") or ""))
+    diffs.sort(key=_sort_key)
+    return diffs
 
 
 def _closing_guess_guardians(conn, pay_date: str, slot: str, branch_key: str, label: str, amount: int) -> str:
