@@ -17617,6 +17617,9 @@ def _eod_alert_candidates(lookback_days: int = 56) -> dict:
         pm = pm_map.get(ic)
         if not pm or pm["is_consumable"] or pm["order_excluded"]:
             continue
+        # 거래처별 발주 허용 지점 제한 (뉴텍월드=김해/부산/세종/일산 등) — 정기 발주와 동일 규칙
+        if not _vendor_branch_allowed(pm["supplier"] or "", r["item_name"] or "", bn):
+            continue
         daily = (r["qty"] or 0) / float(lookback_days)
         if daily <= 0:
             continue
@@ -20904,6 +20907,24 @@ AUTO_SAFETY_ARRIVAL_LAG = {"weekly": 3, "monthly": 5}    # 발주~입고 공백 
 # ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
 FUNERAL_ORDER_CATEGORIES = {"유골함", "수의보", "수의", "스톤함", "관", "기억머문담", "요람", "시범판매"}
 
+# 거래처별 발주 허용 지점 — 여기 등록된 거래처의 품목은 해당 지점에서만 발주 후보에 포함.
+# 최근 판매·재고 데이터와 무관하게 고정 적용한다 (다른 지점에서 판매가 잡혀도 발주하지 않음).
+# 뉴텍월드는 김해/부산/세종/일산 전용 (2026-12-08 사용자 지시).
+VENDOR_ALLOWED_BRANCHES = {
+    "뉴텍월드": {"김해점", "부산점", "세종점", "경기 일산점"},
+}
+
+
+def _vendor_branch_allowed(supplier: str, item_name: str, branch_name: str) -> bool:
+    """거래처별 발주 허용 지점 판정. supplier가 비면 상품명 [거래처] 접두사로 판정한다."""
+    vendor = (supplier or "").strip() or _dst_vendor_prefix(item_name)
+    vendor = _DST_VENDOR_NAME_MAP.get(vendor, vendor)
+    allowed = VENDOR_ALLOWED_BRANCHES.get(vendor)
+    if not allowed:
+        return True
+    return branch_name in allowed
+
+
 DORMANT_INACTIVE_DAYS = 180  # 이 기간 판매/구매 모두 없으면 지점 미사용 품목으로 안전재고에서 제외
 _last_dormant_sweep_date = None  # 프로세스별 스윕 실행일 (하루 1회 가드)
 
@@ -21161,7 +21182,8 @@ async def _compute_purchase_order_candidates() -> dict:
             auto_detail.append({
                 "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
                 "manual_qty": int(safety_qty or 0), "auto_qty": 0,
-                "eff_qty": int(safety_qty or 0), "sale_days": 0, "cycle": "excluded"})
+                "eff_qty": int(safety_qty or 0), "sale_days": 0, "cycle": "excluded",
+                "daily_avg": round((_st or {}).get("avg", 0), 2)})
             continue
 
         lead_time_days = (pm["lead_time_days"] if pm and pm["lead_time_days"] is not None else 0)
@@ -21224,7 +21246,7 @@ async def _compute_purchase_order_candidates() -> dict:
             "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
             "manual_qty": int(safety_qty or 0), "auto_qty": auto_qty,
             "eff_qty": int(eff_safety), "sale_days": (stat or {}).get("sale_days", 0),
-            "cycle": cycle})
+            "cycle": cycle, "daily_avg": round((stat or {}).get("avg", 0), 2)})
 
         # 2. 현재고 >= 실효 안전재고면 제외 (재고 충분)
         current_qty = raw_map.get((branch_code, item_code), 0)
@@ -21254,6 +21276,11 @@ async def _compute_purchase_order_candidates() -> dict:
             })
             continue
 
+        # 5. 거래처별 발주 허용 지점 제한 (뉴텍월드=김해/부산/세종/일산 등)
+        #    최근 판매 데이터가 다른 지점에 잡혀도 허용 지점 외에서는 발주하지 않는다.
+        if not _vendor_branch_allowed((pm["supplier"] or "") if pm else "", item_name, branch_name):
+            continue
+
         # ── 여기까지 통과 = 발주 대상 확정 ──
         if cycle == "none":
             continue
@@ -21272,7 +21299,8 @@ async def _compute_purchase_order_candidates() -> dict:
             "moq": moq,
             "final_qty": final_qty,
             "lead_time_days": lead_time_days,
-            "current_qty": current_qty
+            "current_qty": current_qty,
+            "daily_avg": round((stat or {}).get("avg", 0), 2)
         }
 
         if cycle == "monthly":
@@ -21291,6 +21319,7 @@ async def _compute_purchase_order_candidates() -> dict:
         "pending_report": pending_report,
         "auto_detail": auto_detail,
         "excluded_with_sales": excluded_review,
+        "vendor_branch_rules": {v: sorted(bs) for v, bs in VENDOR_ALLOWED_BRANCHES.items()},
     }
 
 
