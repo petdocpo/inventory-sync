@@ -2850,6 +2850,9 @@ def init_db():
         conn.execute(
             "ALTER TABLE IF EXISTS product_master ADD COLUMN IF NOT EXISTS order_excluded_auto INTEGER"
         )
+        conn.execute(
+            "ALTER TABLE IF EXISTS product_master ADD COLUMN IF NOT EXISTS manual_safety_override BOOLEAN DEFAULT FALSE"
+        )
     else:
         _pm_tbl = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='product_master'"
@@ -2860,6 +2863,8 @@ def init_db():
                 conn.execute("ALTER TABLE product_master ADD COLUMN order_cycle TEXT")
             if "order_excluded_auto" not in _pm_existing:
                 conn.execute("ALTER TABLE product_master ADD COLUMN order_excluded_auto INTEGER")
+            if "manual_safety_override" not in _pm_existing:
+                conn.execute("ALTER TABLE product_master ADD COLUMN manual_safety_override BOOLEAN DEFAULT FALSE")
 
     # vendor_master 유비플러스 구매처 상세 컬럼 보강 (additive)
     # vendor_master는 init_db에서 생성하지 않는 테이블이라 존재 여부를 먼저 확인한다.
@@ -21085,7 +21090,7 @@ async def _compute_purchase_order_candidates() -> dict:
 
     # ── 4) product_master에서 item_code별 대표 1행 (리드타임/MOQ/소모품여부/전체미발주 - 상품별 공통값) ──
     pm_rows = conn.execute(
-        "SELECT DISTINCT ON (item_code) id, item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category "
+        "SELECT DISTINCT ON (item_code) id, item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category, manual_safety_override "
         "FROM product_master WHERE item_code IS NOT NULL AND item_code != '' "
         "ORDER BY item_code, id"
     ).fetchall()
@@ -21235,10 +21240,14 @@ async def _compute_purchase_order_candidates() -> dict:
             if safety_qty > 0:
                 auto_qty = min(auto_qty, int(safety_qty) * AUTO_SAFETY_MAX_RATIO)
         item_min = min_safe_map.get(item_code) or 0
-        eff_safety = max(safety_qty, auto_qty, item_min)
+        manual_override = bool(pm["manual_safety_override"]) if pm and "manual_safety_override" in pm.keys() else False
+        if manual_override and safety_qty > 0:
+            eff_safety = max(safety_qty, item_min)
+        else:
+            eff_safety = max(safety_qty, auto_qty, item_min)
         # 판매량 부족으로 안전재고가 0에 수렴하는 비소모품은 최소 1 LOT까지 유지
         # (하한 = MOQ, MOQ=1이면 3개 — 소진 시 재주문이 걸리도록)
-        if not _is_consumable_item:
+        if (not _is_consumable_item) and not (manual_override and safety_qty > 0):
             _floor = moq if moq > 1 else 3
             if eff_safety < _floor:
                 eff_safety = _floor
@@ -21246,7 +21255,8 @@ async def _compute_purchase_order_candidates() -> dict:
             "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
             "manual_qty": int(safety_qty or 0), "auto_qty": auto_qty,
             "eff_qty": int(eff_safety), "sale_days": (stat or {}).get("sale_days", 0),
-            "cycle": cycle, "daily_avg": round((stat or {}).get("avg", 0), 2)})
+            "cycle": cycle, "daily_avg": round((stat or {}).get("avg", 0), 2),
+            "manual_override": manual_override})
 
         # 2. 현재고 >= 실효 안전재고면 제외 (재고 충분)
         current_qty = raw_map.get((branch_code, item_code), 0)
@@ -21583,6 +21593,7 @@ async def purchase_order_product_settings_page(
     search_item: str = "",
     filter_branch: str = "",
     filter_consumable: str = "",
+    filter_manual: str = "",
     sort_by: str = "item_name",
     sort_dir: str = "asc",
     show_hidden: str = ""
@@ -21614,6 +21625,8 @@ async def purchase_order_product_settings_page(
         query += " AND is_consumable = TRUE"
     elif filter_consumable == "no":
         query += " AND is_consumable = FALSE"
+    if filter_manual == "yes":
+        query += " AND manual_safety_override = TRUE"
     query += f" ORDER BY {sort_by} {sort_dir_sql} LIMIT 300"
     rows = conn.execute(query, params).fetchall()
 
@@ -21669,7 +21682,7 @@ async def purchase_order_product_settings_page(
     import html as _h
     rows_html = ""
     if not rows:
-        rows_html = '<tr><td colspan="17" style="text-align:center;padding:20px;color:#888;">등록된 상품이 없습니다.</td></tr>'
+        rows_html = '<tr><td colspan="19" style="text-align:center;padding:20px;color:#888;">등록된 상품이 없습니다.</td></tr>'
     else:
         for r in rows:
             consumable_checked = "checked" if r["is_consumable"] else ""
@@ -21716,6 +21729,7 @@ async def purchase_order_product_settings_page(
                 <option value="none" {'selected' if _sel_cycle == 'none' else ''}>미발주</option>
               </select></td>
               <td class="pm-col-minsafe"><input type="number" class="pm-minsafe" data-id="{r['id']}" value="{r['min_safety_qty'] if r['min_safety_qty'] is not None else ''}" min="0" placeholder="공통" style="width:80px;"></td>
+              <td class="pm-col-manualsafe" style="text-align:center;" title="체크 시 자동 계산보다 지점별 수동 안전재고를 우선 사용합니다."><input type="checkbox" class="pm-manualsafe" data-id="{r['id']}" {'checked' if r['manual_safety_override'] else ''} style="width:18px;height:18px;"></td>
               <td class="pm-col-consumable" style="text-align:center;"><input type="checkbox" class="pm-consumable" data-id="{r['id']}" {consumable_checked} style="width:18px;height:18px;"></td>
               <td class="pm-col-category"><input type="text" class="pm-category" data-id="{r['id']}" value="{r['category'] or ''}"></td>
               <td class="pm-col-ptype"><input type="text" class="pm-ptype" data-id="{r['id']}" value="{r['product_type'] or ''}"></td>
@@ -21745,7 +21759,7 @@ async def purchase_order_product_settings_page(
 
     <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;">
       <p style="font-size:13px;color:#1E40AF;">상품별 단가, 거래처, 과세설정, 리드타임, MOQ, 소모품 여부를 관리합니다. 발주서 자동생성 시 이 정보를 사용합니다.</p>
-      <p style="font-size:12px;color:#B45309;margin-top:6px;">발주 방식(자동/정기/월 발주/미발주)은 품번 단위로 모든 지점에 함께 저장됩니다. '자동'은 저장값을 비워 거래처 규칙·월 발주 예외·기본값으로 판정합니다. 미발주는 전체 미발주(숨김)와 연동됩니다.</p>
+      <p style="font-size:12px;color:#B45309;margin-top:6px;">발주 방식(자동/정기/월 발주/미발주)과 수동 안전재고 우선은 품번 단위로 모든 지점에 함께 저장됩니다. '자동'은 저장값을 비워 거래처 규칙·월 발주 예외·기본값으로 판정합니다. 미발주는 전체 미발주(숨김)와 연동됩니다.</p>
     </div>
 
     <div class="card" style="background:#FAF5FF;border:1px solid #DDD6FE;">
@@ -21786,6 +21800,7 @@ async def purchase_order_product_settings_page(
           <option value="none">미발주</option>
         </select>
         <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="pmConsumable"> 소모품</label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;" title="자동 계산보다 지점별 수동 안전재고를 우선 사용"><input type="checkbox" id="pmManualSafety"> 수동 안전재고 우선</label>
         <button class="btn" type="button" onclick="addPmItem()">추가</button>
       </div>
       <div id="pmAddResult" style="margin-top:8px;font-size:13px;"></div>
@@ -21813,6 +21828,7 @@ async def purchase_order_product_settings_page(
           <option value="yes" {'selected' if filter_consumable == 'yes' else ''}>소모품만</option>
           <option value="no" {'selected' if filter_consumable == 'no' else ''}>일반상품만</option>
         </select>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;"><input type="checkbox" name="filter_manual" value="yes" {'checked' if filter_manual == 'yes' else ''} onchange="this.form.submit()"> 수동 우선만</label>
         <label style="display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;"><input type="checkbox" name="show_hidden" value="1" {'checked' if show_hidden else ''} onchange="this.form.submit()"> 숨김 상품도 보기</label>
         <button class="btn" type="submit">검색</button>
         <a href="/master/purchase-order/product-settings" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">초기화</a>
@@ -21843,7 +21859,7 @@ async def purchase_order_product_settings_page(
         <p style="font-size:11px;color:#888;margin:6px 0 0 0;">체크한 행들을 품번 기준으로 묶어 같은 지점 설정을 한 번에 저장합니다. 월예외는 품명 기준으로 묶입니다.</p>
       </div>
 
-      <table class="pm-table" data-colkey="pm-main" data-colw data-colver="2026-11-24" style="table-layout:fixed;min-width:1600px;"><colgroup><col style="width:44px"><col style="width:100px"><col style="width:180px"><col style="width:110px"><col style="width:100px"><col style="width:120px"><col style="width:80px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:110px"><col style="width:140px"><col style="width:130px"><col style="width:140px"></colgroup>
+      <table class="pm-table" data-colkey="pm-main" data-colw data-colver="2026-12-08" style="table-layout:fixed;min-width:1680px;"><colgroup><col style="width:44px"><col style="width:100px"><col style="width:180px"><col style="width:110px"><col style="width:100px"><col style="width:120px"><col style="width:80px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:80px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:110px"><col style="width:140px"><col style="width:130px"><col style="width:140px"></colgroup>
         <thead><tr>
           <th style="text-align:center;"><input type="checkbox" id="pmCheckAll" onclick="togglePmCheckAll(this)" style="width:18px;height:18px;"></th>
           <th class="pm-col-branch">지점</th>
@@ -21856,6 +21872,7 @@ async def purchase_order_product_settings_page(
           <th class="pm-col-moq" style="cursor:pointer;" onclick="sortPm('moq')">MOQ {'▲' if sort_by=='moq' and sort_dir=='asc' else ('▼' if sort_by=='moq' else '')}</th>
           <th class="pm-col-cycle" title="발주 방식: 정기(주간)/월 발주/미발주. 미발주는 전체 미발주(숨김)와 연동됩니다. 지점 월 발주 예외(지방점 주발주 제외)는 이 설정보다 우선합니다.">발주 방식</th>
           <th class="pm-col-minsafe" title="상품별 최소 안전재고. 비워두면 안전재고 판매 기반 비교의 공통 최소값을 씁니다.">최소 안전재고</th>
+          <th class="pm-col-manualsafe" title="체크 시 자동 계산보다 지점별 수동 안전재고를 우선 사용합니다. 품번 단위로 모든 지점에 함께 저장됩니다.">수동 우선</th>
           <th class="pm-col-consumable" style="cursor:pointer;" onclick="sortPm('is_consumable')">소모품(체크 시, 발주) {'▲' if sort_by=='is_consumable' and sort_dir=='asc' else ('▼' if sort_by=='is_consumable' else '')}</th>
           <th class="pm-col-category">품류</th>
           <th class="pm-col-ptype">종류</th>
@@ -22034,6 +22051,7 @@ async def purchase_order_product_settings_page(
         const leadTime = parseInt(document.getElementById('pmLeadTime').value) || 0;
         const moq = parseInt(document.getElementById('pmMoq').value) || 1;
         const consumable = document.getElementById('pmConsumable').checked;
+        const manualSafety = document.getElementById('pmManualSafety').checked;
         const cycle = document.getElementById('pmCycle').value;
         if (!branch || !name) {{ alert('지점명과 상품명을 입력하세요.'); return; }}
         const res = await fetch('/master/purchase-order/product-master/save', {{
@@ -22041,7 +22059,7 @@ async def purchase_order_product_settings_page(
           body: JSON.stringify({{
             branch_name: branch, item_name: name, item_code: code, purchase_price: price,
             supplier: supplier, tax_setting: tax, lead_time_days: leadTime, moq: moq, is_consumable: consumable,
-            order_cycle: cycle
+            manual_safety_override: manualSafety, order_cycle: cycle
           }})
         }});
         if (res.ok) {{ location.reload(); }} else {{
@@ -22056,6 +22074,7 @@ async def purchase_order_product_settings_page(
         const moqEl = document.querySelector('.pm-moq[data-id="' + id + '"]');
         const minEl = document.querySelector('.pm-minsafe[data-id="' + id + '"]');
         const consumableEl = document.querySelector('.pm-consumable[data-id="' + id + '"]');
+        const manualSafeEl = document.querySelector('.pm-manualsafe[data-id="' + id + '"]');
         const cycleEl = document.querySelector('.pm-cycle[data-id="' + id + '"]');
         const categoryEl = document.querySelector('.pm-category[data-id="' + id + '"]');
         const ptypeEl = document.querySelector('.pm-ptype[data-id="' + id + '"]');
@@ -22069,6 +22088,7 @@ async def purchase_order_product_settings_page(
             moq: parseInt(moqEl.value) || 1,
             min_safety_qty: (minEl && minEl.value.trim() !== '') ? Math.max(0, parseInt(minEl.value) || 0) : null,
             is_consumable: consumableEl.checked,
+            manual_safety_override: manualSafeEl ? manualSafeEl.checked : false,
             order_cycle: cycleEl ? cycleEl.value : undefined,
             category: categoryEl.value.trim(),
             product_type: ptypeEl.value.trim(),
@@ -22157,6 +22177,7 @@ async def purchase_order_product_settings_page(
             moq: parseInt(moqEl.value) || 1,
             min_safety_qty: (minEl && minEl.value.trim() !== '') ? Math.max(0, parseInt(minEl.value) || 0) : null,
             is_consumable: consumableEl.checked,
+            manual_safety_override: manualSafeEl ? manualSafeEl.checked : false,
             order_cycle: cycleEl ? cycleEl.value : undefined,
             category: categoryEl.value.trim(),
             product_type: ptypeEl.value.trim(),
@@ -22861,6 +22882,29 @@ def _parse_order_cycle(v):
     return n
 
 
+def _set_manual_safety_override(conn, row_ids, enabled, now):
+    """선택한 행과 품번이 같은 모든 지점 행에 수동 안전재고 우선 여부를 함께 저장한다."""
+    ids = [int(i) for i in row_ids]
+    if not ids:
+        return
+    ph = ",".join("?" for _ in ids)
+    found = conn.execute(f"SELECT id, item_code FROM product_master WHERE id IN ({ph})", ids).fetchall()
+    codes = sorted({r["item_code"] for r in found if (r["item_code"] or "").strip()})
+    no_code_ids = [int(r["id"]) for r in found if not (r["item_code"] or "").strip()]
+    targets = []
+    if codes:
+        cph = ",".join("?" for _ in codes)
+        targets.append((f"item_code IN ({cph})", list(codes)))
+    if no_code_ids:
+        nph = ",".join("?" for _ in no_code_ids)
+        targets.append((f"id IN ({nph})", no_code_ids))
+    for where, params in targets:
+        conn.execute(
+            f"UPDATE product_master SET manual_safety_override=?, updated_at=? WHERE {where}",
+            [bool(enabled), now] + params
+        )
+
+
 def _set_order_cycle(conn, row_ids, value, now):
     """선택한 행과 품번이 같은 모든 지점 행에 발주 방식을 함께 저장한다.
     (품번 단위 공통 속성이므로 _set_min_safety_qty와 같은 동기 저장 규칙)
@@ -22938,6 +22982,8 @@ async def purchase_order_product_master_save(request: Request, session_token: st
     lead_time_days = data.get("lead_time_days", 0)
     moq = data.get("moq", 1)
     is_consumable = bool(data.get("is_consumable", False))
+    manual_provided = "manual_safety_override" in data
+    manual_safety_override = bool(data.get("manual_safety_override", False))
     category = (data.get("category") or "").strip() or None
     product_type = (data.get("product_type") or "").strip() or None
     consumable_type = (data.get("consumable_type") or "").strip() or None
@@ -22975,6 +23021,8 @@ async def purchase_order_product_master_save(request: Request, session_token: st
             _set_min_safety_qty(conn, [row_id], min_safety_qty, now)
         if cycle_provided:
             _set_order_cycle(conn, [row_id], order_cycle, now)
+        if manual_provided:
+            _set_manual_safety_override(conn, [row_id], manual_safety_override, now)
     else:
         if not branch_name or not item_name:
             conn.close()
@@ -23009,6 +23057,12 @@ async def purchase_order_product_master_save(request: Request, session_token: st
                     "SELECT id FROM product_master WHERE branch_name=? AND item_name=?",
                     (branch_name, item_name)).fetchall()]
             _set_order_cycle(conn, _ids, order_cycle, now)
+        if manual_provided:
+            if item_code:
+                _ids = [r["id"] for r in conn.execute("SELECT id FROM product_master WHERE item_code=?", (item_code,)).fetchall()]
+            else:
+                _ids = [r["id"] for r in conn.execute("SELECT id FROM product_master WHERE branch_name=? AND item_name=?", (branch_name, item_name)).fetchall()]
+            _set_manual_safety_override(conn, _ids, manual_safety_override, now)
     conn.commit()
     conn.close()
     return JSONResponse(content={"status": "ok"})
@@ -23046,6 +23100,7 @@ async def purchase_order_product_master_bulk_save(request: Request, session_toke
     errors = []
     min_changes = {}
     cycle_changes = {}
+    manual_changes = {}
     for r in rows:
         row_id = r.get("id")
         if not row_id:
@@ -23082,6 +23137,8 @@ async def purchase_order_product_master_bulk_save(request: Request, session_toke
                 cycle_changes[int(row_id)] = _parse_order_cycle(r.get("order_cycle"))
             except (ValueError, TypeError):
                 errors.append(f"id={row_id}: 발주 방식 값이 올바르지 않습니다")
+        if "manual_safety_override" in r:
+            manual_changes[int(row_id)] = bool(r.get("manual_safety_override"))
 
     for rid, val in min_changes.items():
         try:
@@ -23095,6 +23152,11 @@ async def purchase_order_product_master_bulk_save(request: Request, session_toke
             _set_order_cycle(conn, [rid], cyc, now)
         except Exception as e:
             errors.append(f"id={rid} 발주 방식: {str(e)}")
+    for rid, enabled in manual_changes.items():
+        try:
+            _set_manual_safety_override(conn, [rid], enabled, now)
+        except Exception as e:
+            errors.append(f"id={rid} 수동 안전재고 우선: {str(e)}")
 
     conn.commit()
     conn.close()
