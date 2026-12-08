@@ -11316,6 +11316,25 @@ async def scan_post(request: Request, data: Dict[str, str]):
         return JSONResponse({"detail": "Gone"}, status_code=410)
     delta = 1 if data.get("scan_type") == "IN" else -1
     new_qty = adjust_quantity(data["branch_code"], data["item_code"], delta)
+    try:
+        conn = get_conn()
+        item = conn.execute(
+            "SELECT item_name, branch_name FROM items WHERE branch_code=? AND item_code=?",
+            (data["branch_code"], data["item_code"])
+        ).fetchone()
+        item_name = item["item_name"] if item else data["item_code"]
+        branch_name = item["branch_name"] if item else data["branch_code"]
+        now = datetime.now().isoformat()
+        device_info = request.headers.get("user-agent", "")[:255]
+        client_ip = request.client.host if request.client else ""
+        conn.execute(
+            "INSERT INTO scan_log (branch_code, branch_name, item_name, item_code, scan_type, result_quantity, scanned_at, device_info, client_ip, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (data["branch_code"], branch_name, item_name, data["item_code"], data.get("scan_type"), new_qty, now, device_info, client_ip, request_id)
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
     return {"status": "scanned", "scan_type": data.get("scan_type"), "new_quantity": new_qty}
 
 
