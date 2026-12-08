@@ -2648,6 +2648,25 @@ def init_db():
         )
     """)
 
+    # 안전재고 휴면 제외 — 최근 180일 판매/구매 없는 지점×상품을 안전재고에서 제외한 기록.
+    # 제외는 고정되며, 이후 판매/구매 활동이 생기면 재등록 알럿 대상이 된다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS safety_stock_dormant (
+            {{pk}},
+            branch_name TEXT NOT NULL,
+            branch_code TEXT,
+            item_code TEXT,
+            item_name TEXT NOT NULL,
+            qty INTEGER,
+            moq INTEGER,
+            reason TEXT,
+            excluded_at TEXT,
+            dismissed_at TEXT,
+            reactivated_at TEXT,
+            UNIQUE(branch_name, item_name)
+        )
+    """)
+
     # 긴급발주 알림 발송 이력 — 최근 N일 내 알림 보낸 지점×품번은 후보에서 제외 (중복 알림 방지)
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS eod_alert_log (
@@ -20867,6 +20886,60 @@ AUTO_SAFETY_ARRIVAL_LAG = {"weekly": 3, "monthly": 5}    # 발주~입고 공백 
 # ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
 FUNERAL_ORDER_CATEGORIES = {"유골함", "수의보", "수의", "스톤함", "관", "기억머문담", "요람", "시범판매"}
 
+DORMANT_INACTIVE_DAYS = 180  # 이 기간 판매/구매 모두 없으면 지점 미사용 품목으로 안전재고에서 제외
+_last_dormant_sweep_date = None  # 프로세스별 스윕 실행일 (하루 1회 가드)
+
+
+def _safety_stock_dormant_sweep(conn, today_iso: str) -> int:
+    """최근 180일 판매/구매 없는 안전재고 행을 삭제하고 safety_stock_dormant에 기록.
+
+    제외는 고정 — 수동 재등록 전까지 안전재고/발주 계산에 나타나지 않는다.
+    수동으로 다시 등록된 행(안전재고에 같은 지점×상품이 있음)은 dormant 기록을 reactivated 처리해
+    알럿이 뜨지 않게 한다. 반환: 새로 제외한 행 수.
+    """
+    from datetime import timedelta as _td, date as _date
+    cutoff = (_date.fromisoformat(today_iso) - _td(days=DORMANT_INACTIVE_DAYS)).isoformat()
+    # 수동 재등록 감지 — dormant인데 안전재고에 다시 존재하면 reactivated 마킹
+    conn.execute(
+        "UPDATE safety_stock_dormant SET reactivated_at=? WHERE reactivated_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM safety_stock s WHERE s.branch_name=safety_stock_dormant.branch_name "
+        "AND s.item_name=safety_stock_dormant.item_name)",
+        (today_iso,))
+    # 신규 휴면 제외 — 품번 기준 우선, 품번 없는 행은 상품명으로 판정
+    rows = conn.execute("SELECT id, branch_name, item_name, item_code, qty, moq FROM safety_stock").fetchall()
+    sales_act = {(r[0], r[1]) for r in conn.execute(
+        "SELECT DISTINCT branch_name, item_code FROM sales_records WHERE sale_date >= ? AND item_code <> ''", (cutoff,)).fetchall()}
+    sales_act_nm = {(r[0], r[1]) for r in conn.execute(
+        "SELECT DISTINCT branch_name, item_name FROM sales_records WHERE sale_date >= ? AND (item_code IS NULL OR item_code='')", (cutoff,)).fetchall()}
+    purch_act = {(r[0], r[1]) for r in conn.execute(
+        "SELECT DISTINCT branch_name, item_code FROM purchase_records WHERE purchase_datetime >= ? AND item_code <> ''", (cutoff,)).fetchall()}
+    purch_act_nm = {(r[0], r[1]) for r in conn.execute(
+        "SELECT DISTINCT branch_name, item_name FROM purchase_records WHERE purchase_datetime >= ? AND (item_code IS NULL OR item_code='')", (cutoff,)).fetchall()}
+    dormant_keys = {(r[0], r[1]) for r in conn.execute(
+        "SELECT branch_name, item_name FROM safety_stock_dormant WHERE reactivated_at IS NULL").fetchall()}
+    bc_map = {b["branch_name"]: b["branch_code"] for b in get_branches(branch_type='branch')}
+    removed = 0
+    for r in rows:
+        key = (r["branch_name"], r["item_name"])
+        if key in dormant_keys:
+            continue
+        ic = r["item_code"] or ""
+        if ic:
+            active = (r["branch_name"], ic) in sales_act or (r["branch_name"], ic) in purch_act
+        else:
+            active = (r["branch_name"], r["item_name"]) in sales_act_nm or (r["branch_name"], r["item_name"]) in purch_act_nm
+        if active:
+            continue
+        conn.execute(
+            "INSERT INTO safety_stock_dormant (branch_name, branch_code, item_code, item_name, qty, moq, reason, excluded_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (branch_name, item_name) DO NOTHING",
+            (r["branch_name"], bc_map.get(r["branch_name"], ""), ic, r["item_name"],
+             r["qty"], r.get("moq"), "inactive_180d", today_iso))
+        conn.execute("DELETE FROM safety_stock WHERE id=?", (r["id"],))
+        removed += 1
+    return removed
+
+
 
 def _auto_safety_daily_stats(conn, window_days: int = AUTO_SAFETY_WINDOW_DAYS) -> dict:
     """최근 window_days 일간 지점x품번별 일판매량 통계 — 자동 안전재고 계산용.
@@ -20940,6 +21013,18 @@ async def _compute_purchase_order_candidates() -> dict:
     import math
 
     conn = get_conn()
+
+    # 휴면 안전재고 스윕 — 프로세스당 하루 1회. 180일 무활동 행을 안전재고에서 제외(고정)한다.
+    if globals().get("_last_dormant_sweep_date") != _kst_now().date().isoformat():
+        try:
+            _safety_stock_dormant_sweep(conn, _kst_now().date().isoformat())
+            conn.commit()
+            globals()["_last_dormant_sweep_date"] = _kst_now().date().isoformat()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     # ── 1) 안전재고 전체 조회 (지점x상품 기준, 발주 대상 후보의 베이스)
     #    수동값(qty)은 신규·프로모션용 보조 — 자동 계산값이 메인이라 qty=0 행도 후보에 포함한다.
@@ -29462,7 +29547,7 @@ async def closing_guide_file(id: int = 0, session_token: str = Cookie(default=No
 # ── 문의 접수 (/inquiry) — 헤더 '문의' 버튼. 마스터는 /master/inquiries에서 확인·읽음 처리 ──
 INQUIRY_PHOTO_MAX = 3
 INQUIRY_PHOTO_MAX_BYTES = 3 * 1024 * 1024
-INQUIRY_NOTIFY_BRANCH = os.getenv("INQUIRY_NOTIFY_BRANCH", "admin_ops").strip() or "admin_ops"
+INQUIRY_NOTIFY_BRANCH = os.getenv("INQUIRY_NOTIFY_BRANCH", STOCK_CLOSING_TEST_BRANCH_CODE).strip() or STOCK_CLOSING_TEST_BRANCH_CODE
 
 
 @app.get("/inquiry", response_class=HTMLResponse)
