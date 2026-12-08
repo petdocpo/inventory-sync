@@ -34472,7 +34472,7 @@ async def safety_stock_compare_page(
         <table class="sc-table">
           <thead><tr>
             <th>선택</th><th>지점</th><th>상품명</th><th>품번</th><th class="sc-num">리드타임</th><th class="sc-num">기간 판매</th>
-            <th class="sc-num">일평균</th><th class="sc-num">MOQ</th><th class="sc-num">최소</th><th class="sc-num">현재</th><th class="sc-num" title="수동값 0 전환 전 등록돼 있던 안전재고">기존 수동</th><th class="sc-num">추천</th><th class="sc-num">발주 시 수량</th><th class="sc-num">증감</th><th>상태</th>
+            <th class="sc-num">일평균</th><th class="sc-num">MOQ</th><th class="sc-num">최소</th><th class="sc-num">현재</th><th class="sc-num" title="엑셀 업로드/수동 저장으로 마지막 등록된 안전재고">최신 수동</th><th class="sc-num">추천</th><th class="sc-num">발주 시 수량</th><th class="sc-num">증감</th><th>상태</th>
           </tr></thead>
           <tbody>{body}</tbody>
         </table>
@@ -34671,7 +34671,7 @@ async def safety_stock_compare_export(
     ws = wb.active
     ws.title = "비교"
     headers = ["지점", "상품명", "품번", "리드타임", "기간 판매", "일평균", "MOQ", "최소값", "최소값 구분",
-               "현재", "기존 수동", "추천", "발주 시 수량", "증감", "상태"]
+               "현재", "최신 수동", "추천", "발주 시 수량", "증감", "상태"]
     ws.append(headers)
     for c in ws[1]:
         c.fill = head_fill
@@ -34866,7 +34866,7 @@ async def safety_stock_page(
       <h3 style="margin-bottom:8px;">엑셀 업로드 (안전재고 일괄 등록/갱신)</h3>
       <p style="font-size:12px;color:#1E40AF;margin-bottom:8px;">
         헤더 2행 형식(1행 제목, 2행 컬럼명, 3행부터 데이터). 컬럼 위치: <b>B=지점 / D=상품명 / E=품번 / J=지점설정재고(발주 기준)</b><br>
-        (지점+상품명 기준으로 이미 있으면 덮어씁니다.)
+        (지점+상품명 기준으로 이미 있으면 덮어쓰고, 판매 기반 비교의 최신 수동값도 같은 수량으로 갱신합니다.)
       </p>
       <input type="file" id="ssExcelFile" accept=".xlsx,.xls">
       <button class="btn" type="button" onclick="uploadSsExcel()">업로드</button>
@@ -35070,20 +35070,21 @@ async def safety_stock_save(request: Request, session_token: str = Cookie(defaul
     conn = get_conn()
     if row_id:
         conn.execute(
-            "UPDATE safety_stock SET qty=?, updated_at=? WHERE id=?",
-            (qty, now, row_id)
+            "UPDATE safety_stock SET qty=?, manual_qty_prev=?, updated_at=? WHERE id=?",
+            (qty, qty, now, row_id)
         )
     else:
         if not branch_name or not item_name:
             conn.close()
             return JSONResponse(status_code=400, content={"detail": "지점과 상품명을 입력하세요."})
         conn.execute("""
-            INSERT INTO safety_stock (branch_name, item_name, item_code, qty, safety_qty, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO safety_stock (branch_name, item_name, item_code, qty, safety_qty, manual_qty_prev, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (branch_name, item_name) DO UPDATE SET
                 item_code=excluded.item_code, qty=excluded.qty,
-                safety_qty=excluded.safety_qty, updated_at=excluded.updated_at
-        """, (branch_name, item_name, item_code, qty, qty, now))
+                safety_qty=excluded.safety_qty, manual_qty_prev=excluded.manual_qty_prev,
+                updated_at=excluded.updated_at
+        """, (branch_name, item_name, item_code, qty, qty, qty, now))
     conn.commit()
     conn.close()
     return JSONResponse(content={"status": "ok"})
@@ -35138,12 +35139,13 @@ async def safety_stock_upload(request: Request, session_token: str = Cookie(defa
             continue
 
         conn.execute("""
-            INSERT INTO safety_stock (branch_name, item_name, item_code, qty, safety_qty, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO safety_stock (branch_name, item_name, item_code, qty, safety_qty, manual_qty_prev, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (branch_name, item_name) DO UPDATE SET
                 item_code=excluded.item_code, qty=excluded.qty,
-                safety_qty=excluded.safety_qty, updated_at=excluded.updated_at
-        """, (branch_name, item_name, item_code, qty, qty, now))
+                safety_qty=excluded.safety_qty, manual_qty_prev=excluded.manual_qty_prev,
+                updated_at=excluded.updated_at
+        """, (branch_name, item_name, item_code, qty, qty, qty, now))
         inserted += 1
 
     conn.commit()
