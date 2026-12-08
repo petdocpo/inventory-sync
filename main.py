@@ -5886,6 +5886,7 @@ async def stock_closing_verify(
 
     save_by_id = {s["id"]: s for s in saves}
     rows_html = ""
+    simple_rows_html = ""
     bsum = {}
     for l in lines:
         s = save_by_id.get(l["save_id"]) or {}
@@ -5951,6 +5952,15 @@ async def stock_closing_verify(
             f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
             "</tr>"
         )
+        simple_rows_html += (
+            "<tr>"
+            f"<td>{_html.escape(str(s.get('branch_code') or bk))}</td>"
+            f"<td>{_html.escape(str(l['item_name'] or ''))}</td>"
+            f"<td style='text-align:right;font-weight:bold;'>{counted if counted is not None else '-'}</td>"
+            f"<td style='text-align:right;font-size:11px;color:#666;'>{refl_txt}</td>"
+            f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
+            "</tr>"
+        )
 
     sum_html = ""
     if bsum:
@@ -5963,8 +5973,8 @@ async def stock_closing_verify(
         sum_html = ('<div class="card" style="margin-bottom:12px;font-size:13px;">'
                     '<b>지점별 요약</b><div style="margin-top:6px;">' + chips + '</div>'
                     '<div style="font-size:11px;color:#888;margin-top:6px;">'
-                    '✅ 반영됨 = 현재 UPS 재고가 실사수량과 일치 · ⚠️ = 마감 후 UPS 변동 있으나 실사와 불일치 남음 · '
-                    '❓ = UPS 데이터 없음/마감 후 변동 없음</div></div>')
+                    '✅ = 마감 후 UPS가 실사수량에 맞춰진 기록 있음 · ⚠️ = 변동은 있지만 아직 실사와 다름 · '
+                    '❓ = 변동 없음 또는 UPS 데이터 없음</div></div>')
 
     date_nav = ('<form method="get" action="/stock-closing/verify" style="display:flex;gap:6px;align-items:center;">'
                 '<input type="date" name="date" value="' + date_str + '" style="padding:6px;border:1px solid #CBD5E1;border-radius:6px;">'
@@ -5985,14 +5995,22 @@ async def stock_closing_verify(
                                '이 날짜의 마감은 완료됐지만 저장된 비교 품목이 없습니다. '
                                '실사 입력/오차가 있는 품목이 없던 마감이면 이 화면에 표시할 행이 없습니다.</div>')
         body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + empty_lines_msg + sum_html
-                + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
+                + '<div class="card" style="margin-bottom:10px;font-size:12px;color:#64748B;line-height:1.6;">'
+                '먼저 <b>판정</b>만 확인하면 됩니다. 현재 UPS 수량에는 마감 이후 정상 판매·입고도 섞일 수 있어, '
+                '정확한 숫자 비교가 필요할 때만 아래 상세 표를 펼쳐 주세요.</div>'
+                + '<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-simple" style="table-layout:fixed;min-width:620px;"><colgroup>'
+                '<col style="width:100px"><col style="width:260px"><col style="width:90px"><col style="width:110px"><col style="width:150px"></colgroup><thead><tr>'
+                '<th>지점</th><th>상품명</th><th style="text-align:right;">실사수량</th><th style="text-align:right;">반영 시각</th><th>판정</th>'
+                '</tr></thead><tbody>' + simple_rows_html + '</tbody></table></div></div>'
+                + '<details style="margin-top:10px;"><summary style="cursor:pointer;font-size:13px;color:#475569;margin-bottom:6px;">UPS 수량 상세 보기</summary>'
+                + '<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-detail" style="table-layout:fixed;min-width:900px;"><colgroup>'
                 '<col style="width:90px"><col style="width:200px"><col style="width:70px"><col style="width:80px"><col style="width:90px">'
                 '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:130px"></colgroup><thead><tr>'
                 '<th>지점</th><th>상품명</th><th style="text-align:right;">QR스캔</th><th style="text-align:right;">실사수량</th>'
                 '<th style="text-align:right;">마감시 UPS</th><th style="text-align:right;">현재 UPS</th>'
                 '<th style="text-align:right;">마감후 증감</th><th style="text-align:right;">실사−현재</th>'
                 '<th style="text-align:right;">반영 시각</th><th>판정</th>'
-                '</tr></thead><tbody>' + rows_html + '</tbody></table></div></div>')
+                '</tr></thead><tbody>' + rows_html + '</tbody></table></div></div></details>')
     return HTMLResponse(render_page(body, user, active="stock-closing"))
 
 
@@ -26618,7 +26636,7 @@ function poll(){
   if(!d||!d.ok)return;
   var cur=fpInput?fpInput.value:'';
   if(cur&&d.fingerprint&&d.fingerprint!==cur){
-   showWarn('새 결제내역이 들어왔습니다. 입력한 값은 자동 저장되며, 새로고침하면 최신 결제내역 기준으로 차이가 다시 계산됩니다.');
+   showWarn('결제내용이 실제로 변경되었습니다. 같은 파일이 다시 수신되기만 한 경우에는 이 경고가 뜨지 않습니다. 입력한 값은 자동 저장되며, 새로고침하면 최신 결제내역 기준으로 차이가 다시 계산됩니다.');
   }
  }).catch(function(){});
 }
@@ -26660,7 +26678,7 @@ def _closing_payment_detail_rows(conn, pay_date: str, slot: str, branch_key: str
         " ORDER BY pay_datetime, receipt_no, approval_no, id",
         tuple([pay_date, slot, branch_key] + ex_params)
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [{k: r[k] for k in r.keys()} for r in rows]
 
 
 def _closing_payment_identity(row: dict) -> str:
@@ -27958,7 +27976,14 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
             "SELECT snapshot_slot, COUNT(*) AS rows_cnt, MAX(created_at) AS received_at "
             "FROM payment_records WHERE pay_date=? GROUP BY snapshot_slot", (sel_date,)).fetchall()
         def _slot_order(s):
-            return (0 if s == "L" else 1 if s == "M" else 2, s)
+            s = str(s or "")
+            if s == "L":
+                return (0, 0, s)
+            if s == "M":
+                return (1, 0, s)
+            if s.isdigit():
+                return (2, -int(s), s)
+            return (3, 0, s)
         slot_rows = sorted(slot_rows, key=lambda r: _slot_order(str(r["snapshot_slot"])))
         slot_options = [str(r["snapshot_slot"]) for r in slot_rows]
         sel_slot = (slot or "").strip()
@@ -27982,9 +28007,25 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
             except Exception:
                 snap = {}
             cur_groups = _closing_payment_groups_for_slot(conn, sel_date, sel_slot, sv["branch_key"])
+            base_slot = str(sv["payment_slot"] or "")
+            snap_rows = snap.get("rows", [])
+            embedded_payment_rows = snap.get("payment_rows")
+            has_embedded_rows = isinstance(embedded_payment_rows, list)
+            if has_embedded_rows:
+                base_detail_rows = embedded_payment_rows
+            else:
+                # 이전 마감분은 스냅샷에 원시행이 없으므로 보관 중인 당시 슬롯을 사용한다.
+                base_detail_rows = _closing_payment_detail_rows(conn, sel_date, base_slot, sv["branch_key"])
+            cur_detail_rows = _closing_payment_detail_rows(conn, sel_date, sel_slot, sv["branch_key"])
+            snap_has_payment = any(int(sr.get("pay_cnt") or 0) != 0 or int(sr.get("pay_amt") or 0) != 0 for sr in snap_rows)
+            baseline_missing = bool((not has_embedded_rows) and base_slot and snap_has_payment and not base_detail_rows)
+            txn_diffs = [] if baseline_missing else _closing_payment_diff_rows(base_detail_rows, cur_detail_rows)
+            txn_stat = {"added": 0, "removed": 0, "changed": 0}
+            for d in txn_diffs:
+                txn_stat[d["kind"]] = txn_stat.get(d["kind"], 0) + 1
             rows = []
             stat = {"resolved": 0, "new_bad": 0, "changed": 0, "same": 0}
-            for sr in snap.get("rows", []):
+            for sr in snap_rows:
                 lb = sr.get("label") or ""
                 spc, spa = int(sr.get("pay_cnt") or 0), int(sr.get("pay_amt") or 0)
                 rcnt, ramt = int(sr.get("rc_cnt") or 0), int(sr.get("rc_amt") or 0)
@@ -28003,7 +28044,10 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                 rows.append({"label": lb, "snap": (spc, spa), "cur": (cpc, cpa), "chg": (chgc, chga),
                              "receipt": (rcnt, ramt), "snap_diff": (sdc, sda), "cur_diff": (cdc, cda),
                              "state": state, "color": color, "memo": sr.get("memo") or ""})
-            rows_data.append({"save": sv, "rows": rows, "stat": stat})
+            rows_data.append({"save": sv, "rows": rows, "stat": stat,
+                              "txn_diffs": txn_diffs, "txn_stat": txn_stat,
+                              "baseline_missing": baseline_missing, "base_slot": base_slot,
+                              "baseline_embedded": has_embedded_rows})
     finally:
         conn.close()
 
@@ -28011,11 +28055,30 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
         return f"{v[0]:,}건<br>{v[1]:,}원"
     def _sgnpair(v):
         return f"{v[0]:+,}건<br>{v[1]:+,}원"
+    def _money(v):
+        try:
+            return f"{int(v or 0):,}원"
+        except Exception:
+            return "-"
+    def _fmt_field(field, value):
+        if field == "approve_amount":
+            return _money(value)
+        value = str(value or "").strip()
+        return value or "-"
+    def _diff_desc(d):
+        if d["kind"] == "added":
+            return "마감 후 새로 추가된 결제"
+        if d["kind"] == "removed":
+            return "마감 당시 있던 결제가 사라짐"
+        parts = []
+        for ch in d.get("changes", []):
+            parts.append(ch["label"] + " " + _fmt_field(ch["field"], ch["before"]) + " → " + _fmt_field(ch["field"], ch["after"]))
+        return " · ".join(parts) if parts else "내용 변경"
 
     h = ['<h2 style="margin-bottom:8px;">🔎 마감 후 결제내역 변경 확인</h2>']
     h.append('<div class="card" style="border-left:4px solid #0E7490;font-size:13px;color:#555;">'
-             '마감 스냅샷은 수정하지 않습니다. 이 페이지는 마감 당시 값과 이후 수신된 결제내역을 비교만 하는 읽기 전용 화면입니다. '
-             '15분 최신본(슬롯 L)이 있으면 기본으로 선택되고, 수동 수정본(M)이나 마감 슬롯으로도 바꿔 볼 수 있습니다.</div>')
+             '마감 스냅샷은 수정하지 않습니다. <b>마감 당시 사용한 슬롯의 원시 결제내역</b>과 현재 비교 데이터를 건별로 직접 비교해, '
+             '실제로 달라진 결제만 상단에 보여줍니다. 카드사별 집계는 아래 상세 보기에서 확인할 수 있습니다.</div>')
     h.append('<form method="get" action="/closing/changes" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px;">')
     h.append('<div><div style="font-size:12px;color:#666;">일자</div><input type="date" name="date" value="' + _esc(sel_date) + '" style="width:auto;"></div>')
     if is_all:
@@ -28043,15 +28106,63 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
 
     for item in rows_data:
         sv, rows, stat = item["save"], item["rows"], item["stat"]
+        txn_diffs, txn_stat = item["txn_diffs"], item["txn_stat"]
+        txn_total = sum(txn_stat.values())
+        if item["baseline_missing"]:
+            headline, hcolor, hbg = '마감 당시 원시 결제행이 없어 건별 비교 불가', '#6B7280', '#F8FAFC'
+        elif txn_total:
+            headline, hcolor, hbg = '⚠️ 결제내역 변화 ' + str(txn_total) + '건', '#B45309', '#FFFBEB'
+        else:
+            headline, hcolor, hbg = '✅ 결제내역 변화 없음', '#166534', '#F0FDF4'
         h.append('<h3 style="margin:16px 0 8px;">' + _esc(sv["branch_name"] or sv["branch_key"]) + '</h3>')
-        h.append('<div class="card" style="padding:10px 12px;margin-bottom:8px;font-size:13px;">'
-                 '마감: ' + _esc(sv["saved_by"] or '-') + ' · ' + _esc(_closing_fmt_ts(sv["saved_at"] or ''))
-                 + ' · 마감 당시 슬롯: ' + _esc(CLOSING_SLOT_LABELS.get(sv["payment_slot"], sv["payment_slot"] or '-'))
-                 + ' <span style="margin-left:10px;color:#166534;">해소 ' + str(stat["resolved"]) + '</span>'
-                 + ' <span style="margin-left:8px;color:#DC2626;">새 불일치 ' + str(stat["new_bad"]) + '</span>'
-                 + ' <span style="margin-left:8px;color:#B45309;">값 변경 ' + str(stat["changed"]) + '</span>'
-                 + ' <span style="margin-left:8px;color:#64748B;">변동 없음 ' + str(stat["same"]) + '</span></div>')
-        h.append('<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08" style="table-layout:fixed;min-width:1180px;font-size:12px;"><colgroup>'
+        h.append('<div class="card" style="padding:12px;margin-bottom:8px;background:' + hbg + ';">'
+                 '<div style="font-size:16px;font-weight:bold;color:' + hcolor + ';">' + _esc(headline) + '</div>'
+                 '<div style="font-size:13px;color:#555;margin-top:6px;">'
+                 '마감 기준 데이터: <b>' + _esc(CLOSING_SLOT_LABELS.get(item["base_slot"], item["base_slot"] or '-')) + '</b>'
+                 + (' <span style="color:#166534;">(스냅샷 원본)</span>' if item.get("baseline_embedded") else '')
+                 + ' → 비교 데이터: <b>' + _esc(CLOSING_SLOT_LABELS.get(sel_slot, sel_slot or '-')) + '</b>'
+                 ' · 마감: ' + _esc(sv["saved_by"] or '-') + ' ' + _esc(_closing_fmt_ts(sv["saved_at"] or '')) + '</div>'
+                 '<div style="margin-top:8px;font-size:13px;">'
+                 '<span style="display:inline-block;margin-right:8px;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">추가 ' + str(txn_stat.get("added", 0)) + '</span>'
+                 '<span style="display:inline-block;margin-right:8px;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">삭제 ' + str(txn_stat.get("removed", 0)) + '</span>'
+                 '<span style="display:inline-block;margin-right:8px;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">내용 변경 ' + str(txn_stat.get("changed", 0)) + '</span>'
+                 '<span style="display:inline-block;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">집계 상태: 해소 ' + str(stat["resolved"]) + ' / 새 불일치 ' + str(stat["new_bad"]) + '</span>'
+                 '</div></div>')
+        if item["baseline_missing"]:
+            h.append('<div class="card" style="font-size:13px;color:#666;margin-bottom:8px;">'
+                     '마감 당시 슬롯의 원시 결제행이 보관 기간 경과 등으로 남아 있지 않아 건별 비교는 생략했습니다. 아래 집계 상세만 참고해 주세요.</div>')
+        elif txn_diffs:
+            h.append('<div class="card" style="margin-bottom:8px;"><div style="font-weight:bold;font-size:13px;margin-bottom:8px;">달라진 결제만 보기</div>'
+                     '<div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-simple" style="table-layout:fixed;min-width:720px;font-size:12px;"><colgroup>'
+                     '<col style="width:85px"><col style="width:150px"><col style="width:100px"><col style="width:105px"><col style="width:280px"></colgroup>'
+                     '<thead><tr><th>시간</th><th>고객</th><th>수단</th><th style="text-align:right;">금액</th><th>변경 내용</th></tr></thead><tbody>')
+            for d in txn_diffs:
+                r0 = d.get("after") or d.get("before") or {}
+                receipt = str(r0.get("receipt_no") or "").strip()
+                appr = str(r0.get("approval_no") or "").strip()
+                meta_bits = []
+                if receipt:
+                    meta_bits.append('영수증 ' + receipt)
+                if appr:
+                    meta_bits.append('승인 ' + appr)
+                sub = '<div style="font-size:10px;color:#888;margin-top:2px;">' + _esc(' · '.join(meta_bits)) + '</div>' if meta_bits else ''
+                method = str(r0.get("card_company") or r0.get("pay_type") or "-")
+                color = '#166534' if d["kind"] == 'added' else ('#DC2626' if d["kind"] == 'removed' else '#B45309')
+                h.append('<tr><td>' + _esc(str(r0.get("pay_datetime") or "")[-5:]) + '</td>'
+                         '<td>' + _esc(str(r0.get("customer_name") or "-")) + sub + '</td>'
+                         '<td>' + _esc(method) + '</td>'
+                         '<td style="text-align:right;">' + _money(r0.get("approve_amount")) + '</td>'
+                         '<td style="color:' + color + ';">' + _esc(_diff_desc(d)) + '</td></tr>')
+            h.append('</tbody></table></div></div>')
+
+        h.append('<details style="margin-bottom:14px;"><summary style="cursor:pointer;font-size:13px;color:#475569;margin-bottom:6px;">'
+                 '마감 당시/현재 카드사별 집계 상세 보기</summary>'
+                 '<div class="card" style="padding:10px 12px;margin:8px 0;font-size:13px;">'
+                 '<span style="color:#166534;">해소 ' + str(stat["resolved"]) + '</span>'
+                 '<span style="margin-left:8px;color:#DC2626;">새 불일치 ' + str(stat["new_bad"]) + '</span>'
+                 '<span style="margin-left:8px;color:#B45309;">값 변경 ' + str(stat["changed"]) + '</span>'
+                 '<span style="margin-left:8px;color:#64748B;">변동 없음 ' + str(stat["same"]) + '</span></div>')
+        h.append('<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-detail" style="table-layout:fixed;min-width:1180px;font-size:12px;"><colgroup>'
                  '<col style="width:140px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:145px"><col style="width:220px"></colgroup>'
                  '<thead><tr><th>구분</th><th style="text-align:right;">마감 당시 결제</th><th style="text-align:right;">비교 데이터 결제</th>'
                  '<th style="text-align:right;">마감 후 변화</th><th style="text-align:right;">영수증 입력 값</th>'
@@ -28068,7 +28179,7 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                      '<td style="text-align:right;">' + _sgnpair(r['cur_diff']) + '</td>'
                      '<td style="color:' + r['color'] + ';font-weight:bold;">' + _esc(r['state']) + '</td>'
                      '<td style="font-size:11px;color:#555;">' + _esc(r['memo']) + '</td></tr>')
-        h.append('</tbody></table></div></div>')
+        h.append('</tbody></table></div></div></details>')
 
     return HTMLResponse(content=render_page("".join(h), user, "closing"))
 
@@ -28994,6 +29105,8 @@ async def closing_save(request: Request, session_token: str = Cookie(default=Non
             "slot": data["slot"], "received_at": data["received_at"],
             "receipt_entry_id": rc["id"], "receipt_method": rc["method"],
             "receipt_lines": rc["lines"], "rows": snap_rows,
+            # L 슬롯은 이후 덮어쓰이므로, 마감 시점의 원시 결제행도 스냅샷 안에 함께 고정한다.
+            "payment_rows": _closing_payment_detail_rows(conn, pay_date, data["slot"], key),
             "closer_name": closer_name or None,
         }
         try:

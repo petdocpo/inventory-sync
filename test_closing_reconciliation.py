@@ -58,6 +58,27 @@ class ClosingReconciliationTest(unittest.TestCase):
         self.assertEqual(fp1, fp2)
         self.assertNotEqual(fp1, fp3)
 
+    def test_payment_diff_compares_point_in_time_rows(self):
+        before = [
+            {"pay_datetime": "2026-12-07 10:00", "customer_name": "김철수", "pay_type": "카드",
+             "approve_amount": 100000, "card_company": "BC카드", "approval_no": "A1",
+             "card_no_masked": "1", "pay_status": "정상", "receipt_no": "R1"},
+            {"pay_datetime": "2026-12-07 11:00", "customer_name": "이영희", "pay_type": "카드",
+             "approve_amount": 200000, "card_company": "신한카드", "approval_no": "A2",
+             "card_no_masked": "2", "pay_status": "정상", "receipt_no": "R2"},
+        ]
+        unchanged = [dict(r) for r in before]
+        self.assertEqual(main._closing_payment_diff_rows(before, unchanged), [])
+
+        after = [dict(r) for r in before]
+        after[1]["pay_status"] = "취소"
+        after.append({"pay_datetime": "2026-12-07 12:00", "customer_name": "박민수", "pay_type": "카드",
+                      "approve_amount": 50000, "card_company": "KB국민카드", "approval_no": "A3",
+                      "card_no_masked": "3", "pay_status": "정상", "receipt_no": "R3"})
+        diffs = main._closing_payment_diff_rows(before, after)
+        self.assertEqual([d["kind"] for d in diffs], ["changed", "added"])
+        self.assertEqual(diffs[0]["changes"][0]["field"], "pay_status")
+
     def test_live_slot_label(self):
         self.assertEqual(main.CLOSING_SLOT_LABELS[main.PAYMENT_LIVE_SLOT], "최신(15분)")
 
