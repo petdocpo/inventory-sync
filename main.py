@@ -5960,7 +5960,12 @@ async def stock_closing_verify(
                '<a class="btn" href="/stock-closing?date=' + date_str + '" style="text-decoration:none;display:inline-block;background:#64748B;">← 재고 마감으로</a>'
                + date_nav +
                '<span style="font-size:13px;color:#555;">마감일: <b>' + date_str + '</b> · 현재 UPS는 최근 동기화 값</span></div>')
-        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + sum_html
+        empty_lines_msg = ''
+        if not lines:
+            empty_lines_msg = ('<div class="card" style="margin-bottom:12px;border-left:4px solid #94A3B8;font-size:13px;color:#555;">'
+                               '이 날짜의 마감은 완료됐지만 저장된 비교 품목이 없습니다. '
+                               '실사 입력/오차가 있는 품목이 없던 마감이면 이 화면에 표시할 행이 없습니다.</div>')
+        body = ('<h2 style="margin:0 0 8px 0;">🔍 마감 후 반영 확인</h2>' + nav + empty_lines_msg + sum_html
                 + '<div class="card"><div class="table-scroll-wrap"><table data-colw style="table-layout:fixed;min-width:900px;"><colgroup>'
                 '<col style="width:90px"><col style="width:200px"><col style="width:70px"><col style="width:80px"><col style="width:90px">'
                 '<col style="width:90px"><col style="width:80px"><col style="width:90px"><col style="width:100px"><col style="width:130px"></colgroup><thead><tr>'
@@ -20852,8 +20857,11 @@ AUTO_SAFETY_MIN_SALE_DAYS = 14    # 이 일수 미만 판매 이력 → 자동�
 AUTO_SAFETY_FULL_DAYS = 28        # 이 일수 이상 → 자동값 100% 반영, 사이는 판매일수/28 비율로 단계 적용
 AUTO_SAFETY_DAY_CAP_MULT = 3.0    # 일 판매량 캡 = 판매일 중앙값 × 3 (프로모션 급등 완화)
 AUTO_SAFETY_MAX_RATIO = 3.0       # 자동값 상한 = 수동 안전재고 × 3 (수동값>0일 때, 급등 과대발주 방지)
-AUTO_SAFETY_CYCLE_COVER = {"weekly": 7, "monthly": 30}  # 발주주기 커버 일수 (다음 발주까지 버텨야 함) — 주간은 매주 화→목 발주라 도착 후 약 7일
-AUTO_SAFETY_MONTHLY_MAX_DAYS = 35  # 월 발주 품목 자동값 상한 = 일평균 × 35일 (실제 도착 5~10일 고려, 최대 35일치 재고)
+# 커버 기간 = 기본(리드타임 무관 일괄) + 재고 변수(gap) — 주간 발주는 매주 화 발주·목~금 입고라 리드타임을 7로 일괄,
+# 월 발주는 마지막 주 화 발주 기준 30으로 일괄. gap = 발주~입고 공백 중 현재고가 버티지 못하는 일수.
+AUTO_SAFETY_BASE_COVER = {"weekly": 7, "monthly": 30}    # 기본 커버 일수 (월 발주 빼고 전부 7)
+AUTO_SAFETY_MAX_COVER = {"weekly": 10, "monthly": 35}    # 총 커버 상한 — 주간 7+3, 월간 30+5
+AUTO_SAFETY_ARRIVAL_LAG = {"weekly": 3, "monthly": 5}    # 발주~입고 공백 — 주간 화→금 최대 3일, 월간 화→+5일
 
 # 발주 대상 장례용품 카테고리 — 이 카테고리 품목은 소모품 체크 없이도 발주 대상
 # ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
@@ -20911,7 +20919,8 @@ async def _compute_purchase_order_candidates() -> dict:
       1. product_master.order_excluded = TRUE (전체 미발주로 숨긴 상품)
       2. 현재고(raw_inventory) >= 실효 안전재고 (재고 충분)
          실효 안전재고 = max(수동 safety_stock.qty, 자동 계산값, 품번별 min_safety_qty)
-         자동값 = 일평균판매(28일60%+56일40%, 일판매량 중앙값×3 캡) × (리드타임+발주주기) — 소모품은 자동 계산 제외(수동값만)
+         자동값 = 일평균판매(28일60%+56일40%, 일판매량 중앙값×3 캡) × 커버기간 — 소모품은 자동 계산 제외(수동값만)
+         커버기간 = 기본(주간7/월간30, 리드타임 무관) + 재고변수(공백 중 현재고가 못 버티는 일수) — 상한 주간10/월간35
          (판매일수 14일 미만 자동값 미사용, 14~27일 단계 반영, 자동값 상한=수동값×3)
       3. 이 지점x상품의 가장 최근 purchase_records.status 가 '접수' 또는 '승인' (미입고 발주 존재, 중복 방지)
       (소모품 여부는 발주 제외 사유가 아님 — 모든 지점 공통으로 발주 대상 판정)
@@ -21072,20 +21081,32 @@ async def _compute_purchase_order_candidates() -> dict:
         )
 
         # ── 실효 안전재고 = max(수동값, 자동값, 품번별 최소값) ──
-        # 자동값 = 일평균판매(최근28일 60% + 56일 40%, 일판매량 중앙값×3 캡) × (리드타임 + 발주주기) — 소모품은 자동 계산 제외(수동값만)
+        # 자동값 = 일평균판매(최근28일 60% + 56일 40%, 일판매량 중앙값×3 캡) × 커버기간 — 소모품은 자동 계산 제외(수동값만)
+        # 커버기간 = 기본(주간 7/월간 30, 리드타임 무관) + 재고 변수(공백 중 현재고가 못 버티는 일수, 상한 주간 10/월간 35)
         # 판매일수 <14 → 자동값 미사용 / 14~27일 → 판매일수/28 비율로 단계 반영 / ≥28일 → 100%
         # 자동값 상한 = 수동값×3 (프로모션 급등 과대발주 방지)
         auto_qty = 0
         stat = auto_stats.get((branch_name, item_code))
         # 소모품(is_consumable)은 자동 계산 제외 — 수동 안전재고만 사용
         _is_consumable_item = bool(pm["is_consumable"]) if pm else False
-        if (not _is_consumable_item) and stat and stat["sale_days"] >= AUTO_SAFETY_MIN_SALE_DAYS and lead_time_days > 0:
-            cover_days = lead_time_days + AUTO_SAFETY_CYCLE_COVER.get(cycle, 14)
-            auto_qty = math.ceil(stat["avg"] * cover_days * AUTO_SAFETY_FACTOR)
+        if (not _is_consumable_item) and stat and stat["sale_days"] >= AUTO_SAFETY_MIN_SALE_DAYS:
+            # 커버 = 기본(주간 7/월간 30, 상품 리드타임 무관) + gap(발주~입고 공백 중 현재고가 못 버티는 일수)
+            # — 다음 발주 도착(다음 주 금요일)까지 버틸 재고가 목표. 총 상한 주간 10(7+3)/월간 35(30+5)
+            _ck = "monthly" if cycle == "monthly" else "weekly"
+            _base = AUTO_SAFETY_BASE_COVER[_ck]
+            _maxc = AUTO_SAFETY_MAX_COVER[_ck]
+            _lag = AUTO_SAFETY_ARRIVAL_LAG[_ck]
+            _avg = stat["avg"]
+            _cur = raw_map.get((branch_code, item_code), 0) or 0
+            if _avg > 0:
+                _stock_days = math.ceil(_cur / _avg) if _cur > 0 else 0
+                _gap = max(0, _lag - _stock_days)
+            else:
+                _gap = 0
+            cover_days = min(_maxc, _base + _gap)
+            auto_qty = math.ceil(_avg * cover_days * AUTO_SAFETY_FACTOR)
             if stat["sale_days"] < AUTO_SAFETY_FULL_DAYS:
                 auto_qty = math.ceil(auto_qty * stat["sale_days"] / AUTO_SAFETY_FULL_DAYS)
-            if cycle == "monthly":
-                auto_qty = min(auto_qty, math.ceil(stat["avg"] * AUTO_SAFETY_MONTHLY_MAX_DAYS))
             if safety_qty > 0:
                 auto_qty = min(auto_qty, int(safety_qty) * AUTO_SAFETY_MAX_RATIO)
         item_min = min_safe_map.get(item_code) or 0
@@ -22312,18 +22333,21 @@ async def purchase_order_settings_guide(
       <p style="font-size:13px;color:#166534;margin:0 0 6px 0;"><b>📐 안전재고(발주 판정) 계산식</b></p>
       <div style="font-size:13px;color:#14532D;line-height:1.8;">
         <b>실효 안전재고 = max(수동 입력값, 자동 계산값, 상품별 최소 안전재고)</b><br>
-        · 자동 계산값 = 일평균 판매량 × (실제 리드타임 + 발주주기) — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
+        · 자동 계산값 = 일평균 판매량 × 커버 기간 — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
         &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
         (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
-        &nbsp;&nbsp;- 발주주기 커버: 주간 발주(매주 화→목) +7일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한(실제 도착 5~10일)<br>
+        &nbsp;&nbsp;- 커버 기간 = 기본(주간 7일/월간 30일 — 상품 리드타임 무관 일괄) + 재고 변수<br>
+        &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착(다음 주 금요일)까지 버틸 재고가 목표<br>
+        &nbsp;&nbsp;- 커버 상한: 주간 10일(7+3), 월간 35일(30+5)<br>
         &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
         &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지)<br>
         &nbsp;&nbsp;- 최소 하한: 비소모품은 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개) — 판매 없어도 소진 시 재주문<br>
         · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
         · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br>
-        <b>예시</b> (일평균 10개/일, 실제 리드타임 3일, 주간 발주):<br>
-        · 자동 안전재고 = 10 × (3+7) = 100개<br>
-        · 12/2(화) 주문 → 12/4(목) 도착 / 다음 주문 12/9(화) → 12/11(목) 도착 → 12/4 도착분이 약 12/10까지 유지되는 것이 목표이므로 도착 후 약 7일을 추가로 버팀<br>
+        <b>예시</b> (일평균 10개/일, 주간 발주):<br>
+        · 현재고 0개 → 공백 3일을 전혀 못 버팀 → 커버 7+3=10일 → 자동 안전재고 = 10 × 10 = 100개<br>
+        · 현재고 30개(3일치) → 공백을 버티므로 변수 0 → 커버 7일 → 자동 안전재고 = 10 × 7 = 70개<br>
+        · 현재고 15개(1.5일치→2일 버팀) → 변수 1일 → 커버 8일 → 80개<br>
         · 안전재고 아래로 떨어지면 예정일 전이라도 수시 발주 가능 (긴급발주는 별도 기준)
       </div>
     </div>
@@ -25674,6 +25698,8 @@ async def purchase_tracking_upload_sales(session_token: str = Cookie(default=Non
 PAYMENT_S3_BASE_URL = "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/payment/"  # 결제내역 CSV S3 폴더 주소 (끝에 / 포함)
 PAYMENT_RETENTION_DAYS = 100
 PAYMENT_SLOTS = ("21", "22", "24")
+# 15분 단위로 같은 일자 파일이 덮어쓰기될 때 사용하는 최신본 슬롯. 같은 슬롯을 교체 저장하므로 행이 누적되지 않는다.
+PAYMENT_LIVE_SLOT = "L"
 
 
 def _normalize_payment_card(card_raw: str, pay_type: str):
@@ -26036,6 +26062,107 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
     return result
 
 
+async def _sync_payment_latest(target_date: str = "") -> dict:
+    """같은 파일명으로 덮어쓰기되는 결제내역을 15분 주기 최신본(슬롯 L)으로 적재한다.
+    - target_date가 없으면 오늘과 어제 파일을 함께 확인한다(전날 마감 후 정정 반영 확인용).
+    - 파일이 아직 없는 경우는 15분 수신 초기에 정상적으로 발생할 수 있어 크론 실패 알림은 보내지 않는다.
+    - 같은 (pay_date, 'L')은 교체 저장되므로 누적 중복이 없다.
+    """
+    import asyncio
+    import urllib.parse
+    import urllib.error
+    from datetime import timedelta
+
+    kst_now = _kst_now()
+    if target_date:
+        targets = [target_date]
+    else:
+        today = kst_now.strftime("%Y%m%d")
+        yesterday = (kst_now - timedelta(days=1)).strftime("%Y%m%d")
+        targets = [today, yesterday]
+
+    result = {"slot": PAYMENT_LIVE_SLOT, "targets": targets, "results": []}
+    _src_base = (_cron_source_url("sync-payment-latest") or _cron_source_url("sync-payment-records") or PAYMENT_S3_BASE_URL).strip()
+    if _src_base and not _src_base.endswith("/"):
+        _src_base += "/"
+
+    for target in targets:
+        target_iso = f"{target[0:4]}-{target[4:6]}-{target[6:8]}"
+        filename = f"유비플러스_결제내역_{target}.csv"
+        url = _src_base + urllib.parse.quote(filename)
+        log = {
+            "run_at": kst_now.strftime("%Y-%m-%d %H:%M:%S"), "slot": PAYMENT_LIVE_SLOT,
+            "target_date": target_iso, "source": "auto", "status": "fail", "rows": None,
+            "prev_rows": None, "lm": "", "etag": "", "size": None, "max_pay": "",
+            "freshness": "unknown", "note": "15분 최신본", "error": "",
+        }
+        item = {"target_date": target_iso, "url": url}
+        try:
+            if not _src_base:
+                raise RuntimeError("결제내역 수신 주소가 설정되지 않았습니다.")
+            try:
+                raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
+            except urllib.error.HTTPError as he:
+                if he.code in (403, 404):
+                    item.update({"status": "missing", "http_status": he.code, "note": "파일이 아직 없습니다."})
+                    log.update({"status": "missing", "note": "15분 최신본 파일 없음", "error": f"HTTP {he.code}"})
+                    result["results"].append(item)
+                    _payment_log_insert(log)
+                    continue
+                raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code}: {url}")
+
+            rows, skipped, unknown_cards = _parse_payment_csv(raw, target_iso)
+            if not rows:
+                raise ValueError(f"유효한 결제 행이 없습니다 (건너뜀 {len(skipped)}건)")
+
+            now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
+            _save_payment_rows(rows, target_iso, PAYMENT_LIVE_SLOT, now_iso)
+            max_pay = max(r[1] for r in rows)
+            lm_str = meta.get("last_modified", "")
+            item.update({
+                "status": "success", "inserted": len(rows), "skipped": len(skipped),
+                "max_pay_time": max_pay, "s3_last_modified": lm_str,
+            })
+            log.update({
+                "status": "success", "rows": len(rows), "lm": lm_str,
+                "etag": meta.get("etag", ""), "size": meta.get("size"), "max_pay": max_pay,
+                "freshness": "ok", "note": "15분 최신본",
+            })
+            if unknown_cards:
+                item["unknown_cards"] = sorted(unknown_cards)[:20]
+            if skipped:
+                item["skipped_samples"] = [f"{ln}행: {why}" for ln, why in skipped[:5]]
+        except Exception as e:
+            err_msg = str(e)[:500]
+            item.update({"status": "error", "error": err_msg})
+            log["error"] = err_msg
+        result["results"].append(item)
+        _payment_log_insert(log)
+
+    result["status"] = "ok" if any(r.get("status") == "success" for r in result["results"]) else "missing_or_error"
+    return result
+
+
+@app.get("/api/cron/sync-payment-latest")
+async def cron_sync_payment_latest(request: Request, date: str = ""):
+    import re
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-payment-latest"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    date = (date or "").strip()
+    if date and not re.fullmatch(r"\d{8}", date):
+        return JSONResponse(status_code=400, content={"detail": "date는 YYYYMMDD 형식이어야 합니다."})
+    result = await _sync_payment_latest(date)
+    errors = [r for r in result.get("results", []) if r.get("status") == "error"]
+    if errors:
+        err_msg = "; ".join((r.get("target_date") or "") + ": " + (r.get("error") or "") for r in errors)[:500]
+        report_cron_failure("sync-payment-latest", err_msg)
+    return JSONResponse(status_code=500 if errors else 200, content=result)
+
+
 def _take_stock_snapshot(slot: str) -> dict:
     """재고 마감용 스냅샷 — QR 재고(inventory)와 유비플러스 재고(raw_inventory)를 stock_daily_snapshot에 저장.
     slot 21/22는 오늘 날짜, slot 24(00:16 실행)는 전날 날짜로 저장. 100일 지난 스냅샷/재고 마감 데이터는 삭제."""
@@ -26131,7 +26258,7 @@ async def cron_sync_payment_records(request: Request, slot: str = "", date: str 
 # - 계좌·현금·소비자소득공제·사업자지출증빙은 한 묶음(현금성)으로 비교한다(단말기에는 소득공제로 찍힘).
 # - 마감 저장: 불일치 행은 메모 필수. 저장하면 그 시점의 값이 snapshot_json으로 고정되고 수정할 수 없다.
 # =====================================================================
-CLOSING_SLOT_LABELS = {"21": "00~21시", "22": "00~22시", "24": "00~24시", "M": "수동 수정본"}
+CLOSING_SLOT_LABELS = {"21": "00~21시", "22": "00~22시", "24": "00~24시", "L": "최신(15분)", "M": "수동 수정본"}
 # 마감 조회에서 제외할 지점(공백 제거 기준). 데이터는 payment_records에 그대로 저장되고 조회에서만 빠진다.
 CLOSING_EXCLUDED_BRANCHES = ("남양주점",)
 CLOSING_CASH_GROUP = "현금성(계좌·현금·소득공제)"
@@ -26337,6 +26464,103 @@ def _closing_compare(pay_groups: dict, rc_groups: dict) -> list:
         rc, ra = rc_groups.get(lb, (0, 0))
         rows.append((lb, pc, pa, rc, ra))
     return rows
+
+
+def _closing_payment_fingerprint(conn, pay_date: str, slot: str, branch_key: str = "") -> str:
+    """화면에 표시된 결제내역의 내용 지문. 같은 슬롯을 15분마다 교체 저장해도
+    실제 내용이 같으면 바뀌지 않고, 금액/취소/카드사/승인번호 등이 바뀌면 바뀐다."""
+    import hashlib
+    if not slot:
+        return ""
+    sql = ("SELECT branch_name, pay_datetime, customer_name, pay_type, card_company, "
+           "approve_amount, pay_status, approval_no FROM payment_records "
+           "WHERE pay_date=? AND snapshot_slot=?")
+    params = [pay_date, slot]
+    if branch_key:
+        sql += " AND REPLACE(branch_name, ' ', '')=?"
+        params.append(branch_key)
+    sql += " ORDER BY branch_name, pay_datetime, customer_name, approval_no, card_company, approve_amount"
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(("|".join(str(r[k] or "") for k in (
+            "branch_name", "pay_datetime", "customer_name", "pay_type", "card_company",
+            "approve_amount", "pay_status", "approval_no")) + "\n").encode("utf-8"))
+    return h.hexdigest()[:20]
+
+
+def _closing_draft_watch_js(pay_date: str, branch_param: str) -> str:
+    """마감 전 입력칸 자동저장 + 새 결제내역 도착 경고 + 미저장 이탈 경고."""
+    import json
+    cfg = json.dumps({"date": pay_date, "branch": branch_param}, ensure_ascii=False)
+    return """
+<script>(function(){
+var CFG=%s;
+var form=document.querySelector('form[data-closing-draft="1"]');
+if(!form)return;
+var st=document.getElementById('closing-draft-status');
+var warn=document.getElementById('closing-live-warning');
+var fpInput=form.querySelector('input[name="payment_fp"]');
+var dirty=false,timer=null,saving=false;
+function setSt(t,c){if(st){st.textContent=t;st.style.color=c||'#888';}}
+function saveDraft(){
+ if(saving){return;}
+ saving=true;setSt('입력값 저장 중…','#888');
+ var fd=new FormData(form);
+ fetch('/closing/draft-save',{method:'POST',body:fd}).then(function(r){return r.json().catch(function(){return {};});}).then(function(d){
+  saving=false;
+  if(d&&d.ok){dirty=false;setSt('✓ 입력값 자동 저장됨 '+new Date().toTimeString().slice(0,5),'#166534');}
+  else if(d&&d.locked){setSt('마감되어 저장할 수 없습니다','#991B1B');}
+  else{setSt('자동 저장 실패 — 임시 저장을 눌러주세요','#991B1B');}
+ }).catch(function(){saving=false;setSt('자동 저장 실패 — 임시 저장을 눌러주세요','#991B1B');});
+}
+function schedule(){dirty=true;clearTimeout(timer);timer=setTimeout(saveDraft,1200);}
+document.addEventListener('input',function(e){
+ if(e.target&&form.contains(e.target)&&/^(rgc_|rga_|memo_)/.test(e.target.name||''))schedule();
+});
+form.addEventListener('submit',function(){clearTimeout(timer);dirty=false;});
+window.addEventListener('beforeunload',function(e){
+ if(dirty&&!saving){e.preventDefault();e.returnValue='입력값이 아직 저장되지 않았습니다.';}
+});
+function showWarn(txt){
+ if(!warn)return;
+ warn.style.display='block';
+ warn.innerHTML='⚠️ '+txt+' <button type="button" class="btn" style="padding:4px 10px;font-size:12px;margin-left:8px;" onclick="location.reload()">최신 데이터로 새로고침</button>';
+}
+function poll(){
+ var qs='?date='+encodeURIComponent(CFG.date)+'&branch='+encodeURIComponent(CFG.branch||'');
+ fetch('/closing/payment-status'+qs).then(function(r){return r.json().catch(function(){return {};});}).then(function(d){
+  if(!d||!d.ok)return;
+  var cur=fpInput?fpInput.value:'';
+  if(cur&&d.fingerprint&&d.fingerprint!==cur){
+   showWarn('새 결제내역이 들어왔습니다. 입력한 값은 자동 저장되며, 새로고침하면 최신 결제내역 기준으로 차이가 다시 계산됩니다.');
+  }
+ }).catch(function(){});
+}
+setTimeout(poll,5000);setInterval(poll,60000);
+})();</script>
+""" % cfg
+
+
+def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key: str) -> dict:
+    """특정 결제 슬롯의 한 지점 결제내역을 마감 비교 구분별 순건수/순금액으로 집계한다."""
+    if not slot:
+        return {}
+    ex_sql, ex_params = _closing_excluded_sql()
+    rows = conn.execute(
+        "SELECT card_company, "
+        "SUM(CASE WHEN pay_status='취소' THEN -1 ELSE 1 END) AS net_cnt, "
+        "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) AS net_amt "
+        "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? AND " + ex_sql +
+        " GROUP BY card_company",
+        tuple([pay_date, slot, branch_key] + ex_params)
+    ).fetchall()
+    groups = {}
+    for r in rows:
+        g = _closing_group(r["card_company"])
+        c0, a0 = groups.get(g, (0, 0))
+        groups[g] = (c0 + int(r["net_cnt"] or 0), a0 + int(r["net_amt"] or 0))
+    return groups
 
 
 def _closing_guess_guardians(conn, pay_date: str, slot: str, branch_key: str, label: str, amount: int) -> str:
@@ -27144,6 +27368,7 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
         "already": ("warn", "이미 마감 저장된 일자입니다."),
         "closed": ("ok", "✅ 마감 저장이 완료되었습니다."),
         "locked": ("warn", "마감 저장된 일자는 수정할 수 없습니다."),
+        "stale_payment": ("warn", "⚠️ 새 결제내역이 들어왔습니다. 입력값은 저장되었으니, 최신 데이터로 바뀐 차이를 확인한 뒤 다시 마감 저장해 주세요."),
     }
 
     conn = get_conn()
@@ -27205,8 +27430,10 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
         form.append('</div>')
         parts.append("".join(form))
         if user.get("role") == "master":
-            parts.append('<div style="margin-bottom:12px;"><a class="btn" href="/closing/verify" '
-                         'style="text-decoration:none;display:inline-block;">마감 이후 검증 (수정 엑셀 업로드)</a></div>')
+            parts.append('<div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;"><a class="btn" href="/closing/changes?date=' + _q(date) + '" '
+                         'style="text-decoration:none;display:inline-block;background:#0E7490;">🔎 마감 후 변경 확인</a>'
+                         '<a class="btn" href="/closing/verify" '
+                         'style="text-decoration:none;display:inline-block;background:#6B7280;">수정 엑셀 업로드</a></div>')
             parts.append(_cl_notify_panel(date))
 
         if not dates:
@@ -27390,6 +27617,7 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
             payments_link = "/closing/payments?" + qs
             images_link = "/closing/receipt-view?" + qs
             saved = _closing_get_save(conn, view_key, date)
+            payment_fp = _closing_payment_fingerprint(conn, date, slot, view_key) if slot else ""
             photo_row = conn.execute(
                 "SELECT COUNT(*) AS c FROM receipt_images WHERE branch_key=? AND pay_date=?", (view_key, date)
             ).fetchone()
@@ -27424,9 +27652,11 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 head.append("수정이 필요하면 마스터에게 요청해 주세요.")
                 parts.append(_closing_box(head, "info"))
                 parts.append('<div class="card">' + _closing_compare_table_html(srows, True, "view", smemos) + '</div>')
+                changes_link = "/closing/changes?date=" + _q(date) + (("&branch=" + _q(branch_sel)) if is_all and branch_sel else "")
                 parts.append('<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">'
                              + _lbtn(payments_link, "결제내역 보기", "#6B7280")
-                             + _lbtn(images_link, images_label, "#6B7280") + '</div>')
+                             + _lbtn(images_link, images_label, "#6B7280")
+                             + _lbtn(changes_link, "🔎 마감 후 변경 확인", "#0E7490") + '</div>')
             else:
                 if rc is None:
                     parts.append(_closing_box(["영수증 값이 아직 입력되지 않았습니다. 아래 표에 영수증 값을 입력해 주세요."], "warn"))
@@ -27458,12 +27688,16 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                     parts.append('<div class="card">해당 일자의 결제내역이 없습니다.</div>')
                 elif rc is None:
                     parts.append(
-                        '<form method="post" action="/closing/receipt-groups" '
+                        '<form method="post" action="/closing/receipt-groups" data-closing-draft="1" '
                         'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">'
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
+                        '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
                         '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg), False, None, None, True)
-                        + '<div style="margin-top:12px;"><button class="btn" type="submit">영수증 저장</button></div></div></form>'
+                        + '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;"><button class="btn" type="submit">영수증 저장</button>'
+                        + '<span id="closing-draft-status" style="font-size:12px;color:#888;">입력하면 자동 저장됩니다</span></div>'
+                        + '<div id="closing-live-warning" class="card" style="display:none;background:#FFFBEB;border-left:4px solid #F59E0B;margin-top:10px;"></div>'
+                        + '</div></form>' + _closing_draft_watch_js(date, branch_param)
                     )
                 else:
                     cmp_rows = _closing_compare(pg, rg)
@@ -27483,19 +27717,22 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                             lines_b.append("메모가 비어 있는 항목: " + ", ".join(miss))
                         bottom_box = _closing_box(lines_b, "bad")
                     parts.append(
-                        '<form method="post" action="/closing/save" id="closingSaveForm" '
+                        '<form method="post" action="/closing/save" id="closingSaveForm" data-closing-draft="1" '
                         'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">'
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
+                        '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
                         '<div class="card">' + _closing_compare_table_html(cmp_rows, True, "edit", memos, True)
                         + '<div id="closing-actions" style="margin-top:12px;">' + bottom_box
                         + ('<div style="margin-bottom:10px;max-width:420px;font-size:12px;color:#666;">'
                            '마감 담당자는 위쪽 [마감 담당자] 칸에 입력합니다. 마감 저장 시 반드시 필요합니다.</div>' if need_closer else '')
-                        + '<div style="display:flex;gap:8px;flex-wrap:wrap;">'
+                        + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
                         + _lbtn(payments_link, "결제내역 보기", "#6B7280")
                         + '<button class="btn" type="submit" formaction="/closing/memo" style="background:#6B7280;">임시 저장</button>'
                         '<button class="btn" type="submit" formaction="/closing/save" onclick="' + confirm_js + '">마감 저장하기</button>'
-                        '</div></div></div></form>'
+                        + '<span id="closing-draft-status" style="font-size:12px;color:#888;">영수증 값과 메모는 입력하면 자동 저장됩니다</span>'
+                        + '</div><div id="closing-live-warning" class="card" style="display:none;background:#FFFBEB;border-left:4px solid #F59E0B;margin-top:10px;"></div>'
+                        + '</div></div></form>' + _closing_draft_watch_js(date, branch_param)
                     )
                     if bottom_box:
                         parts.append("<script>var a=document.getElementById('closing-actions');"
@@ -27511,6 +27748,163 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
     finally:
         conn.close()
     return HTMLResponse(content=render_page(body, user, "closing"))
+
+
+@app.get("/closing/changes", response_class=HTMLResponse)
+async def closing_changes_page(session_token: str = Cookie(default=None), date: str = "", branch: str = "", slot: str = ""):
+    """마감 후 결제내역 정정 반영 확인 — 마감 스냅샷은 바꾸지 않고 읽기 전용으로 비교한다."""
+    import json as _json
+    import re
+    from html import escape as _esc
+    from urllib.parse import quote as _q
+
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    is_all = user["role"] == "master" or user.get("branch_type") == "hq"
+    if is_all and not has_menu_permission(user["login_id"], "closing"):
+        return RedirectResponse(url="/", status_code=303)
+    branch_key_user = "" if is_all else _closing_norm(user.get("branch_code"))
+    if not is_all and not branch_key_user:
+        return HTMLResponse(content=render_page('<div class="card">지점 정보가 없어 조회할 수 없습니다.</div>', user, "closing"))
+
+    conn = get_conn()
+    try:
+        dates = [r["pay_date"] for r in conn.execute(
+            "SELECT DISTINCT pay_date FROM closing_saves ORDER BY pay_date DESC LIMIT 100").fetchall()]
+        sel_date = (date or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sel_date):
+            sel_date = dates[0] if dates else _kst_now().strftime("%Y-%m-%d")
+
+        branch_rows = conn.execute(
+            "SELECT DISTINCT branch_key, branch_name FROM closing_saves WHERE pay_date=? ORDER BY branch_name",
+            (sel_date,)).fetchall()
+        branch_options = [(r["branch_key"], r["branch_name"]) for r in branch_rows]
+        branch_sel = ""
+        if is_all:
+            for bk, bn in branch_options:
+                if branch == bn or _closing_norm(branch) == bk:
+                    branch_sel = bn
+                    break
+        view_key = _closing_norm(branch_sel) if is_all and branch_sel else ("" if is_all else branch_key_user)
+
+        slot_rows = conn.execute(
+            "SELECT snapshot_slot, COUNT(*) AS rows_cnt, MAX(created_at) AS received_at "
+            "FROM payment_records WHERE pay_date=? GROUP BY snapshot_slot", (sel_date,)).fetchall()
+        def _slot_order(s):
+            return (0 if s == "L" else 1 if s == "M" else 2, s)
+        slot_rows = sorted(slot_rows, key=lambda r: _slot_order(str(r["snapshot_slot"])))
+        slot_options = [str(r["snapshot_slot"]) for r in slot_rows]
+        sel_slot = (slot or "").strip()
+        if sel_slot not in slot_options:
+            sel_slot = "L" if "L" in slot_options else ("M" if "M" in slot_options else (slot_options[0] if slot_options else ""))
+        slot_meta = {str(r["snapshot_slot"]): r for r in slot_rows}
+
+        sql = ("SELECT id, branch_key, branch_name, pay_date, payment_slot, saved_by, saved_at, version, "
+               "mismatch_count, snapshot_json FROM closing_saves WHERE pay_date=?")
+        params = [sel_date]
+        if view_key:
+            sql += " AND branch_key=?"
+            params.append(view_key)
+        sql += " ORDER BY branch_name"
+        saves = conn.execute(sql, tuple(params)).fetchall()
+
+        rows_data = []
+        for sv in saves:
+            try:
+                snap = _json.loads(sv["snapshot_json"] or "{}")
+            except Exception:
+                snap = {}
+            cur_groups = _closing_payment_groups_for_slot(conn, sel_date, sel_slot, sv["branch_key"])
+            rows = []
+            stat = {"resolved": 0, "new_bad": 0, "changed": 0, "same": 0}
+            for sr in snap.get("rows", []):
+                lb = sr.get("label") or ""
+                spc, spa = int(sr.get("pay_cnt") or 0), int(sr.get("pay_amt") or 0)
+                rcnt, ramt = int(sr.get("rc_cnt") or 0), int(sr.get("rc_amt") or 0)
+                cpc, cpa = cur_groups.get(lb, (0, 0))
+                chgc, chga = cpc - spc, cpa - spa
+                sdc, sda = spc - rcnt, spa - ramt
+                cdc, cda = cpc - rcnt, cpa - ramt
+                if (sdc or sda) and not (cdc or cda):
+                    state, color = "✅ 불일치 해소", "#166534"; stat["resolved"] += 1
+                elif not (sdc or sda) and (cdc or cda):
+                    state, color = "⚠️ 새 불일치", "#DC2626"; stat["new_bad"] += 1
+                elif chgc or chga:
+                    state, color = ("🔁 값 변경 · 오차 남음" if (cdc or cda) else "🔁 값 변경"), "#B45309"; stat["changed"] += 1
+                else:
+                    state, color = "변동 없음", "#64748B"; stat["same"] += 1
+                rows.append({"label": lb, "snap": (spc, spa), "cur": (cpc, cpa), "chg": (chgc, chga),
+                             "receipt": (rcnt, ramt), "snap_diff": (sdc, sda), "cur_diff": (cdc, cda),
+                             "state": state, "color": color, "memo": sr.get("memo") or ""})
+            rows_data.append({"save": sv, "rows": rows, "stat": stat})
+    finally:
+        conn.close()
+
+    def _pair(v):
+        return f"{v[0]:,}건<br>{v[1]:,}원"
+    def _sgnpair(v):
+        return f"{v[0]:+,}건<br>{v[1]:+,}원"
+
+    h = ['<h2 style="margin-bottom:8px;">🔎 마감 후 결제내역 변경 확인</h2>']
+    h.append('<div class="card" style="border-left:4px solid #0E7490;font-size:13px;color:#555;">'
+             '마감 스냅샷은 수정하지 않습니다. 이 페이지는 마감 당시 값과 이후 수신된 결제내역을 비교만 하는 읽기 전용 화면입니다. '
+             '15분 최신본(슬롯 L)이 있으면 기본으로 선택되고, 수동 수정본(M)이나 마감 슬롯으로도 바꿔 볼 수 있습니다.</div>')
+    h.append('<form method="get" action="/closing/changes" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px;">')
+    h.append('<div><div style="font-size:12px;color:#666;">일자</div><input type="date" name="date" value="' + _esc(sel_date) + '" style="width:auto;"></div>')
+    if is_all:
+        h.append('<div><div style="font-size:12px;color:#666;">지점</div><select name="branch" style="width:auto;min-width:140px;"><option value="">전지점</option>')
+        for bk, bn in branch_options:
+            h.append('<option value="' + _esc(bn) + '"' + (' selected' if bn == branch_sel else '') + '>' + _esc(bn) + '</option>')
+        h.append('</select></div>')
+    h.append('<div><div style="font-size:12px;color:#666;">비교 데이터</div><select name="slot" style="width:auto;min-width:130px;">')
+    for s in slot_options:
+        meta = slot_meta.get(s)
+        label = CLOSING_SLOT_LABELS.get(s, s) + ' (' + str(int(meta["rows_cnt"] or 0)) + '행)'
+        h.append('<option value="' + _esc(s) + '"' + (' selected' if s == sel_slot else '') + '>' + _esc(label) + '</option>')
+    h.append('</select></div><button class="btn" type="submit">조회</button>'
+             '<a class="btn" href="/closing?date=' + _q(sel_date) + '" style="text-decoration:none;background:#6B7280;">← 매출 마감</a></form>')
+    if sel_slot and sel_slot in slot_meta:
+        meta = slot_meta[sel_slot]
+        h.append('<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">'
+                 + _closing_stat_chip('비교 슬롯', CLOSING_SLOT_LABELS.get(sel_slot, sel_slot))
+                 + _closing_stat_chip('수신 시각', _closing_fmt_ts(meta['received_at'] or ''))
+                 + _closing_stat_chip('수신 행 수', f"{int(meta['rows_cnt'] or 0):,}건") + '</div>')
+    elif not slot_options:
+        h.append('<div class="card">이 일자의 결제내역이 없습니다.</div>')
+    if not saves:
+        h.append('<div class="card">선택한 조건의 마감 저장 내역이 없습니다.</div>')
+
+    for item in rows_data:
+        sv, rows, stat = item["save"], item["rows"], item["stat"]
+        h.append('<h3 style="margin:16px 0 8px;">' + _esc(sv["branch_name"] or sv["branch_key"]) + '</h3>')
+        h.append('<div class="card" style="padding:10px 12px;margin-bottom:8px;font-size:13px;">'
+                 '마감: ' + _esc(sv["saved_by"] or '-') + ' · ' + _esc(_closing_fmt_ts(sv["saved_at"] or ''))
+                 + ' · 마감 당시 슬롯: ' + _esc(CLOSING_SLOT_LABELS.get(sv["payment_slot"], sv["payment_slot"] or '-'))
+                 + ' <span style="margin-left:10px;color:#166534;">해소 ' + str(stat["resolved"]) + '</span>'
+                 + ' <span style="margin-left:8px;color:#DC2626;">새 불일치 ' + str(stat["new_bad"]) + '</span>'
+                 + ' <span style="margin-left:8px;color:#B45309;">값 변경 ' + str(stat["changed"]) + '</span>'
+                 + ' <span style="margin-left:8px;color:#64748B;">변동 없음 ' + str(stat["same"]) + '</span></div>')
+        h.append('<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08" style="table-layout:fixed;min-width:1180px;font-size:12px;"><colgroup>'
+                 '<col style="width:140px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:100px"><col style="width:145px"><col style="width:220px"></colgroup>'
+                 '<thead><tr><th>구분</th><th style="text-align:right;">마감 당시 결제</th><th style="text-align:right;">비교 데이터 결제</th>'
+                 '<th style="text-align:right;">마감 후 변화</th><th style="text-align:right;">영수증 입력 값</th>'
+                 '<th style="text-align:right;">마감 당시 차이</th><th style="text-align:right;">현재 기준 차이</th><th>상태</th><th>마감 메모</th>'
+                 '</tr></thead><tbody>')
+        for r in rows:
+            bg = ' style="background:#F0FDF4;"' if '해소' in r['state'] else (' style="background:#FEF2F2;"' if '새 불일치' in r['state'] else '')
+            h.append('<tr' + bg + '><td>' + _esc(r['label']) + '</td>'
+                     '<td style="text-align:right;">' + _pair(r['snap']) + '</td>'
+                     '<td style="text-align:right;">' + _pair(r['cur']) + '</td>'
+                     '<td style="text-align:right;">' + _sgnpair(r['chg']) + '</td>'
+                     '<td style="text-align:right;">' + _pair(r['receipt']) + '</td>'
+                     '<td style="text-align:right;">' + _sgnpair(r['snap_diff']) + '</td>'
+                     '<td style="text-align:right;">' + _sgnpair(r['cur_diff']) + '</td>'
+                     '<td style="color:' + r['color'] + ';font-weight:bold;">' + _esc(r['state']) + '</td>'
+                     '<td style="font-size:11px;color:#555;">' + _esc(r['memo']) + '</td></tr>')
+        h.append('</tbody></table></div></div>')
+
+    return HTMLResponse(content=render_page("".join(h), user, "closing"))
 
 
 def _closing_receipt_form_html(branch_name: str, branch_param: str, pay_date: str,
@@ -27694,6 +28088,84 @@ async def closing_receipt_save(request: Request, session_token: str = Cookie(def
         conn.close()
 
     return RedirectResponse(url=_closing_back_url(pay_date, branch_param, "saved"), status_code=303)
+
+
+@app.post("/closing/draft-save")
+async def closing_draft_save(request: Request, session_token: str = Cookie(default=None)):
+    """마감 전 영수증 입력 값과 메모 자동 저장(JSON). 결제내역 최신 여부도 함께 돌려준다."""
+    import re
+
+    user = get_session(session_token)
+    if not user:
+        return JSONResponse(status_code=401, content={"ok": False, "detail": "login required"})
+    is_all = user["role"] == "master" or user.get("branch_type") == "hq"
+    if is_all and not has_menu_permission(user["login_id"], "closing"):
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "permission denied"})
+
+    form = await request.form()
+    pay_date = str(form.get("date") or "").strip()
+    branch_param = str(form.get("branch") or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", pay_date):
+        return JSONResponse(status_code=400, content={"ok": False, "detail": "invalid date"})
+
+    conn = get_conn()
+    try:
+        resolved = _closing_resolve_branch(conn, user, is_all, branch_param)
+        if not resolved:
+            return JSONResponse(status_code=403, content={"ok": False, "detail": "branch not found"})
+        key, name = resolved
+        if _closing_get_save(conn, key, pay_date):
+            return JSONResponse(content={"ok": False, "locked": True, "detail": "already closed"})
+
+        _closing_save_receipt_groups(conn, key, name, pay_date, user["login_id"], form)
+        now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+        for lb, memo in _closing_collect_memos(form).items():
+            _closing_save_memo(conn, key, name, pay_date, lb, memo, user["login_id"], now_iso)
+        conn.commit()
+
+        data = _closing_load_all(conn, pay_date)
+        fp = _closing_payment_fingerprint(conn, pay_date, data.get("slot") or "", key)
+        return JSONResponse(content={
+            "ok": True, "saved_at": now_iso, "slot": data.get("slot") or "",
+            "slot_label": CLOSING_SLOT_LABELS.get(data.get("slot") or "", data.get("slot") or ""),
+            "received_at": data.get("received_at") or "", "fingerprint": fp,
+        })
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"ok": False, "detail": str(e)[:200]})
+    finally:
+        conn.close()
+
+
+@app.get("/closing/payment-status")
+async def closing_payment_status(session_token: str = Cookie(default=None), date: str = "", branch: str = ""):
+    """열어 둔 마감 화면이 보고 있는 결제내역과 서버 최신 결제내역이 다른지 확인하는 폴링 API."""
+    import re
+
+    user = get_session(session_token)
+    if not user:
+        return JSONResponse(status_code=401, content={"ok": False, "detail": "login required"})
+    is_all = user["role"] == "master" or user.get("branch_type") == "hq"
+    if is_all and not has_menu_permission(user["login_id"], "closing"):
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "permission denied"})
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", (date or "").strip()):
+        return JSONResponse(status_code=400, content={"ok": False, "detail": "invalid date"})
+
+    conn = get_conn()
+    try:
+        key = ""
+        if is_all:
+            key = _closing_norm(branch or "")
+        else:
+            key = _closing_norm(user.get("branch_code"))
+        data = _closing_load_all(conn, date.strip())
+        fp = _closing_payment_fingerprint(conn, date.strip(), data.get("slot") or "", key)
+        return JSONResponse(content={
+            "ok": True, "slot": data.get("slot") or "",
+            "slot_label": CLOSING_SLOT_LABELS.get(data.get("slot") or "", data.get("slot") or ""),
+            "received_at": data.get("received_at") or "", "fingerprint": fp,
+        })
+    finally:
+        conn.close()
 
 
 @app.post("/closing/memo")
@@ -28325,6 +28797,13 @@ async def closing_save(request: Request, session_token: str = Cookie(default=Non
         for lb, memo in _closing_collect_memos(form).items():
             _closing_save_memo(conn, key, name, pay_date, lb, memo, user["login_id"], now_iso)
         conn.commit()
+
+        # 열어 둔 화면 이후 새 결제내역이 들어왔으면, 오래된 화면 기준으로 마감 저장하지 않는다.
+        # 입력값과 메모는 위에서 먼저 저장했으므로 새로고침해도 유지된다.
+        posted_fp = str(form.get("payment_fp") or "").strip()
+        current_fp = _closing_payment_fingerprint(conn, pay_date, data.get("slot") or "", key)
+        if posted_fp and current_fp and posted_fp != current_fp:
+            return RedirectResponse(url=_closing_back_url(pay_date, branch_param, "stale_payment"), status_code=303)
 
         # 현금시재 저장(실제 시재 입력 포함)이 있어야 마감 저장 가능
         _cash_chk = _closing_cash_load(conn, key, pay_date)
@@ -34037,11 +34516,12 @@ async def safety_stock_page(
         <summary style="cursor:pointer;font-weight:bold;">📐 안전재고·발주 계산식 보기</summary>
         <div style="margin-top:8px;line-height:1.7;">
           <b>실효 안전재고 = max(수동 입력값, 자동 계산값, 상품별 최소 안전재고)</b><br>
-          · 자동 계산값 = 일평균 판매량 × (실제 리드타임 + 발주주기) — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
+          · 자동 계산값 = 일평균 판매량 × 커버 기간 — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
           &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
           (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
-          &nbsp;&nbsp;- 발주주기 커버: 주간 발주(매주 화→목) +7일, 월간 발주 +30일 — 월간은 자동값이 일평균×35일 상한<br>
-          &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·실제 리드타임 3일·주간 → 10×(3+7)=100개 (12/2 화 주문→12/4 목 도착, 다음 주문 12/9→12/11 도착이라 도착 후 약 7일 공백)<br>
+          &nbsp;&nbsp;- 커버 기간 = 기본(주간 7일/월간 30일 — 상품 리드타임 무관 일괄) + 재고 변수<br>
+          &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착까지 버틸 재고가 목표, 커버 상한 주간 10일/월간 35일<br>
+          &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·주간 — 현재고 0개 → 커버 10일 → 100개 / 현재고 30개(3일 버팀) → 커버 7일 → 70개<br>
           &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만 사용), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
           &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지), 하한 = 상품별 최소 안전재고<br>
           &nbsp;&nbsp;- 비소모품 최소 하한: 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개)<br>
@@ -34585,7 +35065,7 @@ def _cron_source_default(job: str) -> str:
     """외부 데이터 수신 주소 기본값 (코드/환경변수)."""
     if job == "sync-sales-records":
         return SALES_S3_BASE_URL
-    if job == "sync-payment-records":
+    if job in ("sync-payment-records", "sync-payment-latest"):
         return PAYMENT_S3_BASE_URL
     if job == "sync-raw-inventory":
         return "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/stock/유비플러스_재고현황.csv"
@@ -34618,6 +35098,7 @@ def _cron_source_url(job: str) -> str:
 CRON_MANAGE_JOBS = [
     # ── 외부 데이터 수신 ──
     ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯). S3 우선, PC fallback 페이로드 있으면 대체 소비", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
+    ("sync-payment-latest", "결제내역 15분 최신본 수신", "같은 파일명으로 덮어쓰기되는 결제내역 CSV → payment_records 슬롯 L(오늘+어제). 마감 후 정정 반영 확인용", "15분마다", "외부 데이터 수신", "sync-payment-latest", True),
     ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분). S3 우선, PC fallback 페이로드 있으면 대체 소비", "매일", "외부 데이터 수신", "sync-sales-records", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
@@ -35008,6 +35489,8 @@ async def master_cron_manage_run(request: Request, session_token: str = Cookie(d
             result = await _sync_payment_records(slot, "")
             snap = _take_stock_snapshot(slot)
             result["stock_snapshot"] = snap
+        elif job == "sync-payment-latest":
+            result = await _sync_payment_latest("")
         elif job == "sync-sales-records":
             result = await _sync_sales_records("")
         elif job == "sync-raw-inventory":
@@ -35059,7 +35542,7 @@ async def master_cron_manage_toggle(request: Request, session_token: str = Cooki
     return JSONResponse(content={"status": "ok", "job": job, "enabled": enabled})
 
 
-CRON_SOURCE_JOBS = ("sync-payment-records", "sync-sales-records",
+CRON_SOURCE_JOBS = ("sync-payment-records", "sync-payment-latest", "sync-sales-records",
                     "sync-raw-inventory", "sync-purchase-records")
 
 
