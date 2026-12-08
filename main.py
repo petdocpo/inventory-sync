@@ -25,13 +25,124 @@ app = FastAPI()
 from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES  # noqa: E402
 from order_policy import effective_order_cycle, resolve_order_cycle, match_vendor_rule  # noqa: E402
 
-def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
-    """items 테이블 기준 소모품 여부 확인 (RAW 자동반영 대상 판별용)"""
-    row = conn.execute(
-        "SELECT is_consumable FROM items WHERE branch_code=? AND item_code=?",
-        (branch_code, item_code)
+def _calc_hq_total(add_h: int, add_q: int, sub_d: int = 0, scan_out: int = 0) -> int:
+    unscanned_out = max(0, sub_d - scan_out)
+    positive_adjust_filter = max(0, add_q + unscanned_out)
+    filtered_increase = max(0, add_h - positive_adjust_filter)
+    return filtered_increase + add_q
+
+
+def _today_scan_out_map(conn) -> dict:
+    from datetime import timezone, timedelta, time as dt_time
+    kst = timezone(timedelta(hours=9))
+    now_kst = datetime.now(kst)
+    start_kst = datetime.combine(now_kst.date(), dt_time.min, tzinfo=kst)
+    end_kst = start_kst + timedelta(days=1)
+    start_utc = start_kst.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    end_utc = end_kst.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    rows = conn.execute(
+        "SELECT branch_code, item_code, COUNT(*) AS cnt FROM scan_log "
+        "WHERE UPPER(scan_type)='OUT' AND scanned_at>=? AND scanned_at<? "
+        "GROUP BY branch_code, item_code",
+        (start_utc, end_utc)
+    ).fetchall()
+    return {f"{r['branch_code']}|{r['item_code']}": int(r["cnt"] or 0) for r in rows}
+
+
+def _hq_today() -> str:
+    from datetime import timezone, timedelta
+    return datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+
+
+def _apply_hq_targets(hq_rows, now) -> dict:
+    if not hq_rows:
+        return {"applied": 0, "baseline": 0}
+    conn = get_conn()
+    today = _hq_today()
+    state_rows = conn.execute("SELECT * FROM hq_bonus_log").fetchall()
+    state_map = {f"{r['branch_code']}|{r['item_code']}": r for r in state_rows}
+    setting_row = conn.execute(
+        "SELECT value FROM system_settings WHERE key='hq_filter_baseline_done'"
     ).fetchone()
-    return bool(row["is_consumable"]) if row else False
+
+    if not setting_row:
+        baseline = 0
+        for branch_code, item_name, item_code, target_total in hq_rows:
+            if target_total == 0:
+                continue
+            conn.execute("""
+                INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, hq_date, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(branch_code, item_code) DO UPDATE SET
+                  last_hq_total=excluded.last_hq_total,
+                  hq_date=excluded.hq_date,
+                  updated_at=excluded.updated_at
+            """, (branch_code, item_code, target_total, today, now))
+            baseline += 1
+        conn.execute("INSERT INTO system_settings (key, value) VALUES ('hq_filter_baseline_done', ?)", (now,))
+        conn.commit()
+        conn.close()
+        return {"applied": 0, "baseline": baseline}
+
+    applied = 0
+    for branch_code, item_name, item_code, target_total in hq_rows:
+        key = f"{branch_code}|{item_code}"
+        state = state_map.get(key)
+        prev_total = 0
+        if state and str(state["hq_date"] or "") == today:
+            prev_total = int(state["last_hq_total"] or 0)
+        if target_total == prev_total:
+            continue
+        net_delta = target_total - prev_total
+        if net_delta != 0:
+            new_qty = adjust_quantity(branch_code, item_code, net_delta, absolute=False)
+            conn.execute(
+                "INSERT INTO adjustment_log (branch_code, item_name, item_code, delta, result_quantity, adjusted_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (branch_code, item_name, item_code, net_delta, new_qty, now)
+            )
+        conn.execute("""
+            INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, hq_date, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(branch_code, item_code) DO UPDATE SET
+              last_hq_total=excluded.last_hq_total,
+              hq_date=excluded.hq_date,
+              updated_at=excluded.updated_at
+        """, (branch_code, item_code, target_total, today, now))
+        state_map[key] = {"last_hq_total": target_total, "hq_date": today}
+        applied += 1
+    conn.commit()
+    conn.close()
+    return {"applied": applied, "baseline": 0}
+
+
+_PRODUCT_CONSUMABLE_CACHE = {"ts": 0.0, "map": {}}
+
+
+def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
+    import time
+    now_ts = time.time()
+    if now_ts - _PRODUCT_CONSUMABLE_CACHE["ts"] > 3600:
+        try:
+            rows = conn.execute(
+                "SELECT item_code, MAX(CASE WHEN is_consumable THEN 1 ELSE 0 END) AS c "
+                "FROM product_master GROUP BY item_code"
+            ).fetchall()
+            _PRODUCT_CONSUMABLE_CACHE["map"] = {
+                str(r["item_code"]): bool(int(r["c"] or 0)) for r in rows if r["item_code"]
+            }
+            _PRODUCT_CONSUMABLE_CACHE["ts"] = now_ts
+        except Exception:
+            pass
+    if _PRODUCT_CONSUMABLE_CACHE["map"].get(item_code):
+        return True
+    try:
+        row = conn.execute(
+            "SELECT is_consumable FROM items WHERE branch_code=? AND item_code=?",
+            (branch_code, item_code)
+        ).fetchone()
+        return bool(row["is_consumable"]) if row else False
+    except Exception:
+        return False
 
 SERVER_PORT = int(os.getenv("SERVER_PORT", "28000"))
 QR_DIR = "./qr_codes"
@@ -2419,10 +2530,19 @@ def init_db():
             branch_code TEXT NOT NULL,
             item_code TEXT NOT NULL,
             last_hq_total INTEGER DEFAULT 0,
+            hq_date TEXT,
             updated_at TEXT,
             UNIQUE(branch_code, item_code)
         )
     """)
+
+    try:
+        conn.execute("ALTER TABLE hq_bonus_log ADD COLUMN IF NOT EXISTS hq_date TEXT")
+    except Exception:
+        try:
+            conn.execute("ALTER TABLE hq_bonus_log ADD COLUMN hq_date TEXT")
+        except Exception:
+            pass
 
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS scan_log (
@@ -23970,6 +24090,7 @@ async def _fetch_and_process_s3_csv():
             "item_code": ["품번"],
             "qty": ["기말수량"],
             "h": ["증가수량"],
+            "d": ["감소수량"],
             "q": ["재고조정"],
         }
         for row_idx in range(min(5, len(rows_raw))):
@@ -24023,6 +24144,7 @@ async def _fetch_and_process_s3_csv():
             return {"success": 0, "skipped": 0, "errors": ["CSV에서 유효한 지점 데이터를 찾지 못했습니다."]}
 
         conn = get_conn()
+        scan_out_map = _today_scan_out_map(conn)
         # UPS 변동 이력용 — 삭제 전에 현재 수량 맵을 떠 둔다 (값이 바뀐 행만 history에 기록)
         prev_qty = {}
         try:
@@ -24035,11 +24157,6 @@ async def _fetch_and_process_s3_csv():
 
         for bc in branches_in_file:
             conn.execute("DELETE FROM raw_inventory WHERE branch_code=?", (bc,))
-        old_hq_rows = conn.execute("SELECT * FROM hq_bonus_log").fetchall()
-        old_hq_map = {f"{r['branch_code']}|{r['item_code']}": r["last_hq_total"] for r in old_hq_rows}
-        for bc in branches_in_file:
-            conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (bc,))
-
         # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입이 끝날 때까지
         # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
 
@@ -24055,12 +24172,15 @@ async def _fetch_and_process_s3_csv():
 
                 qty_n = row[col_map["qty"]] if "qty" in col_map and col_map["qty"] < len(row) else None
                 qty_h = row[col_map["h"]] if "h" in col_map and col_map["h"] < len(row) else None
+                qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
                 qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
                 raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
                 add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
+                sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
                 add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
-                hq_total = add_h + add_q
+                scan_out = scan_out_map.get(f"{branch_code}|{item_code}", 0)
+                hq_total = _calc_hq_total(add_h, add_q, sub_d, scan_out)
 
                 conn.execute("""
                     INSERT INTO raw_inventory
@@ -24102,15 +24222,17 @@ async def _fetch_and_process_s3_csv():
                         ON CONFLICT(branch_code, item_code) DO NOTHING
                     """, (branch_code, item_name, item_code, now))
 
-                if item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code):
+                is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
+                if is_consumable_item:
                     conn.execute("""
                         UPDATE inventory SET quantity=?, last_updated=?
                         WHERE branch_code=? AND item_code=?
                     """, (raw_quantity, now, branch_code, item_code))
 
-                if hq_total != 0:
+                if not is_consumable_item:
                     hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-                    debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 조정={add_q}, 합계={hq_total}")
+                if hq_total != 0:
+                    debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
                 success += 1
             except Exception as e:
@@ -24120,24 +24242,7 @@ async def _fetch_and_process_s3_csv():
         conn.commit()
         conn.close()
 
-        for branch_code, item_name, item_code, new_hq_total in hq_adjustments:
-            conn2 = get_conn()
-            prev_hq_total = old_hq_map.get(f"{branch_code}|{item_code}", 0)
-            net_delta = new_hq_total - prev_hq_total
-            if net_delta != 0:
-                new_qty = adjust_quantity(branch_code, item_code, net_delta, absolute=False)
-                conn2.execute(
-                    "INSERT INTO adjustment_log (branch_code, item_name, item_code, delta, result_quantity, adjusted_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (branch_code, item_name, item_code, net_delta, new_qty, now)
-                )
-            conn2.execute("""
-                INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(branch_code, item_code) DO UPDATE SET
-                  last_hq_total=excluded.last_hq_total, updated_at=excluded.updated_at
-            """, (branch_code, item_code, new_hq_total, now))
-            conn2.commit()
-            conn2.close()
+        _hq_apply_stats = _apply_hq_targets(hq_adjustments, now)
 
         name_sync = _sync_item_names_by_code()
         orphan_cleanup = None
@@ -31476,6 +31581,7 @@ async def _process_raw_upload_master(file: UploadFile):
         "item_code": ["품번"],
         "qty": ["기말수량"],
         "h": ["증가수량"],
+        "d": ["감소수량"],
         "q": ["재고조정"],
     }
     for row_idx in range(1, 6):
@@ -31536,14 +31642,10 @@ async def _process_raw_upload_master(file: UploadFile):
                 "col_map_debug": {k: v for k, v in col_map.items()}}
 
     conn = get_conn()
+    scan_out_map = _today_scan_out_map(conn)
     # ── source 무관, 이번 엑셀에 있는 지점의 RAW 전체를 삭제 후 재삽입 (최신 업로드가 항상 기준) ──
     for bc in branches_in_file:
         conn.execute("DELETE FROM raw_inventory WHERE branch_code=?", (bc,))
-    old_hq_rows = conn.execute("SELECT * FROM hq_bonus_log").fetchall()
-    old_hq_map = {f"{r['branch_code']}|{r['item_code']}": r["last_hq_total"] for r in old_hq_rows}
-    # ── ⚠️ hq_bonus_log도 전체 삭제 대신 해당 지점만 삭제 ──
-    for bc in branches_in_file:
-        conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (bc,))
     conn.commit()
 
     for idx, row, branch_code, branch_name in parsed_rows:
@@ -31559,12 +31661,15 @@ async def _process_raw_upload_master(file: UploadFile):
 
             qty_n = row[col_map["qty"]] if "qty" in col_map and col_map["qty"] < len(row) else None
             qty_h = row[col_map["h"]] if "h" in col_map and col_map["h"] < len(row) else None
+            qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
             qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
             raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
             add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
+            sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
             add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
-            hq_total = add_h + add_q
+            scan_out = scan_out_map.get(f"{branch_code}|{item_code}", 0)
+            hq_total = _calc_hq_total(add_h, add_q, sub_d, scan_out)
 
             conn.execute("""
                 INSERT INTO raw_inventory
@@ -31596,15 +31701,17 @@ async def _process_raw_upload_master(file: UploadFile):
                 """, (branch_code, item_name, item_code, now))
 
             # ⚠️ 품번 없는 상품(미지정_) 또는 소모품(is_consumable=TRUE): 업로드할 때마다 QR재고를 RAW재고와 항상 강제 동기화
-            if item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code):
+            is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
+            if is_consumable_item:
                 conn.execute("""
                     UPDATE inventory SET quantity=?, last_updated=?
                     WHERE branch_code=? AND item_code=?
                 """, (raw_quantity, now, branch_code, item_code))
 
-            if hq_total != 0:
+            if not is_consumable_item:
                 hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-                debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 조정={add_q}, 합계={hq_total}")
+            if hq_total != 0:
+                debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
             success += 1
         except Exception as e:
@@ -31614,24 +31721,7 @@ async def _process_raw_upload_master(file: UploadFile):
     conn.commit()
     conn.close()
 
-    for branch_code, item_name, item_code, new_hq_total in hq_adjustments:
-        conn2 = get_conn()
-        prev_hq_total = old_hq_map.get(f"{branch_code}|{item_code}", 0)
-        net_delta = new_hq_total - prev_hq_total
-        if net_delta != 0:
-            new_qty = adjust_quantity(branch_code, item_code, net_delta, absolute=False)
-            conn2.execute(
-                "INSERT INTO adjustment_log (branch_code, item_name, item_code, delta, result_quantity, adjusted_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (branch_code, item_name, item_code, net_delta, new_qty, now)
-            )
-        conn2.execute("""
-            INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(branch_code, item_code) DO UPDATE SET
-              last_hq_total=excluded.last_hq_total, updated_at=excluded.updated_at
-        """, (branch_code, item_code, new_hq_total, now))
-        conn2.commit()
-        conn2.close()
+    _hq_apply_stats = _apply_hq_targets(hq_adjustments, now)
 
     orphan_cleanup = None
     if success > 0:
@@ -31666,6 +31756,7 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
         "item_code": ["품번", "품목코드"],
         "qty": ["현재고", "기말수량"],
         "h": ["H", "증가수량"],
+        "d": ["D", "감소수량"],
         "q": ["Q", "재고조정"],
     }
 
@@ -31708,19 +31799,13 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
 
 
     conn = get_conn()
+    scan_out_map = _today_scan_out_map(conn)
     data_start_row = header_row_idx + 1
     # ── 이전 업로드 데이터 삭제 (지점 제한 있으면 해당 지점만, 없으면 전체 - 마스터) ──
     if restrict_branch:
         conn.execute("DELETE FROM raw_inventory WHERE branch_code=?", (restrict_branch,))
     else:
         conn.execute("DELETE FROM raw_inventory")
-    # 이전 H/Q 반영 이력도 초기화 (재계산 기준점 리셋)
-    old_hq_rows = conn.execute("SELECT * FROM hq_bonus_log").fetchall()
-    old_hq_map = {f"{r['branch_code']}|{r['item_code']}": r["last_hq_total"] for r in old_hq_rows}
-    if restrict_branch:
-        conn.execute("DELETE FROM hq_bonus_log WHERE branch_code=?", (restrict_branch,))
-    else:
-        conn.execute("DELETE FROM hq_bonus_log")
     # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입 완료 전까지
     # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
 
@@ -31740,13 +31825,13 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
 
             qty_n = row[col_map["qty"]] if "qty" in col_map and col_map["qty"] < len(row) else None
             qty_h = row[col_map["h"]] if "h" in col_map and col_map["h"] < len(row) else None
+            qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
             qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
             raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
             add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
+            sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
             add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
-            hq_total = add_h + add_q
-
             branch_code = (branch_map.get(branch_name)
                            or branch_map.get(branch_name.replace(" ", ""))
                            or branch_name)
@@ -31755,6 +31840,8 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
                 skipped += 1
                 continue
             seen_branches.add(branch_code)
+            scan_out = scan_out_map.get(f"{branch_code}|{item_code}", 0)
+            hq_total = _calc_hq_total(add_h, add_q, sub_d, scan_out)
 
             conn.execute("""
                 INSERT INTO raw_inventory
@@ -31786,15 +31873,17 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
                 """, (branch_code, item_name, item_code, now))
 
             # ⚠️ 품번 없는 상품(미지정_) 또는 소모품(is_consumable=TRUE): 업로드할 때마다 QR재고를 RAW재고와 항상 강제 동기화
-            if item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code):
+            is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
+            if is_consumable_item:
                 conn.execute("""
                     UPDATE inventory SET quantity=?, last_updated=?
                     WHERE branch_code=? AND item_code=?
                 """, (raw_quantity, now, branch_code, item_code))
 
-            if hq_total != 0:
+            if not is_consumable_item:
                 hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-                debug_hq_log.append(f"{item_name}({item_code}): H={add_h}, Q={add_q}, 합계={hq_total}")
+            if hq_total != 0:
+                debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
             success += 1
             
@@ -31805,30 +31894,7 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
     conn.commit()
     conn.close()
 
-    for branch_code, item_name, item_code, new_hq_total in hq_adjustments:
-        conn2 = get_conn()
-        prev_hq_total = old_hq_map.get(f"{branch_code}|{item_code}", 0)
-
-        # 이전에 반영했던 만큼 빼고, 새 값을 더함 → 결과적으로 "덮어쓰기" 효과
-        net_delta = new_hq_total - prev_hq_total
-
-        if net_delta != 0:
-            new_qty = adjust_quantity(branch_code, item_code, net_delta, absolute=False)
-            conn2.execute(
-                "INSERT INTO adjustment_log (branch_code, item_name, item_code, delta, result_quantity, adjusted_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (branch_code, item_name, item_code, net_delta, new_qty, now)
-            )
-
-        conn2.execute("""
-            INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(branch_code, item_code) DO UPDATE SET
-              last_hq_total=excluded.last_hq_total,
-              updated_at=excluded.updated_at
-        """, (branch_code, item_code, new_hq_total, now))
-
-        conn2.commit()
-        conn2.close()
+    _hq_apply_stats = _apply_hq_targets(hq_adjustments, now)
 
     orphan_cleanup = None
     if success > 0 and seen_branches:
