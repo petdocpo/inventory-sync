@@ -21320,7 +21320,7 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True) -> 
         # 자동값 = 일평균판매(최근28일 60% + 56일 40%, 일판매량 중앙값×3 캡) × 커버기간 — 소모품은 자동 계산 제외(수동값만)
         # 커버기간 = 기본(주간 7/월간 30, 리드타임 무관) + 재고 변수(공백 중 현재고가 못 버티는 일수, 상한 주간 10/월간 35)
         # 판매일수 <14 → 자동값 미사용 / 14~27일 → 판매일수/28 비율로 단계 반영 / ≥28일 → 100%
-        # 자동값 상한 = 수동값(자동 계산값이 기존 수동 안전재고를 넘지 않음)
+        # 자동값 상한 = 수동값×3 (프로모션 급등 과대발주 방지)
         auto_qty = 0
         auto_before_cap = 0
         cover_days = 0
@@ -21349,7 +21349,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True) -> 
             if stat["sale_days"] < AUTO_SAFETY_FULL_DAYS:
                 auto_qty = math.ceil(auto_qty * stat["sale_days"] / AUTO_SAFETY_FULL_DAYS)
             auto_before_cap = auto_qty
-            auto_qty = min(auto_qty, int(safety_qty or 0))
+            if safety_qty > 0:
+                auto_qty = min(auto_qty, int(safety_qty) * AUTO_SAFETY_MAX_RATIO)
         item_min = min_safe_map.get(item_code) or 0
         manual_override = bool(pm["manual_safety_override"]) if pm and "manual_safety_override" in pm.keys() else False
         if manual_override and safety_qty > 0:
@@ -21372,7 +21373,7 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True) -> 
             "gap_days": int(gap_days or 0), "moq": int(moq or 1), "min_safety_qty": int(item_min or 0),
             "is_consumable": _is_consumable_item, "order_excluded": False,
             "manual_override": manual_override,
-            "cap_hit": bool(auto_before_cap > auto_qty),
+            "cap_hit": bool(safety_qty > 0 and auto_before_cap > auto_qty),
             "floor_qty": int(floor_qty or 0)})
 
         # 2. 현재고 >= 실효 안전재고면 제외 (재고 충분)
@@ -21466,7 +21467,7 @@ def _safety_tracking_reason(row: dict) -> str:
     if manual == 0 and auto > 0:
         return "수동값 0 / 자동 계산 양수"
     if row.get("cap_hit"):
-        return "자동값 상한(수동값)"
+        return "자동값 상한(수동×3)"
     if auto > manual:
         return "자동 커버기간이 더 큼"
     return "자동 수요가 수동보다 작음"
@@ -22948,7 +22949,7 @@ async def purchase_order_settings_guide(
         &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착(다음 주 금요일)까지 버틸 재고가 목표<br>
         &nbsp;&nbsp;- 커버 상한: 주간 10일(7+3), 월간 35일(30+5)<br>
         &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
-        &nbsp;&nbsp;- 자동값 상한 = 수동값(자동 계산값이 기존 수동 안전재고를 넘지 않음)<br>
+        &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지)<br>
         &nbsp;&nbsp;- 최소 하한: 비소모품은 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개) — 판매 없어도 소진 시 재주문<br>
         · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
         · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br>
@@ -35364,7 +35365,7 @@ async def safety_stock_page(
           &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착까지 버틸 재고가 목표, 커버 상한 주간 10일/월간 35일<br>
           &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·주간 — 현재고 0개 → 커버 10일 → 100개 / 현재고 30개(3일 버팀) → 커버 7일 → 70개<br>
           &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만 사용), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
-          &nbsp;&nbsp;- 자동값 상한 = 수동값(자동 계산값이 기존 수동 안전재고를 넘지 않음), 하한 = 상품별 최소 안전재고<br>
+          &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지), 하한 = 상품별 최소 안전재고<br>
           &nbsp;&nbsp;- 비소모품 최소 하한: 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개)<br>
           · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
           · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br><br>
