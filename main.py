@@ -986,12 +986,15 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
     targets = [
-        ("purchase_records", "created_at", 100, True),
+        ("purchase_records", "created_at", 365, True),
         ("scan_log", "scanned_at", 100, True),
         ("adjustment_log", "adjusted_at", 100, True),
         ("notification_events", "created_at", 100, False),
         ("purchase_tracking_snapshot", "created_at", 180, True),
         ("raw_inventory_history", "synced_at", 90, True),
+        ("scan_view_log", "viewed_at", 30, False),
+        ("scan_probe_log", "probed_at", 30, False),
+        ("safety_stock_daily_snapshot", "snapshot_date", 60, True),
     ]
 
     results = {}
@@ -26881,7 +26884,7 @@ async def master_stocktake_result_export(session_token: str = Cookie(default=Non
 
 # ── 판매내역(유비플러스) 일일 적재 크론 ─────────────────────────
 SALES_S3_BASE_URL = "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/sale/"
-SALES_RETENTION_DAYS = 100
+SALES_RETENTION_DAYS = 365
 # True : 품번이 없는 판매 행(장례 서비스·소모품 묶음 등)은 DB에 저장하지 않는다.
 # False: 품번 유무와 관계없이 모두 저장한다(원복). 원복 후에는 과거 데이터를 유비에서 다시 받아 업로드해야 한다.
 # 제외된 행은 sales_excluded_summary에 날짜·상품명별 건수/수량으로 남기고,
@@ -27908,7 +27911,8 @@ async def cron_sync_payment_latest(request: Request, date: str = ""):
 
 def _take_stock_snapshot(slot: str) -> dict:
     """재고 마감용 스냅샷 — QR 재고(inventory)와 유비플러스 재고(raw_inventory)를 stock_daily_snapshot에 저장.
-    slot 21/22는 오늘 날짜, slot 24(00:16 실행)는 전날 날짜로 저장. 100일 지난 스냅샷/재고 마감 데이터는 삭제."""
+    slot 21/22는 오늘 날짜·불일치(QR≠UPS) 행만, slot 24(00:16 실행)는 전날 날짜·전체 품목 저장.
+    100일 지난 스냅샷/재고 마감 데이터는 삭제."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     now_kst = _dt.now(_tz(_td(hours=9)))
     snap_day = (now_kst.date() - _td(days=1)) if slot == "24" else now_kst.date()
@@ -27916,6 +27920,9 @@ def _take_stock_snapshot(slot: str) -> dict:
     snapped_at = now_kst.strftime("%Y-%m-%d %H:%M:%S")
     cutoff = (snap_day - _td(days=100)).strftime("%Y-%m-%d")
 
+    # slot 24(마감)만 전체 품목 저장 — 마감 기준값·최초수량 추적은 이 슬롯이 담당.
+    # slot 21/22는 QR ≠ 유비플러스 불일치 행만 저장한다 (저장량 3분의 1 이하 절감).
+    mismatch_only = str(slot) != "24"
     conn = get_conn()
     try:
         conn.execute(
@@ -27929,7 +27936,8 @@ def _take_stock_snapshot(slot: str) -> dict:
             "SELECT DISTINCT ON (branch_code, item_code) branch_code, item_code, quantity "
             "FROM raw_inventory ORDER BY branch_code, item_code, source DESC"
             ") r ON r.branch_code = i.branch_code AND r.item_code = i.item_code "
-            "ORDER BY i.branch_code, i.item_code "
+            + ("WHERE i.quantity <> r.quantity " if mismatch_only else "")
+            + "ORDER BY i.branch_code, i.item_code "
             "ON CONFLICT (snap_date, slot, branch_code, item_code) DO UPDATE SET "
             "item_name = EXCLUDED.item_name, qr_qty = EXCLUDED.qr_qty, "
             "ups_qty = EXCLUDED.ups_qty, snapped_at = EXCLUDED.snapped_at",
@@ -33071,7 +33079,7 @@ async def _process_purchase_records_upload(file: UploadFile):
     conn.commit()
 
     from datetime import timedelta
-    cutoff = (datetime.now() - timedelta(days=90)).isoformat()
+    cutoff = (datetime.now() - timedelta(days=365)).isoformat()
     conn.execute("DELETE FROM purchase_records WHERE purchase_datetime < ?", (cutoff,))
     conn.commit()
     conn.close()
@@ -33435,7 +33443,7 @@ async def _fetch_and_process_purchase_records_csv():
                 else:
                     errors.append(f"연결된 발주내역 삭제 실패: {str(herr)[:200]}")
 
-        cutoff = (datetime.now() - timedelta(days=90)).isoformat()
+        cutoff = (datetime.now() - timedelta(days=365)).isoformat()
         conn.execute("DELETE FROM purchase_records WHERE purchase_datetime < ?", (cutoff,))
         conn.commit()
         conn.close()
