@@ -32233,6 +32233,26 @@ async def cron_sync_raw_inventory(request: Request):
     result = await _fetch_and_process_s3_csv()
     return JSONResponse(content=result)
 
+def _norm_purchase_datetime(s) -> str:
+    """구매일시를 'YYYY-MM-DD HH:MM:SS'로 정규화.
+
+    purchase_records의 중복키 (purchase_datetime, branch_name, item_name, item_code, quantity)는
+    문자열 exact match라서, 소스마다 초 표기가 다르면('20:22' vs '20:22:00') 같은 발주가
+    UPSERT되지 못하고 중복 INSERT된다 (2026-12-04 수동업로드(len-16) vs CSV(len-19) 중복 사고).
+    파싱 불가하면 원문을 그대로 반환(기존 동작과 동일).
+    """
+    s = re.sub(r"\s+", " ", str(s or "").strip().replace("T", " ").replace("/", "-"))
+    try:
+        return datetime.fromisoformat(s).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    return s
+
 async def _process_purchase_records_upload(file: UploadFile):
     """구매내역 엑셀 업로드 처리 — 헤더 2행, dedup UPSERT, 3개월 이전 데이터 자동 삭제"""
     contents = await file.read()
@@ -32269,7 +32289,7 @@ async def _process_purchase_records_upload(file: UploadFile):
         if not row[0]:
             continue
         try:
-            purchase_datetime = str(row[0]).strip()
+            purchase_datetime = _norm_purchase_datetime(row[0])
             status = str(row[1]).strip() if len(row) > 1 and row[1] else ""
             vendor = str(row[2]).strip() if row[2] else ""
             branch_name = str(row[3]).strip() if row[3] else ""
@@ -32591,7 +32611,7 @@ async def _fetch_and_process_purchase_records_csv():
             if not row or not row[0]:
                 continue
             try:
-                purchase_datetime = str(row[0]).strip()
+                purchase_datetime = _norm_purchase_datetime(row[0])
                 status = str(row[1]).strip() if len(row) > 1 and row[1] else ""
                 vendor = str(row[2]).strip() if len(row) > 2 and row[2] else ""
                 branch_name = str(row[3]).strip() if len(row) > 3 and row[3] else ""
