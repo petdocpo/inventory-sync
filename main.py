@@ -21032,12 +21032,12 @@ def _vendor_branch_allowed(supplier: str, item_name: str, branch_name: str) -> b
     return branch_name in allowed
 
 
-DORMANT_INACTIVE_DAYS = 180  # 이 기간 판매/구매 모두 없으면 지점 미사용 품목으로 안전재고에서 제외
+DORMANT_INACTIVE_DAYS = 180  # 이 기간 판매/구매가 없고 현재고도 0이면 지점 미사용 품목으로 안전재고에서 제외
 _last_dormant_sweep_date = None  # 프로세스별 스윕 실행일 (하루 1회 가드)
 
 
 def _safety_stock_dormant_sweep(conn, today_iso: str) -> int:
-    """최근 180일 판매/구매 없는 안전재고 행을 삭제하고 safety_stock_dormant에 기록.
+    """최근 180일 판매/구매가 없고 현재고도 없는 안전재고 행을 삭제하고 safety_stock_dormant에 기록.
 
     제외는 고정 — 수동 재등록 전까지 안전재고/발주 계산에 나타나지 않는다.
     수동으로 다시 등록된 행(안전재고에 같은 지점×상품이 있음)은 dormant 기록을 reactivated 처리해
@@ -21064,6 +21064,8 @@ def _safety_stock_dormant_sweep(conn, today_iso: str) -> int:
     dormant_keys = {(r[0], r[1]) for r in conn.execute(
         "SELECT branch_name, item_name FROM safety_stock_dormant WHERE reactivated_at IS NULL").fetchall()}
     bc_map = {b["branch_name"]: b["branch_code"] for b in get_branches(branch_type='branch')}
+    inv_qty = {(r[0], r[1]): int(r[2] or 0) for r in conn.execute(
+        "SELECT branch_code, item_name, SUM(quantity) FROM inventory GROUP BY branch_code, item_name").fetchall()}
     removed = 0
     for r in rows:
         key = (r["branch_name"], r["item_name"])
@@ -21075,6 +21077,11 @@ def _safety_stock_dormant_sweep(conn, today_iso: str) -> int:
         else:
             active = (r["branch_name"], r["item_name"]) in sales_act_nm or (r["branch_name"], r["item_name"]) in purch_act_nm
         if active:
+            continue
+        # 실물 재고가 남아 있는 품목은 활동 중으로 본다 — 패키지 판매 품목은 개별 판매/구매
+        # 기록이 없어도 지점에 재고가 있으므로, 재고 존재를 세 번째 활동 신호로 인정한다.
+        bc = bc_map.get(r["branch_name"], r["branch_name"].replace(" ", ""))
+        if inv_qty.get((bc, r["item_name"]), 0) > 0:
             continue
         conn.execute(
             "INSERT INTO safety_stock_dormant (branch_name, branch_code, item_code, item_name, qty, moq, reason, excluded_at) "
