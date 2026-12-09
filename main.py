@@ -25,6 +25,18 @@ app = FastAPI()
 from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES  # noqa: E402
 from order_policy import effective_order_cycle, resolve_order_cycle, match_vendor_rule  # noqa: E402
 
+INVENTORY_EXCLUDED_BRANCH_KEYS = {"본사"}
+
+
+def _inventory_branch_key(value) -> str:
+    return re.sub(r"\s+", "", str(value or "")).strip()
+
+
+def _is_inventory_excluded_branch(branch_code: str = "", branch_name: str = "") -> bool:
+    return (_inventory_branch_key(branch_code) in INVENTORY_EXCLUDED_BRANCH_KEYS
+            or _inventory_branch_key(branch_name) in INVENTORY_EXCLUDED_BRANCH_KEYS)
+
+
 def _calc_hq_total(add_h: int, add_q: int, sub_d: int = 0, scan_out: int = 0) -> int:
     unscanned_out = max(0, sub_d - scan_out)
     positive_adjust_filter = max(0, add_q + unscanned_out)
@@ -2501,6 +2513,30 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
 
+    if USE_POSTGRES:
+        conn.execute("""
+            CREATE OR REPLACE FUNCTION enforce_excluded_inventory_zero() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.branch_code IN ('본사') THEN
+                    NEW.quantity := 0;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+        """)
+        conn.execute("DROP TRIGGER IF EXISTS trg_inventory_excluded_zero ON inventory")
+        conn.execute("""
+            CREATE TRIGGER trg_inventory_excluded_zero
+            BEFORE INSERT OR UPDATE ON inventory
+            FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
+        """)
+        conn.execute("DROP TRIGGER IF EXISTS trg_raw_inventory_excluded_zero ON raw_inventory")
+        conn.execute("""
+            CREATE TRIGGER trg_raw_inventory_excluded_zero
+            BEFORE INSERT OR UPDATE ON raw_inventory
+            FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
+        """)
+
     # 외부 연동 실패 시 PC fallback 수집기가 올리는 CSV 페이로드 — sync 크론이 다음 실행 때 S3 대신 소비
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS fallback_payloads (
@@ -2666,6 +2702,36 @@ def init_db():
             UNIQUE(branch_name, item_name)
         )
     """)
+
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS safety_stock_daily_snapshot (
+            {pk},
+            snapshot_date TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            item_name TEXT NOT NULL,
+            item_code TEXT NOT NULL DEFAULT '',
+            manual_qty INTEGER DEFAULT 0,
+            auto_qty INTEGER DEFAULT 0,
+            eff_qty INTEGER DEFAULT 0,
+            diff_qty INTEGER DEFAULT 0,
+            sale_days INTEGER DEFAULT 0,
+            daily_avg REAL DEFAULT 0,
+            current_qty INTEGER DEFAULT 0,
+            cover_days INTEGER DEFAULT 0,
+            gap_days INTEGER DEFAULT 0,
+            moq INTEGER DEFAULT 1,
+            min_safety_qty INTEGER DEFAULT 0,
+            cycle TEXT,
+            is_consumable INTEGER DEFAULT 0,
+            manual_override INTEGER DEFAULT 0,
+            cap_hit INTEGER DEFAULT 0,
+            floor_qty INTEGER DEFAULT 0,
+            primary_reason TEXT,
+            captured_at TEXT,
+            UNIQUE(snapshot_date, branch_name, item_code, item_name)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_safety_snapshot_date ON safety_stock_daily_snapshot(snapshot_date, branch_name)")
 
     # 긴급발주 알림 발송 이력 — 최근 N일 내 알림 보낸 지점×품번은 후보에서 제외 (중복 알림 방지)
     conn.execute(f"""
@@ -4970,6 +5036,7 @@ def fetch_raw_inventory() -> List[Dict[str, Any]]:
     conn = get_conn()
     rows = conn.execute("SELECT * FROM raw_inventory ORDER BY source DESC").fetchall()
     conn.close()
+    rows = [r for r in rows if not _is_inventory_excluded_branch(r["branch_code"], r["branch_name"])]
     merged = {}
     for r in rows:
         key = f"{r['branch_code']}|{r['item_code']}"
@@ -9832,6 +9899,7 @@ async def dashboard(
             (user["branch_code"],)
         ).fetchone()
     conn.close()
+    rows = [r for r in rows if not _is_inventory_excluded_branch(branch_code=r["branch_code"])]
 
     def format_kst(raw_value):
         if not raw_value:
@@ -10115,6 +10183,7 @@ async def inventory_page(
 
     query += " ORDER BY branch_code, item_code"
     rows = conn.execute(query, params).fetchall()
+    rows = [r for r in rows if not _is_inventory_excluded_branch(branch_code=r["branch_code"])]
 
     all_branches = conn.execute(
         "SELECT DISTINCT branch_code FROM inventory ORDER BY branch_code"
@@ -10123,6 +10192,7 @@ async def inventory_page(
         "SELECT DISTINCT item_name FROM inventory ORDER BY item_name"
     ).fetchall()
     conn.close()
+    all_branches = [r for r in all_branches if not _is_inventory_excluded_branch(branch_code=r["branch_code"])]
 
     raw_mock = fetch_raw_inventory()
     raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in raw_mock}
@@ -10462,6 +10532,7 @@ async def qr_page(
             "SELECT * FROM items ORDER BY branch_code, item_name"
         ).fetchall()
     conn.close()
+    items = [it for it in items if not _is_inventory_excluded_branch(it["branch_code"], it["branch_name"])]
 
     options_html = '<option value="">-- 품목 선택 --</option>'
     for it in items:
@@ -10710,6 +10781,8 @@ async def qr_generate(
 # ── QR 스캔 / 재고 조정 로직 ─────────────────────────────
 
 def adjust_quantity(branch_code: str, item_code: str, delta: int, absolute: bool = False) -> int:
+    if _is_inventory_excluded_branch(branch_code=branch_code):
+        return 0
     conn = get_conn()
     item = conn.execute(
         "SELECT * FROM items WHERE branch_code=? AND item_code=?",
@@ -10892,6 +10965,13 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         return _scan_reject_page(
             "QR 인식 오류",
             "QR 정보가 올바르게 인식되지 않았습니다.<br>휴대폰 기본 카메라로 다시 스캔해주세요.<br>계속 안 되면 관리자에게 문의해주세요."
+        )
+
+    if _is_inventory_excluded_branch(branch_code=branch_code):
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "REJECT_EXCLUDED_BRANCH", scan_cid)
+        return _scan_reject_page(
+            "QR 재고관리 제외 지점",
+            "본사는 QR 재고관리 대상이 아닙니다.<br>재고는 변경되지 않았습니다."
         )
 
     conn = get_conn()
@@ -11361,6 +11441,8 @@ async def scan_post(request: Request, data: Dict[str, str]):
                    str(data.get("scan_type", "")), outcome, scan_cid)
     if not LEGACY_POST_SCAN_ENABLED:
         return JSONResponse({"detail": "Gone"}, status_code=410)
+    if _is_inventory_excluded_branch(branch_code=str(data.get("branch_code", ""))):
+        return JSONResponse({"detail": "본사는 QR 재고관리 대상이 아닙니다."}, status_code=400)
     delta = 1 if data.get("scan_type") == "IN" else -1
     new_qty = adjust_quantity(data["branch_code"], data["item_code"], delta)
     try:
@@ -11648,6 +11730,10 @@ async def adjust_post(
     if len(parts) != 2:
         return RedirectResponse(url="/adjust", status_code=303)
     branch_code, item_code = parts
+    if _is_inventory_excluded_branch(branch_code=branch_code):
+        return HTMLResponse(content=render_page(
+            '<div class="card"><p>본사는 QR 재고관리 대상이 아닙니다. 재고는 변경되지 않았습니다.</p>'
+            '<a href="/adjust">← 돌아가기</a></div>', user, "adjust"))
     new_qty = adjust_quantity(branch_code, item_code, delta, absolute=True)
     conn = get_conn()
     item = conn.execute(
@@ -20177,6 +20263,15 @@ async def master_page(session_token: str = Cookie(default=None)):
         </div>
       </a>
         """)
+        db_inventory_cards.append("""
+      <a href="/master/purchase-order/safety-stock/tracking" style="text-decoration:none;">
+        <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
+          <div style="font-size:32px;">📈</div>
+          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">안전재고 자동/수동 추적</div>
+          <div style="color:#888;font-size:12px;margin-top:4px;">일일 불일치 스냅샷/추이</div>
+        </div>
+      </a>
+        """)
     if menu_allowed("purchase-tracking"):
         db_inventory_cards.append("""
       <a href="/master/purchase-tracking" style="text-decoration:none;">
@@ -21028,7 +21123,7 @@ def _auto_safety_daily_stats(conn, window_days: int = AUTO_SAFETY_WINDOW_DAYS) -
     return out
 
 
-async def _compute_purchase_order_candidates() -> dict:
+async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True) -> dict:
     """
     지점x상품 조합별 발주 대상 여부 판정 + 주간/월간 분류 + 최종 발주수량 계산.
 
@@ -21059,7 +21154,7 @@ async def _compute_purchase_order_candidates() -> dict:
     conn = get_conn()
 
     # 휴면 안전재고 스윕 — 프로세스당 하루 1회. 180일 무활동 행을 안전재고에서 제외(고정)한다.
-    if globals().get("_last_dormant_sweep_date") != _kst_now().date().isoformat():
+    if run_dormant_sweep and globals().get("_last_dormant_sweep_date") != _kst_now().date().isoformat():
         try:
             _safety_stock_dormant_sweep(conn, _kst_now().date().isoformat())
             conn.commit()
@@ -21187,8 +21282,13 @@ async def _compute_purchase_order_candidates() -> dict:
             auto_detail.append({
                 "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
                 "manual_qty": int(safety_qty or 0), "auto_qty": 0,
-                "eff_qty": int(safety_qty or 0), "sale_days": 0, "cycle": "excluded",
-                "daily_avg": round((_st or {}).get("avg", 0), 2)})
+                "eff_qty": int(safety_qty or 0), "sale_days": (_st or {}).get("sale_days", 0), "cycle": "excluded",
+                "daily_avg": round((_st or {}).get("avg", 0), 2),
+                "current_qty": raw_map.get((branch_code, item_code), 0) or 0,
+                "cover_days": 0, "gap_days": 0, "moq": 1, "min_safety_qty": 0,
+                "is_consumable": bool(pm["is_consumable"]), "order_excluded": True,
+                "manual_override": bool(pm["manual_safety_override"]) if "manual_safety_override" in pm.keys() else False,
+                "cap_hit": False, "floor_qty": 0})
             continue
 
         lead_time_days = (pm["lead_time_days"] if pm and pm["lead_time_days"] is not None else 0)
@@ -21216,6 +21316,10 @@ async def _compute_purchase_order_candidates() -> dict:
         # 판매일수 <14 → 자동값 미사용 / 14~27일 → 판매일수/28 비율로 단계 반영 / ≥28일 → 100%
         # 자동값 상한 = 수동값×3 (프로모션 급등 과대발주 방지)
         auto_qty = 0
+        auto_before_cap = 0
+        cover_days = 0
+        gap_days = 0
+        current_qty = raw_map.get((branch_code, item_code), 0) or 0
         stat = auto_stats.get((branch_name, item_code))
         # 소모품(is_consumable)은 자동 계산 제외 — 수동 안전재고만 사용
         _is_consumable_item = bool(pm["is_consumable"]) if pm else False
@@ -21233,10 +21337,12 @@ async def _compute_purchase_order_candidates() -> dict:
                 _gap = max(0, _lag - _stock_days)
             else:
                 _gap = 0
+            gap_days = _gap
             cover_days = min(_maxc, _base + _gap)
             auto_qty = math.ceil(_avg * cover_days * AUTO_SAFETY_FACTOR)
             if stat["sale_days"] < AUTO_SAFETY_FULL_DAYS:
                 auto_qty = math.ceil(auto_qty * stat["sale_days"] / AUTO_SAFETY_FULL_DAYS)
+            auto_before_cap = auto_qty
             if safety_qty > 0:
                 auto_qty = min(auto_qty, int(safety_qty) * AUTO_SAFETY_MAX_RATIO)
         item_min = min_safe_map.get(item_code) or 0
@@ -21247,16 +21353,22 @@ async def _compute_purchase_order_candidates() -> dict:
             eff_safety = max(safety_qty, auto_qty, item_min)
         # 판매량 부족으로 안전재고가 0에 수렴하는 비소모품은 최소 1 LOT까지 유지
         # (하한 = MOQ, MOQ=1이면 3개 — 소진 시 재주문이 걸리도록)
+        floor_qty = 0
         if (not _is_consumable_item) and not (manual_override and safety_qty > 0):
-            _floor = moq if moq > 1 else 3
-            if eff_safety < _floor:
-                eff_safety = _floor
+            floor_qty = moq if moq > 1 else 3
+            if eff_safety < floor_qty:
+                eff_safety = floor_qty
         auto_detail.append({
             "branch_name": branch_name, "item_code": item_code, "item_name": item_name,
             "manual_qty": int(safety_qty or 0), "auto_qty": auto_qty,
             "eff_qty": int(eff_safety), "sale_days": (stat or {}).get("sale_days", 0),
             "cycle": cycle, "daily_avg": round((stat or {}).get("avg", 0), 2),
-            "manual_override": manual_override})
+            "current_qty": int(current_qty or 0), "cover_days": int(cover_days or 0),
+            "gap_days": int(gap_days or 0), "moq": int(moq or 1), "min_safety_qty": int(item_min or 0),
+            "is_consumable": _is_consumable_item, "order_excluded": False,
+            "manual_override": manual_override,
+            "cap_hit": bool(safety_qty > 0 and auto_before_cap > auto_qty),
+            "floor_qty": int(floor_qty or 0)})
 
         # 2. 현재고 >= 실효 안전재고면 제외 (재고 충분)
         current_qty = raw_map.get((branch_code, item_code), 0)
@@ -21331,6 +21443,344 @@ async def _compute_purchase_order_candidates() -> dict:
         "excluded_with_sales": excluded_review,
         "vendor_branch_rules": {v: sorted(bs) for v, bs in VENDOR_ALLOWED_BRANCHES.items()},
     }
+
+
+def _safety_tracking_reason(row: dict) -> str:
+    manual = int(row.get("manual_qty") or 0)
+    auto = int(row.get("auto_qty") or 0)
+    if manual == auto:
+        return "동일"
+    if row.get("order_excluded") or row.get("cycle") == "excluded":
+        return "전체 미발주(자동 제외)"
+    if row.get("is_consumable"):
+        return "소모품(자동 계산 제외)"
+    if row.get("manual_override") and manual > 0:
+        return "수동 안전재고 우선"
+    if int(row.get("sale_days") or 0) < AUTO_SAFETY_MIN_SALE_DAYS and auto == 0:
+        return "판매 이력 부족(자동 0)"
+    if manual == 0 and auto > 0:
+        return "수동값 0 / 자동 계산 양수"
+    if row.get("cap_hit"):
+        return "자동값 상한(수동×3)"
+    if auto > manual:
+        return "자동 커버기간이 더 큼"
+    return "자동 수요가 수동보다 작음"
+
+
+async def _capture_safety_stock_snapshot(snapshot_date: str = "") -> dict:
+    """자동/수동 안전재고 계산 결과를 하루 1회 스냅샷으로 저장한다."""
+    from collections import Counter
+
+    result = await _compute_purchase_order_candidates(run_dormant_sweep=False)
+    rows = result.get("auto_detail", [])
+    snap_date = (snapshot_date or _kst_now().date().isoformat())[:10]
+    captured_at = datetime.now().isoformat()
+    reason_counts = Counter()
+    mismatch_rows = 0
+
+    conn = get_conn()
+    try:
+        for r in rows:
+            manual = int(r.get("manual_qty") or 0)
+            auto = int(r.get("auto_qty") or 0)
+            diff = auto - manual
+            reason = _safety_tracking_reason(r)
+            reason_counts[reason] += 1
+            if diff != 0:
+                mismatch_rows += 1
+            conn.execute("""
+                INSERT INTO safety_stock_daily_snapshot
+                  (snapshot_date, branch_name, item_name, item_code, manual_qty, auto_qty, eff_qty,
+                   diff_qty, sale_days, daily_avg, current_qty, cover_days, gap_days, moq,
+                   min_safety_qty, cycle, is_consumable, manual_override, cap_hit, floor_qty,
+                   primary_reason, captured_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snapshot_date, branch_name, item_code, item_name) DO UPDATE SET
+                  manual_qty=excluded.manual_qty,
+                  auto_qty=excluded.auto_qty,
+                  eff_qty=excluded.eff_qty,
+                  diff_qty=excluded.diff_qty,
+                  sale_days=excluded.sale_days,
+                  daily_avg=excluded.daily_avg,
+                  current_qty=excluded.current_qty,
+                  cover_days=excluded.cover_days,
+                  gap_days=excluded.gap_days,
+                  moq=excluded.moq,
+                  min_safety_qty=excluded.min_safety_qty,
+                  cycle=excluded.cycle,
+                  is_consumable=excluded.is_consumable,
+                  manual_override=excluded.manual_override,
+                  cap_hit=excluded.cap_hit,
+                  floor_qty=excluded.floor_qty,
+                  primary_reason=excluded.primary_reason,
+                  captured_at=excluded.captured_at
+            """, (
+                snap_date, r.get("branch_name") or "", r.get("item_name") or "", r.get("item_code") or "",
+                manual, auto, int(r.get("eff_qty") or 0), diff,
+                int(r.get("sale_days") or 0), float(r.get("daily_avg") or 0),
+                int(r.get("current_qty") or 0), int(r.get("cover_days") or 0), int(r.get("gap_days") or 0),
+                int(r.get("moq") or 1), int(r.get("min_safety_qty") or 0), r.get("cycle") or "",
+                int(bool(r.get("is_consumable"))), int(bool(r.get("manual_override"))),
+                int(bool(r.get("cap_hit"))), int(r.get("floor_qty") or 0),
+                reason, captured_at
+            ))
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "status": "ok",
+        "snapshot_date": snap_date,
+        "rows": len(rows),
+        "mismatch_rows": mismatch_rows,
+        "same_rows": len(rows) - mismatch_rows,
+        "reason_counts": dict(reason_counts),
+        "captured_at": captured_at,
+    }
+
+
+def _safety_tracking_fetch(snapshot_date: str, branch: str = "", reason: str = "", search: str = "",
+                           show: str = "mismatch", limit: int = 500):
+    query = "SELECT * FROM safety_stock_daily_snapshot WHERE snapshot_date=?"
+    params = [snapshot_date]
+    if branch:
+        query += " AND branch_name=?"
+        params.append(branch)
+    if reason:
+        query += " AND primary_reason=?"
+        params.append(reason)
+    if search:
+        query += " AND (item_name LIKE ? OR item_code LIKE ?)"
+        params += [f"%{search}%", f"%{search}%"]
+    if show != "all":
+        query += " AND diff_qty<>0"
+    query += " ORDER BY ABS(diff_qty) DESC, branch_name, item_name"
+    if limit:
+        query += f" LIMIT {int(limit)}"
+    conn = get_conn()
+    try:
+        return conn.execute(query, params).fetchall()
+    finally:
+        conn.close()
+
+
+@app.get("/api/cron/snapshot-safety-stock")
+async def cron_snapshot_safety_stock(authorization: str = Header(default="")):
+    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
+    if authorization != expected:
+        return JSONResponse(status_code=401, content={"detail": "인증 실패"})
+    if not _cron_job_enabled("snapshot-safety-stock"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    try:
+        result = await _capture_safety_stock_snapshot()
+        return JSONResponse(content=result)
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("snapshot-safety-stock", err_msg)
+        return JSONResponse(status_code=500, content={"detail": err_msg})
+
+
+@app.post("/master/purchase-order/safety-stock/tracking/capture")
+async def safety_stock_tracking_capture(session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    if not has_menu_permission(user["login_id"], "safety-stock"):
+        return RedirectResponse(url="/master", status_code=303)
+    result = await _capture_safety_stock_snapshot()
+    return RedirectResponse(url=f"/master/purchase-order/safety-stock/tracking?date={result['snapshot_date']}", status_code=303)
+
+
+def _safety_tracking_summary(conn, snapshot_date: str):
+    row = conn.execute("""
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN diff_qty<>0 THEN 1 ELSE 0 END) AS mismatch,
+               SUM(CASE WHEN primary_reason='수동값 0 / 자동 계산 양수' THEN 1 ELSE 0 END) AS manual_zero_auto,
+               SUM(CASE WHEN primary_reason='소모품(자동 계산 제외)' AND diff_qty<>0 THEN 1 ELSE 0 END) AS consumable_mismatch,
+               SUM(CASE WHEN diff_qty>0 THEN 1 ELSE 0 END) AS auto_higher,
+               SUM(CASE WHEN diff_qty<0 THEN 1 ELSE 0 END) AS auto_lower,
+               COALESCE(SUM(manual_qty),0) AS manual_sum,
+               COALESCE(SUM(auto_qty),0) AS auto_sum
+        FROM safety_stock_daily_snapshot WHERE snapshot_date=?
+    """, (snapshot_date,)).fetchone()
+    return dict(row) if row else {}
+
+
+@app.get("/master/purchase-order/safety-stock/tracking", response_class=HTMLResponse)
+async def safety_stock_tracking_page(
+    session_token: str = Cookie(default=None),
+    date: str = "",
+    filter_branch: str = "",
+    filter_reason: str = "",
+    search_item: str = "",
+    show: str = "mismatch",
+):
+    import html as _html
+
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    if not has_menu_permission(user["login_id"], "safety-stock"):
+        return RedirectResponse(url="/master", status_code=303)
+
+    conn = get_conn()
+    try:
+        latest = conn.execute("SELECT MAX(snapshot_date) AS d FROM safety_stock_daily_snapshot").fetchone()
+        sel_date = (date or (latest["d"] if latest and latest["d"] else "") or _kst_now().date().isoformat())[:10]
+        summary = _safety_tracking_summary(conn, sel_date)
+        trend_rows = conn.execute("""
+            SELECT snapshot_date,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN diff_qty<>0 THEN 1 ELSE 0 END) AS mismatch,
+                   SUM(CASE WHEN primary_reason='수동값 0 / 자동 계산 양수' THEN 1 ELSE 0 END) AS manual_zero_auto,
+                   SUM(CASE WHEN primary_reason='소모품(자동 계산 제외)' AND diff_qty<>0 THEN 1 ELSE 0 END) AS consumable_mismatch,
+                   COALESCE(SUM(manual_qty),0) AS manual_sum,
+                   COALESCE(SUM(auto_qty),0) AS auto_sum
+            FROM safety_stock_daily_snapshot
+            GROUP BY snapshot_date ORDER BY snapshot_date DESC LIMIT 14
+        """).fetchall()
+        reason_rows = conn.execute(
+            "SELECT DISTINCT primary_reason FROM safety_stock_daily_snapshot WHERE snapshot_date=? ORDER BY primary_reason",
+            (sel_date,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+    rows = _safety_tracking_fetch(sel_date, filter_branch, filter_reason, search_item, show, 500)
+    branches = get_branches(branch_type='branch')
+
+    def h(v):
+        return _html.escape(str(v or ""))
+
+    total = int(summary.get("total") or 0)
+    mismatch = int(summary.get("mismatch") or 0)
+    mismatch_pct = (mismatch / total * 100) if total else 0
+
+    branch_opts = '<option value="">전체 지점</option>'
+    for b in branches:
+        sel = 'selected' if filter_branch == b["branch_name"] else ''
+        branch_opts += f'<option value="{h(b["branch_name"])}" {sel}>{h(b["branch_name"])}</option>'
+    reason_opts = '<option value="">전체 사유</option>'
+    for rr in reason_rows:
+        rv = rr["primary_reason"] or ""
+        sel = 'selected' if filter_reason == rv else ''
+        reason_opts += f'<option value="{h(rv)}" {sel}>{h(rv)}</option>'
+
+    trend_html = ""
+    for tr in trend_rows:
+        t_total = int(tr["total"] or 0)
+        t_mis = int(tr["mismatch"] or 0)
+        t_pct = (t_mis / t_total * 100) if t_total else 0
+        trend_html += f"""
+        <tr>
+          <td><a href="/master/purchase-order/safety-stock/tracking?date={h(tr['snapshot_date'])}" style="color:#1E2761;">{h(tr['snapshot_date'])}</a></td>
+          <td class="sc-num">{t_total}</td><td class="sc-num">{t_mis}</td><td class="sc-num">{t_pct:.1f}%</td>
+          <td class="sc-num">{int(tr['manual_zero_auto'] or 0)}</td><td class="sc-num">{int(tr['consumable_mismatch'] or 0)}</td>
+          <td class="sc-num">{int(tr['manual_sum'] or 0):,}</td><td class="sc-num">{int(tr['auto_sum'] or 0):,}</td>
+        </tr>"""
+    if not trend_html:
+        trend_html = '<tr><td colspan="8" style="text-align:center;color:#888;padding:16px;">아직 저장된 스냅샷이 없습니다. 아래 버튼으로 오늘 값을 저장하세요.</td></tr>'
+
+    body = ""
+    for r in rows:
+        diff = int(r["diff_qty"] or 0)
+        color = "#B91C1C" if diff > 0 else ("#1D4ED8" if diff < 0 else "#374151")
+        body += f"""
+        <tr>
+          <td>{h(r['branch_name'])}</td><td>{h(r['item_name'])}</td><td>{h(r['item_code'])}</td>
+          <td class="sc-num">{int(r['manual_qty'] or 0):,}</td><td class="sc-num">{int(r['auto_qty'] or 0):,}</td>
+          <td class="sc-num" style="color:{color};font-weight:bold;">{diff:+,}</td><td class="sc-num">{int(r['eff_qty'] or 0):,}</td>
+          <td class="sc-num">{float(r['daily_avg'] or 0):.2f}</td><td class="sc-num">{int(r['sale_days'] or 0)}</td>
+          <td class="sc-num">{int(r['cover_days'] or 0)}</td><td class="sc-num">{int(r['current_qty'] or 0):,}</td>
+          <td>{h(r['cycle'])}</td><td>{'소모품' if r['is_consumable'] else ''}</td><td>{h(r['primary_reason'])}</td>
+        </tr>"""
+    if not body:
+        body = '<tr><td colspan="14" style="text-align:center;color:#888;padding:20px;">조건에 맞는 데이터가 없습니다.</td></tr>'
+
+    qbase = f"date={sel_date}&filter_branch={filter_branch}&filter_reason={filter_reason}&search_item={search_item}&show={show}"
+    content = f"""
+    {SAFETY_COMPARE_CSS}
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;flex-wrap:wrap;">
+      <a href="/master/purchase-order/safety-stock" style="color:#1E2761;">← 안전재고 관리</a>
+      <h2>📈 자동/수동 안전재고 일일 추적</h2>
+      <form method="post" action="/master/purchase-order/safety-stock/tracking/capture" style="margin-left:auto;">
+        <button class="btn" type="submit" style="background:#16A34A;">오늘 스냅샷 저장</button>
+      </form>
+    </div>
+    <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;font-size:13px;color:#1E40AF;line-height:1.7;">
+      매일 자동 계산값과 기존 수동값을 같은 시점 기준으로 저장해 비교합니다. 사용자가 엑셀을 따로 넣을 필요는 없습니다.
+      외부 스케줄러에서는 <code>/api/cron/snapshot-safety-stock</code> 을 하루 1회 호출하면 되고, 누락된 날은 위 버튼으로 수동 저장할 수 있습니다.
+      사유가 '소모품(자동 계산 제외)'인 차이는 오류가 아니라 현재 정책상 예상된 차이입니다.
+    </div>
+    <div class="sc-sum" style="margin-top:12px;">
+      <div>스냅샷일 <b>{sel_date}</b></div><div>전체 <b>{total}</b></div><div>불일치 <b>{mismatch}</b> ({mismatch_pct:.1f}%)</div>
+      <div>수동0/자동양수 <b>{int(summary.get('manual_zero_auto') or 0)}</b></div>
+      <div>소모품 불일치 <b>{int(summary.get('consumable_mismatch') or 0)}</b></div>
+      <div>자동&gt;수동 <b>{int(summary.get('auto_higher') or 0)}</b></div>
+      <div>자동&lt;수동 <b>{int(summary.get('auto_lower') or 0)}</b></div>
+      <div>수동합계 <b>{int(summary.get('manual_sum') or 0):,}</b></div><div>자동합계 <b>{int(summary.get('auto_sum') or 0):,}</b></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-bottom:8px;">최근 14일 추이</h3>
+      <div class="sc-wrap"><table class="sc-table"><thead><tr>
+        <th>날짜</th><th class="sc-num">전체</th><th class="sc-num">불일치</th><th class="sc-num">비율</th><th class="sc-num">수동0/자동+</th><th class="sc-num">소모품 불일치</th><th class="sc-num">수동합계</th><th class="sc-num">자동합계</th>
+      </tr></thead><tbody>{trend_html}</tbody></table></div>
+    </div>
+    <div class="card">
+      <form method="get" action="/master/purchase-order/safety-stock/tracking" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px;">
+        <div><label style="font-size:12px;color:#888;">날짜</label><input type="date" name="date" value="{sel_date}"></div>
+        <div><label style="font-size:12px;color:#888;">지점</label><select name="filter_branch">{branch_opts}</select></div>
+        <div><label style="font-size:12px;color:#888;">사유</label><select name="filter_reason">{reason_opts}</select></div>
+        <div><label style="font-size:12px;color:#888;">검색</label><input type="text" name="search_item" value="{h(search_item)}" placeholder="상품명/품번"></div>
+        <div><label style="font-size:12px;color:#888;">표시</label><select name="show"><option value="mismatch" {'selected' if show != 'all' else ''}>불일치만</option><option value="all" {'selected' if show == 'all' else ''}>전체</option></select></div>
+        <button class="btn" type="submit">조회</button>
+        <a href="/master/purchase-order/safety-stock/tracking/export?{qbase}" class="btn" style="background:#22C55E;text-decoration:none;">CSV 다운로드</a>
+      </form>
+      <p style="font-size:12px;color:#666;">표시 {len(rows)}건 (최대 500건, 차이 큰 순)</p>
+      <div class="sc-wrap"><table class="sc-table"><thead><tr>
+        <th>지점</th><th>상품명</th><th>품번</th><th class="sc-num">수동</th><th class="sc-num">자동</th><th class="sc-num">차이(자동-수동)</th><th class="sc-num">실효</th><th class="sc-num">일평균</th><th class="sc-num">판매일수</th><th class="sc-num">커버일</th><th class="sc-num">현재고</th><th>주기</th><th>구분</th><th>불일치 사유</th>
+      </tr></thead><tbody>{body}</tbody></table></div>
+    </div>
+    """
+    return HTMLResponse(content=render_page(content, user, "master"))
+
+
+@app.get("/master/purchase-order/safety-stock/tracking/export")
+async def safety_stock_tracking_export(
+    session_token: str = Cookie(default=None),
+    date: str = "",
+    filter_branch: str = "",
+    filter_reason: str = "",
+    search_item: str = "",
+    show: str = "mismatch",
+):
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    if not has_menu_permission(user["login_id"], "safety-stock"):
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    snap_date = (date or _kst_now().date().isoformat())[:10]
+    rows = _safety_tracking_fetch(snap_date, filter_branch, filter_reason, search_item, show, 0)
+
+    import csv
+    import io
+    from urllib.parse import quote
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["날짜", "지점", "상품명", "품번", "수동", "자동", "차이", "실효", "일평균", "판매일수", "커버일", "현재고", "주기", "소모품", "사유"])
+    for r in rows:
+        writer.writerow([
+            snap_date, r["branch_name"], r["item_name"], r["item_code"], r["manual_qty"], r["auto_qty"], r["diff_qty"],
+            r["eff_qty"], r["daily_avg"], r["sale_days"], r["cover_days"], r["current_qty"], r["cycle"],
+            "소모품" if r["is_consumable"] else "", r["primary_reason"]
+        ])
+    data = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+    filename = quote(f"안전재고_자동수동추적_{snap_date}.csv")
+    return StreamingResponse(
+        data,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"}
+    )
 
 
 @app.get("/master/purchase-order/preview", response_class=HTMLResponse)
@@ -24148,7 +24598,7 @@ def _cleanup_orphan_inventory(branch_codes, source_label: str) -> dict:
     mode = (os.getenv("INVENTORY_ORPHAN_MODE", INVENTORY_ORPHAN_MODE) or "dry").strip().lower()
     if mode in ("off", "disabled", "false", "0"):
         return {"mode": mode, "skipped": "disabled"}
-    branches = [str(b) for b in (branch_codes or []) if b]
+    branches = [str(b) for b in (branch_codes or []) if b and not _is_inventory_excluded_branch(branch_code=str(b))]
     if not branches:
         return {"mode": mode, "skipped": "no_branches"}
 
@@ -24412,7 +24862,8 @@ async def _fetch_and_process_s3_csv():
                 qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
                 qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
-                raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
+                inventory_excluded = _is_inventory_excluded_branch(branch_code, branch_name)
+                raw_quantity = 0 if inventory_excluded else (int(float(str(qty_n))) if qty_n not in (None, "") else 0)
                 add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
                 sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
                 add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
@@ -24447,7 +24898,7 @@ async def _fetch_and_process_s3_csv():
                     "SELECT id FROM items WHERE branch_code=? AND item_code=?",
                     (branch_code, item_code)
                 ).fetchone()
-                if not existing_item:
+                if not existing_item and not inventory_excluded:
                     conn.execute("""
                         INSERT INTO items (branch_code, branch_name, item_name, item_code, created_at)
                         VALUES (?, ?, ?, ?, ?)
@@ -24460,15 +24911,15 @@ async def _fetch_and_process_s3_csv():
                     """, (branch_code, item_name, item_code, now))
 
                 is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
-                if is_consumable_item:
+                if is_consumable_item and not inventory_excluded:
                     conn.execute("""
                         UPDATE inventory SET quantity=?, last_updated=?
                         WHERE branch_code=? AND item_code=?
                     """, (raw_quantity, now, branch_code, item_code))
 
-                if not is_consumable_item:
+                if (not is_consumable_item) and (not inventory_excluded):
                     hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-                if hq_total != 0:
+                if hq_total != 0 and not inventory_excluded:
                     debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
                 success += 1
@@ -32532,7 +32983,8 @@ async def _process_raw_upload_master(file: UploadFile):
             qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
             qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
-            raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
+            inventory_excluded = _is_inventory_excluded_branch(branch_code, branch_name)
+            raw_quantity = 0 if inventory_excluded else (int(float(str(qty_n))) if qty_n not in (None, "") else 0)
             add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
             sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
             add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
@@ -32556,7 +33008,7 @@ async def _process_raw_upload_master(file: UploadFile):
                 "SELECT id FROM items WHERE branch_code=? AND item_code=?",
                 (branch_code, item_code)
             ).fetchone()
-            if not existing_item:
+            if not existing_item and not inventory_excluded:
                 conn.execute("""
                     INSERT INTO items (branch_code, branch_name, item_name, item_code, created_at)
                     VALUES (?, ?, ?, ?, ?)
@@ -32570,15 +33022,15 @@ async def _process_raw_upload_master(file: UploadFile):
 
             # ⚠️ 품번 없는 상품(미지정_) 또는 소모품(is_consumable=TRUE): 업로드할 때마다 QR재고를 RAW재고와 항상 강제 동기화
             is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
-            if is_consumable_item:
+            if is_consumable_item and not inventory_excluded:
                 conn.execute("""
                     UPDATE inventory SET quantity=?, last_updated=?
                     WHERE branch_code=? AND item_code=?
                 """, (raw_quantity, now, branch_code, item_code))
 
-            if not is_consumable_item:
+            if (not is_consumable_item) and (not inventory_excluded):
                 hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-            if hq_total != 0:
+            if hq_total != 0 and not inventory_excluded:
                 debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
             success += 1
@@ -32691,18 +33143,19 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
                 name_hash = hashlib.md5(item_name.encode('utf-8')).hexdigest()[:8]
                 item_code = f"미지정_{name_hash}"
 
+            branch_code = (branch_map.get(branch_name)
+                           or branch_map.get(branch_name.replace(" ", ""))
+                           or branch_name)
             qty_n = row[col_map["qty"]] if "qty" in col_map and col_map["qty"] < len(row) else None
             qty_h = row[col_map["h"]] if "h" in col_map and col_map["h"] < len(row) else None
             qty_d = row[col_map["d"]] if "d" in col_map and col_map["d"] < len(row) else None
             qty_q = row[col_map["q"]] if "q" in col_map and col_map["q"] < len(row) else None
 
-            raw_quantity = int(float(str(qty_n))) if qty_n not in (None, "") else 0
+            inventory_excluded = _is_inventory_excluded_branch(branch_code, branch_name)
+            raw_quantity = 0 if inventory_excluded else (int(float(str(qty_n))) if qty_n not in (None, "") else 0)
             add_h = int(float(str(qty_h))) if qty_h not in (None, "") else 0
             sub_d = int(float(str(qty_d))) if qty_d not in (None, "") else 0
             add_q = int(float(str(qty_q))) if qty_q not in (None, "") else 0
-            branch_code = (branch_map.get(branch_name)
-                           or branch_map.get(branch_name.replace(" ", ""))
-                           or branch_name)
 
             if restrict_branch and branch_code != restrict_branch:
                 skipped += 1
@@ -32728,7 +33181,7 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
                 "SELECT id FROM items WHERE branch_code=? AND item_code=?",
                 (branch_code, item_code)
             ).fetchone()
-            if not existing_item:
+            if not existing_item and not inventory_excluded:
                 conn.execute("""
                     INSERT INTO items (branch_code, branch_name, item_name, item_code, created_at)
                     VALUES (?, ?, ?, ?, ?)
@@ -32742,15 +33195,15 @@ async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] =
 
             # ⚠️ 품번 없는 상품(미지정_) 또는 소모품(is_consumable=TRUE): 업로드할 때마다 QR재고를 RAW재고와 항상 강제 동기화
             is_consumable_item = item_code.startswith("미지정_") or is_item_consumable(conn, branch_code, item_code)
-            if is_consumable_item:
+            if is_consumable_item and not inventory_excluded:
                 conn.execute("""
                     UPDATE inventory SET quantity=?, last_updated=?
                     WHERE branch_code=? AND item_code=?
                 """, (raw_quantity, now, branch_code, item_code))
 
-            if not is_consumable_item:
+            if (not is_consumable_item) and (not inventory_excluded):
                 hq_adjustments.append((branch_code, item_name, item_code, hq_total))
-            if hq_total != 0:
+            if hq_total != 0 and not inventory_excluded:
                 debug_hq_log.append(f"{item_name}({item_code}): 증가={add_h}, 감소={sub_d}, 스캔OUT={scan_out}, 조정={add_q}, 합계={hq_total}")
 
             success += 1
@@ -33083,6 +33536,10 @@ async def qr_init_upload_ajax(
             branch_code = (branch_map.get(branch_name)
                            or branch_map.get(branch_name.replace(" ", ""))
                            or branch_name)
+            if _is_inventory_excluded_branch(branch_code, branch_name):
+                skipped += 1
+                continue
+
 
             conn.execute(
                 """INSERT INTO inventory
@@ -33145,6 +33602,9 @@ async def qr_init_upload(
             branch_code = (branch_map.get(branch_name)
                            or branch_map.get(branch_name.replace(" ", ""))
                            or branch_name)
+            if _is_inventory_excluded_branch(branch_code, branch_name):
+                continue
+
 
             conn.execute(
                 """INSERT INTO inventory
@@ -33216,6 +33676,8 @@ async def qr_print_page(
         if len(parts) != 3:
             continue
         branch_code, item_name, item_code = parts
+        if _is_inventory_excluded_branch(branch_code=branch_code):
+            continue
         for scan_type in scan_types:
             try:
                 img_bytes = generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name)
@@ -34031,6 +34493,7 @@ async def master_qr_generate_bulk(
         ).fetchall()
         zip_name = f"{branch_code}_QR"
     conn.close()
+    items = [it for it in items if not _is_inventory_excluded_branch(it["branch_code"], it["branch_name"])]
 
     if not items:
         return HTMLResponse(content=render_page(
@@ -34874,7 +35337,10 @@ async def safety_stock_page(
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;">
       <a href="/master/purchase-tracking" style="color:#1E2761;">← 발주 주기 트래킹</a>
       <h2>🎯 안전재고 관리</h2>
-      <a href="/master/purchase-order/safety-stock/compare" style="margin-left:auto;padding:8px 14px;background:#8B5CF6;color:white;border-radius:8px;font-size:13px;text-decoration:none;">📊 판매 기반 비교</a>
+      <div style="margin-left:auto;display:flex;gap:8px;">
+        <a href="/master/purchase-order/safety-stock/tracking" style="padding:8px 14px;background:#16A34A;color:white;border-radius:8px;font-size:13px;text-decoration:none;">📈 자동/수동 추적</a>
+        <a href="/master/purchase-order/safety-stock/compare" style="padding:8px 14px;background:#8B5CF6;color:white;border-radius:8px;font-size:13px;text-decoration:none;">📊 판매 기반 비교</a>
+      </div>
     </div>
 
     <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;">
@@ -35487,6 +35953,7 @@ CRON_MANAGE_JOBS = [
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
     # ── 집계/정리 ──
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
+    ("snapshot-safety-stock", "안전재고 자동/수동 스냅샷", "자동 계산값과 기존 수동 안전재고를 매일 저장해 불일치 추이 추적", "매일 1회", "집계/정리", "snapshot-safety-stock", True),
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),
     ("cleanup-old-data", "오래된 데이터 정리", "보관기간 지난 scan/adjustment 등 삭제", "주기적", "집계/정리", "cleanup-old-data", False),
     ("cleanup-purchase-history", "발주내역 정리", "21일 경과 purchase_history 삭제", "매일", "집계/정리", "cleanup-purchase-history", False),
@@ -35871,6 +36338,8 @@ async def master_cron_manage_run(request: Request, session_token: str = Cookie(d
             result = await _fetch_and_process_purchase_records_csv()
         elif job == "sync-purchase-links":
             result = await _sync_purchase_links()
+        elif job == "snapshot-safety-stock":
+            result = await _capture_safety_stock_snapshot()
         else:
             return JSONResponse(status_code=400, content={"detail": "수동 실행을 지원하지 않는 작업입니다."})
         return JSONResponse(content={"status": "done", "result": result})
