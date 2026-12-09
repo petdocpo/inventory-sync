@@ -852,6 +852,117 @@ async def cron_cleanup_purchase_history(authorization: str = Header(default=""))
         return JSONResponse(status_code=500, content={"detail": err_msg})
 
 
+@app.get("/api/cron/parse-order-mails")
+async def cron_parse_order_mails(authorization: str = Header(default=""), days: int = 2):
+    """발주 메일 파싱 크론 (Apps Script 이관) — Gmail 보낸편지함에서 발주 메일을
+    읽어 purchase_history에 적재한다. 중복은 Message-ID 기준, 활성화 이전 메일은
+    내용이 이미 있으면 legacy로 스킵한다."""
+    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
+    if authorization != expected:
+        return JSONResponse(status_code=401, content={"detail": "인증 실패"})
+    if not _cron_job_enabled("parse-order-mails"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+
+    from order_mail_parse import scan_order_mails
+    from collections import Counter
+
+    try:
+        conn = get_conn()
+    except Exception as e:
+        err_msg = f"DB 연결 실패: {str(e)[:300]}"
+        report_cron_failure("parse-order-mails", err_msg)
+        return JSONResponse(status_code=500, content={"detail": err_msg})
+
+    try:
+        # 활성화 시각 — 최초 실행 시 기록. 이전 메일은 앱스크립트 담당 시기로 간주.
+        row = conn.execute(
+            "SELECT value FROM system_settings WHERE key='mail_parse_activated_at'"
+        ).fetchone()
+        if row and str(row["value"] or "").strip():
+            activated_at = datetime.fromisoformat(str(row["value"]))
+        else:
+            from datetime import timezone as _tz
+            activated_at = datetime.now(_tz.utc)
+            conn.execute(
+                "INSERT INTO system_settings (key, value) VALUES ('mail_parse_activated_at', ?) "
+                "ON CONFLICT (key) DO NOTHING",
+                (activated_at.isoformat(),)
+            )
+            conn.commit()
+
+        def is_processed(mid):
+            r = conn.execute(
+                "SELECT 1 FROM parsed_order_mails WHERE message_id=?", (mid,)
+            ).fetchone()
+            return r is not None
+
+        def mark_processed(parsed, status, n):
+            note = "; ".join(parsed.get("skipped") or [])[:500]
+            conn.execute(
+                "INSERT INTO parsed_order_mails (message_id, parsed_at, msg_date, subject, to_addr, vendor, rows_inserted, status, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING",
+                (parsed["message_id"], datetime.now().isoformat(), parsed["msg_date"].isoformat(),
+                 parsed["subject"][:200], parsed["to"][:200], parsed.get("vendor") or "", n, status, note)
+            )
+            conn.commit()
+
+        def insert_rows(rows):
+            for r in rows:
+                conn.execute(
+                    "INSERT INTO purchase_history (order_id, registered_at, order_datetime, vendor, branch, product_name, quantity, send_status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (r["order_id"], r["registered_at"], r["order_datetime"], r["vendor"],
+                     r["branch"], r["product_name"], r["quantity"], r["send_status"])
+                )
+            conn.commit()
+
+        def rows_exist(rows):
+            """메일의 모든 품목(다중집합)이 이미 purchase_history에 있는지 — legacy 판정."""
+            if not rows:
+                return False
+            date = str(rows[0]["order_datetime"])[:10]
+            cur = conn.execute(
+                "SELECT vendor, branch, product_name, quantity FROM purchase_history "
+                "WHERE order_datetime >= ?::timestamptz AND order_datetime < (?::timestamptz + interval '1 day')",
+                (date, date)
+            ) if USE_POSTGRES else conn.execute(
+                "SELECT vendor, branch, product_name, quantity FROM purchase_history "
+                "WHERE substr(order_datetime, 1, 10) = ?", (date,)
+            )
+            db_counter = Counter()
+            for dr in cur.fetchall():
+                k = (dr["vendor"], dr["branch"], dr["product_name"], float(dr["quantity"] or 0))
+                db_counter[k] += 1
+            need = Counter()
+            for r in rows:
+                k = (r["vendor"], r["branch"], r["product_name"], float(r["quantity"] or 0))
+                need[k] += 1
+            return all(db_counter.get(k, 0) >= c for k, c in need.items())
+
+        stats = scan_order_mails(
+            days=max(1, min(int(days or 2), 14)),
+            dry_run=False,
+            insert_rows=insert_rows,
+            is_processed=is_processed,
+            mark_processed=mark_processed,
+            activated_at=activated_at,
+            rows_exist=rows_exist,
+        )
+        stats["activated_at"] = activated_at.isoformat()
+        if stats.get("errors"):
+            report_cron_failure("parse-order-mails", "일부 메일 처리 오류: " + "; ".join(stats["errors"][:3])[:400])
+        return JSONResponse(content=stats)
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("parse-order-mails", err_msg)
+        return JSONResponse(status_code=500, content={"detail": err_msg})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 
 def delete_old_records(table: str, date_column: str, days: int, cast_timestamp: bool = False) -> int:
     """지정 테이블에서 date_column 기준 N일 경과한 행을 삭제하고 삭제 건수를 반환합니다."""
@@ -3073,6 +3184,21 @@ def init_db():
                 conn.execute(_ddl.replace(" IF NOT EXISTS", ""))
             except Exception:
                 pass
+
+    # 발주 메일 파싱 중복 방지 (Apps Script 이관 — order_mail_parse.py)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS parsed_order_mails (
+            message_id TEXT PRIMARY KEY,
+            parsed_at TEXT,
+            msg_date TEXT,
+            subject TEXT,
+            to_addr TEXT,
+            vendor TEXT,
+            rows_inserted INTEGER DEFAULT 0,
+            status TEXT,
+            note TEXT
+        )
+    """)
 
     # purchase_history(메일 발주) ↔ purchase_records(유비플러스 구매) 링크
     conn.execute(f"""
@@ -7482,11 +7608,439 @@ async def daily_stocktake_page(
         }
       }
 
+      // ── 음성 입력 (Web Speech API + 확인 창 — 자동 저장 없이 실사 수량 칸에만 반영) ──
+      var dstVoiceRec = null;
+      var dstVoiceActive = false;
+      var dstVoiceHandled = false;
+      var dstVoiceFlags = {};
+
+      function dstVoiceSupported() {
+        return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+      }
+      function dstVoiceStatus(msg, color) {
+        var el = document.getElementById('dstVoiceStatus');
+        if (!el) return;
+        el.textContent = msg || '';
+        el.style.color = color || '#666';
+      }
+      function dstVoiceBtnState() {
+        var btn = document.getElementById('dstVoiceBtn');
+        if (!btn) return;
+        if (!dstVoiceSupported()) {
+          btn.disabled = true;
+          btn.style.opacity = '0.55';
+          btn.textContent = '🎤 음성 미지원';
+          return;
+        }
+        if (!document.querySelector('.dst-input:not([disabled])')) {
+          btn.disabled = true;
+          btn.style.opacity = '0.55';
+          btn.textContent = '🎤 입력 불가';
+          return;
+        }
+        btn.disabled = false;
+        btn.style.opacity = '1';
+        btn.textContent = dstVoiceActive ? '⏹ 음성 중지' : '🎤 음성 입력';
+      }
+      function dstVoiceToggle() {
+        if (!dstVoiceSupported()) {
+          alert('이 브라우저에서는 음성인식을 사용할 수 없습니다. 크롬/엣지 최신 버전에서 사용해주세요.');
+          return;
+        }
+        if (dstVoiceActive) {
+          try { dstVoiceRec.stop(); } catch (e) {}
+          return;
+        }
+        dstVoiceStart();
+      }
+      function dstVoiceStart() {
+        var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) {
+          alert('이 브라우저에서는 음성인식을 사용할 수 없습니다. 크롬/엣지 최신 버전에서 사용해주세요.');
+          return;
+        }
+        try {
+          dstVoiceRec = new SR();
+        } catch (e) {
+          alert('음성인식을 시작할 수 없습니다.');
+          return;
+        }
+        dstVoiceHandled = false;
+        dstVoiceRec.lang = 'ko-KR';
+        dstVoiceRec.continuous = false;
+        dstVoiceRec.interimResults = true;
+        dstVoiceRec.maxAlternatives = 3;
+        dstVoiceRec.onstart = function() {
+          dstVoiceActive = true;
+          dstVoiceBtnState();
+          dstVoiceStatus('듣는 중입니다. 예: 키링 양면 액자 5개', '#047857');
+        };
+        dstVoiceRec.onresult = function(event) {
+          var interim = '';
+          var finals = [];
+          for (var i = event.resultIndex; i < event.results.length; i++) {
+            var res = event.results[i];
+            if (!res || !res.length) continue;
+            if (res.isFinal) {
+              for (var j = 0; j < res.length; j++) {
+                if (res[j] && res[j].transcript) finals.push(res[j].transcript);
+              }
+            } else if (res[0] && res[0].transcript) {
+              interim += res[0].transcript;
+            }
+          }
+          if (interim) dstVoiceStatus('인식 중: ' + interim, '#666');
+          if (finals.length && !dstVoiceHandled) {
+            dstVoiceHandled = true;
+            dstVoiceStatus('인식 결과를 확인하세요.', '#1D4ED8');
+            dstVoiceParseResults(finals);
+          }
+        };
+        dstVoiceRec.onerror = function(event) {
+          dstVoiceActive = false;
+          dstVoiceBtnState();
+          if (event && (event.error === 'not-allowed' || event.error === 'service-not-allowed')) {
+            dstVoiceHandled = true;
+            dstVoiceStatus('마이크 권한을 허용해주세요.', '#B45309');
+          } else if (event && event.error !== 'aborted') {
+            dstVoiceHandled = true;
+            dstVoiceStatus('음성인식 오류: ' + (event.error || '알 수 없음'), '#B45309');
+          }
+        };
+        dstVoiceRec.onend = function() {
+          dstVoiceActive = false;
+          dstVoiceBtnState();
+          if (!dstVoiceHandled) dstVoiceStatus('음성이 인식되지 않았습니다. 다시 말씀해주세요.', '#B45309');
+        };
+        try {
+          dstVoiceRec.start();
+        } catch (e) {
+          dstVoiceActive = false;
+          dstVoiceBtnState();
+          dstVoiceStatus('음성인식을 시작하지 못했습니다.', '#B45309');
+        }
+      }
+
+      function dstVoiceNum(tok) {
+        if (tok === null || tok === undefined) return null;
+        var t = String(tok).replace(/\s+/g, '');
+        if (!t) return null;
+        if (/^\d+$/.test(t)) return parseInt(t, 10);
+        var units = {
+          '영': 0, '공': 0, '제로': 0,
+          '하나': 1, '한': 1, '일': 1,
+          '둘': 2, '두': 2, '이': 2,
+          '셋': 3, '세': 3, '삼': 3,
+          '넷': 4, '네': 4, '사': 4,
+          '다섯': 5, '오': 5,
+          '여섯': 6, '육': 6,
+          '일곱': 7, '칠': 7,
+          '여덟': 8, '여덜': 8, '팔': 8,
+          '아홉': 9, '구': 9
+        };
+        if (Object.prototype.hasOwnProperty.call(units, t)) return units[t];
+        var tens = [
+          ['스물', 20], ['이십', 20], ['서른', 30], ['삼십', 30],
+          ['마흔', 40], ['사십', 40], ['쉰', 50], ['오십', 50],
+          ['열', 10], ['십', 10]
+        ];
+        for (var i = 0; i < tens.length; i++) {
+          var word = tens[i][0];
+          var val = tens[i][1];
+          if (t === word) return val;
+          if (t.indexOf(word) === 0) {
+            var rest = t.substring(word.length);
+            if (Object.prototype.hasOwnProperty.call(units, rest)) return val + units[rest];
+          }
+        }
+        return null;
+      }
+      function dstVoiceParse(transcript) {
+        var raw = String(transcript || '').trim();
+        raw = raw.replace(/([가-힣])(\d)/g, '$1 $2').replace(/(\d)([가-힣])/g, '$1 $2').replace(/\s+/g, ' ').trim();
+        var found = null;
+        var re = /(?:^|\s)([0-9]{1,4}|[가-힣]{1,6})\s*(개|건|매|병|박스)(?:요|야)?(?=\s|$)/g;
+        var m;
+        while ((m = re.exec(raw)) !== null) {
+          var n = dstVoiceNum(m[1]);
+          if (n !== null) found = {qty: n, start: m.index, end: m.index + m[0].length};
+        }
+        if (!found) {
+          var me = /(?:^|\s)([0-9]{1,4}|[가-힣]{1,6})\s*$/.exec(raw);
+          if (me) {
+            var ne = dstVoiceNum(me[1]);
+            if (ne !== null) found = {qty: ne, start: me.index, end: me.index + me[0].length};
+          }
+        }
+        var qty = found ? found.qty : null;
+        var query = raw;
+        if (found) query = raw.substring(0, found.start) + ' ' + raw.substring(found.end);
+        query = query.replace(/재고실사|재고|실사|수량|입력해줘|입력|기록해줘|기록|확인해줘|확인|남았어요|남았어|있어요|있어|해줘|주세요|입니다|이야/g, ' ');
+        query = query.replace(/\s+/g, ' ').trim();
+        return {raw: raw, qty: qty, query: query};
+      }
+
+      function dstVoiceNorm(s) {
+        return String(s || '').toLowerCase().replace(/[^0-9a-z가-힣]/g, '');
+      }
+      function dstVoiceTokenNorm(t) {
+        var x = String(t || '').toLowerCase();
+        var alias = {
+          '에스': 's', '스몰': 's',
+          '엠': 'm', '미듐': 'm',
+          '엘': 'l', '라지': 'l',
+          '엑스': 'x', '엑스엘': 'xl', '엑스라지': 'xl'
+        };
+        return alias[x] || x;
+      }
+      function dstVoiceTokens(s) {
+        var txt = String(s || '').toLowerCase().replace(/[^0-9a-z가-힣]+/g, ' ').trim();
+        if (!txt) return [];
+        var stop = {
+          '재고': true, '실사': true, '수량': true, '입력': true, '기록': true,
+          '확인': true, '남았어': true, '남았어요': true, '있어': true, '있어요': true,
+          '해줘': true, '주세요': true, '개': true, '건': true
+        };
+        var arr = txt.split(/\s+/);
+        var out = [];
+        for (var i = 0; i < arr.length; i++) {
+          var tok = dstVoiceTokenNorm(arr[i]);
+          if (tok && !stop[tok]) out.push(tok);
+        }
+        return out;
+      }
+      function dstVoiceLev(a, b) {
+        if (a === b) return 0;
+        var al = a.length, bl = b.length;
+        if (!al) return bl;
+        if (!bl) return al;
+        if (al > 24 || bl > 24) return Math.max(al, bl);
+        var prev = [], cur = [], i, j;
+        for (j = 0; j <= bl; j++) prev[j] = j;
+        for (i = 1; i <= al; i++) {
+          cur[0] = i;
+          for (j = 1; j <= bl; j++) {
+            cur[j] = Math.min(
+              prev[j] + 1,
+              cur[j - 1] + 1,
+              prev[j - 1] + (a.charAt(i - 1) === b.charAt(j - 1) ? 0 : 1)
+            );
+          }
+          for (j = 0; j <= bl; j++) prev[j] = cur[j];
+        }
+        return prev[bl];
+      }
+      function dstVoiceTokenSim(a, b) {
+        a = dstVoiceTokenNorm(a);
+        b = dstVoiceTokenNorm(b);
+        if (!a || !b) return 0;
+        if (a === b) return 1;
+        if (a.indexOf(b) >= 0 || b.indexOf(a) >= 0) {
+          var mn = Math.min(a.length, b.length);
+          var mx = Math.max(a.length, b.length);
+          if (mn >= 2) return 0.68 + 0.3 * (mn / mx);
+        }
+        var d = dstVoiceLev(a, b);
+        return Math.max(0, 1 - d / Math.max(a.length, b.length));
+      }
+      function dstVoiceScore(query, name, code) {
+        var qn = dstVoiceNorm(query);
+        var nn = dstVoiceNorm(name);
+        var cn = dstVoiceNorm(code);
+        if (!qn) return 0;
+        if (cn && qn === cn) return 100;
+        if (!nn) return 0;
+        if (nn === qn) return 98;
+        if (nn.indexOf(qn) >= 0) return Math.min(97, 82 + Math.round(15 * (qn.length / nn.length)));
+        if (qn.indexOf(nn) >= 0 && nn.length >= 4) return 90;
+        var qts = dstVoiceTokens(query);
+        var nts = dstVoiceTokens(name);
+        if (!qts.length || !nts.length) return 0;
+        var sum = 0, cover = 0;
+        for (var i = 0; i < qts.length; i++) {
+          var best = 0;
+          for (var j = 0; j < nts.length; j++) {
+            var sim = dstVoiceTokenSim(qts[i], nts[j]);
+            if (sim > best) best = sim;
+          }
+          sum += best;
+          if (best >= 0.72) cover++;
+        }
+        var avg = sum / qts.length;
+        var cov = cover / qts.length;
+        return Math.round(avg * 70 + cov * 24);
+      }
+      function dstVoiceCandidateRows() {
+        var out = [];
+        document.querySelectorAll('tr.dst-row[data-code]').forEach(function(tr) {
+          if (tr.classList.contains('dst-deleted')) return;
+          var mi = tr.querySelector('.dst-input');
+          if (!mi || mi.disabled) return;
+          out.push({
+            code: tr.getAttribute('data-code') || '',
+            name: tr.getAttribute('data-name') || '',
+            row: tr,
+            hidden: tr.style.display === 'none'
+          });
+        });
+        return out;
+      }
+      function dstVoiceMatch(query) {
+        var rows = dstVoiceCandidateRows();
+        var matches = [];
+        rows.forEach(function(r) {
+          var score = dstVoiceScore(query, r.name, r.code);
+          if (score >= 35) {
+            matches.push({code: r.code, name: r.name, row: r.row, hidden: r.hidden, score: score});
+          }
+        });
+        matches.sort(function(a, b) {
+          if (b.score !== a.score) return b.score - a.score;
+          if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+          return a.name.localeCompare(b.name, 'ko');
+        });
+        return matches;
+      }
+      function dstVoiceParseResults(alts) {
+        var uniq = [];
+        var seen = {};
+        for (var i = 0; i < alts.length; i++) {
+          var t = String(alts[i] || '').trim();
+          if (t && !seen[t]) { seen[t] = true; uniq.push(t); }
+        }
+        var chosen = null;
+        for (i = 0; i < uniq.length; i++) {
+          var alt = uniq[i];
+          var parsed = dstVoiceParse(alt);
+          var matches = dstVoiceMatch(parsed.query);
+          if (!matches.length) continue;
+          var rank = matches[0].score + (parsed.qty !== null ? 3 : 0);
+          if (!chosen || rank > chosen.rank) {
+            chosen = {alt: alt, parsed: parsed, matches: matches, rank: rank};
+          }
+        }
+        if (!chosen) {
+          dstVoiceStatus('상품을 찾지 못했습니다. 상품명을 또박또박 말해주세요.', '#B45309');
+          alert('음성은 인식했지만 일치하는 상품을 찾지 못했습니다.\n\n인식 예시: 키링 양면 액자 5개');
+          return;
+        }
+        var top = chosen.matches[0];
+        var second = chosen.matches[1];
+        dstVoiceFlags = {
+          ambiguous: !!(second && (top.score - second.score <= 4) && second.score >= 55),
+          low: top.score < 62,
+          qtyMissing: chosen.parsed.qty === null
+        };
+        dstVoiceOpenConfirm(chosen.alt, chosen.matches.slice(0, 8), chosen.parsed.qty);
+      }
+
+      function dstVoiceOpenConfirm(transcript, matches, qty) {
+        var ov = document.getElementById('dstVoiceOverlay');
+        var trEl = document.getElementById('dstVoiceTranscript');
+        var sel = document.getElementById('dstVoiceItem');
+        var qtyEl = document.getElementById('dstVoiceQty');
+        if (!ov || !trEl || !sel || !qtyEl) return;
+        trEl.textContent = transcript || '';
+        sel.innerHTML = '';
+        matches.forEach(function(m) {
+          var opt = document.createElement('option');
+          opt.value = m.code;
+          opt.textContent = m.name + ' · ' + m.code + ' · 유사도 ' + m.score + (m.hidden ? ' · 현재 필터로 숨김' : '');
+          sel.appendChild(opt);
+        });
+        qtyEl.value = (qty === null || qty === undefined) ? '' : String(qty);
+        dstVoiceUpdateHint();
+        ov.style.display = 'flex';
+      }
+      function dstVoiceUpdateHint() {
+        var hint = document.getElementById('dstVoiceHint');
+        var sel = document.getElementById('dstVoiceItem');
+        if (!hint || !sel) return;
+        var msgs = [];
+        if (dstVoiceFlags.low) msgs.push('상품 유사도가 낮습니다. 상품을 직접 선택해 확인하세요.');
+        if (dstVoiceFlags.ambiguous) msgs.push('비슷한 상품이 여러 개 있습니다. 사이즈/색상까지 말하면 더 정확합니다.');
+        if (dstVoiceFlags.qtyMissing) msgs.push('수량이 인식되지 않았습니다. 수량을 직접 입력하세요.');
+        var code = sel.value;
+        var mi = document.querySelector('.dst-input[data-code="' + code + '"]');
+        if (mi) {
+          var tr = mi.closest('tr');
+          if (tr && tr.style.display === 'none') msgs.push('현재 필터/검색 때문에 표에서는 숨겨진 품목입니다.');
+          if (tr) {
+            var hasLoc = false;
+            tr.querySelectorAll('.dst-loc').forEach(function(li) {
+              if (li.value !== '') hasLoc = true;
+            });
+            if (hasLoc) msgs.push('이 품목에는 위치 입력값이 있습니다. 위치값은 유지하고 실사 수량만 변경합니다.');
+          }
+        }
+        if (!msgs.length) {
+          hint.textContent = '상품과 수량을 확인한 뒤 [실사 수량에 입력]을 눌러주세요.';
+          hint.style.color = '#047857';
+        } else {
+          hint.textContent = msgs.join(' ');
+          hint.style.color = '#B45309';
+        }
+      }
+      function dstVoiceHide() {
+        var ov = document.getElementById('dstVoiceOverlay');
+        if (ov) ov.style.display = 'none';
+      }
+      function dstVoiceRetry() {
+        dstVoiceHide();
+        setTimeout(dstVoiceStart, 150);
+      }
+      function dstVoiceApply() {
+        var sel = document.getElementById('dstVoiceItem');
+        var qtyEl = document.getElementById('dstVoiceQty');
+        if (!sel || !qtyEl) return;
+        var code = sel.value;
+        var qty = parseInt(qtyEl.value, 10);
+        if (!code) {
+          alert('상품을 선택해주세요.');
+          return;
+        }
+        if (qtyEl.value === '' || isNaN(qty) || qty < 0) {
+          alert('수량을 0 이상 숫자로 입력해주세요.');
+          qtyEl.focus();
+          return;
+        }
+        var mi = document.querySelector('.dst-input[data-code="' + code + '"]');
+        if (!mi) {
+          alert('선택한 상품의 입력 칸을 찾지 못했습니다.');
+          return;
+        }
+        if (mi.disabled) {
+          alert('마감된 실사는 수정할 수 없습니다.');
+          return;
+        }
+        var tr = mi.closest('tr');
+        mi.value = String(qty);
+        dstDirty = true;
+        dstDraftCodes[code] = true;
+        dstTouched[code] = true;
+        dstTyping[code] = Date.now();
+        dstScheduleDraft();
+        dstUpdateDiff(mi);
+        dstVoiceHide();
+        var opt = sel.options[sel.selectedIndex];
+        var label = opt ? opt.textContent.split(' · ')[0] : code;
+        dstVoiceStatus('입력됨: ' + label + ' ' + qty + '개 — 저장 버튼을 눌러 반영하세요.', '#1D4ED8');
+        if (tr) {
+          try { tr.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch (e) { tr.scrollIntoView(); }
+          var oldBg = tr.style.background;
+          tr.style.transition = 'background 0.8s';
+          tr.style.background = '#ECFDF5';
+          setTimeout(function() { tr.style.background = oldBg || ''; }, 1300);
+        }
+      }
+
       window.addEventListener('load', function() {
         document.querySelectorAll('.dst-input, .dst-loc').forEach(function(inp) {
           if (inp.value !== '') dstUpdateDiff(inp);
         });
         dstApplyView();
+        dstVoiceBtnState();
+        if (!dstVoiceSupported()) dstVoiceStatus('이 브라우저는 음성인식 미지원 — 크롬/엣지 권장', '#B45309');
       });
 
       // ── 동시 편집 presence (쓰기 가능 + 미마감일 때만) ──
@@ -7581,6 +8135,9 @@ async def daily_stocktake_page(
         'border:1px solid #BFDBFE;border-radius:8px;font-size:13px;text-decoration:none;">📖 처음 사용법 보기</a>'
         + '<a href="/daily-stocktake/test" style="padding:8px 14px;background:#F5F3FF;color:#5B21B6;'
         'border:1px solid #DDD6FE;border-radius:8px;font-size:13px;text-decoration:none;">🧪 연습하기 (테스트)</a>'
+        + '<button id="dstVoiceBtn" type="button" onclick="dstVoiceToggle()" style="padding:8px 14px;background:#ECFDF5;color:#047857;'
+        'border:1px solid #A7F3D0;border-radius:8px;font-size:13px;cursor:pointer;">🎤 음성 입력</button>'
+        + '<span id="dstVoiceStatus" style="font-size:12px;color:#666;align-self:center;"></span>'
         + "</div>"
         + filter_html
         + notices_html
@@ -7608,6 +8165,32 @@ async def daily_stocktake_page(
         "필터로 일부 품목만 보이는 상태에서 저장해도 나머지 품목의 기존 실사값은 유지됩니다. "
         "저장하지 않은 입력은 사라지므로 먼저 저장해주세요. 마감 시 입력하지 않은 품목은 0으로 처리할지 확인합니다.</p>"
         + "</div>"
+        # 음성 입력 확인 모달 — 인식 결과를 바로 저장하지 않고 상품/수량 확인 후 입력 칸에만 반영
+        + '<div id="dstVoiceOverlay" style="display:none;position:fixed;inset:0;'
+        'background:rgba(0,0,0,0.45);z-index:1002;align-items:center;justify-content:center;">'
+        '<div style="background:#fff;border-radius:12px;max-width:560px;width:92%;padding:18px;'
+        'box-shadow:0 12px 34px rgba(0,0,0,0.25);">'
+        '<div style="font-weight:bold;font-size:16px;margin-bottom:10px;">🎤 음성 입력 확인</div>'
+        '<div style="font-size:12px;color:#666;margin-bottom:5px;">인식된 말</div>'
+        '<div id="dstVoiceTranscript" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;'
+        'padding:8px 10px;font-size:13px;line-height:1.5;word-break:keep-all;"></div>'
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">'
+        '<div style="flex:2;min-width:230px;"><label style="font-size:12px;color:#666;">상품</label>'
+        '<select id="dstVoiceItem" onchange="dstVoiceUpdateHint()" style="width:100%;margin-top:4px;"></select></div>'
+        '<div style="flex:1;min-width:100px;"><label style="font-size:12px;color:#666;">수량</label>'
+        '<input type="number" min="0" id="dstVoiceQty" style="width:100%;margin-top:4px;"></div>'
+        '</div>'
+        '<div id="dstVoiceHint" style="font-size:12px;color:#B45309;margin-top:8px;line-height:1.5;"></div>'
+        '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap;">'
+        '<button class="btn" type="button" style="background:#6B7280;" onclick="dstVoiceHide()">취소</button>'
+        '<button class="btn" type="button" style="background:#7C3AED;" onclick="dstVoiceRetry()">다시 말하기</button>'
+        '<button class="btn" type="button" onclick="dstVoiceApply()">실사 수량에 입력</button>'
+        '</div>'
+        '<div style="font-size:11px;color:#888;margin-top:9px;line-height:1.5;">'
+        '음성 입력은 이 확인 창을 거쳐 입력 칸에만 반영됩니다. 저장 버튼을 눌러야 최종 저장됩니다. '
+        '위치1~3에 이미 값이 있는 품목은 위치값을 지우지 않고 실사 수량만 바꿉니다.'
+        '</div>'
+        '</div></div>'
         # 미입력 품목 0 입력 확인 모달
         + '<div id="dstMissingOverlay" style="display:none;position:fixed;inset:0;'
         'background:rgba(0,0,0,0.45);z-index:1000;align-items:center;justify-content:center;">'
@@ -7687,6 +8270,7 @@ async def daily_stocktake_guide(session_token: str = Cookie(default=None)):
         <li><b>오차만 보기</b>: 체크하면 실사 수량이 들어갔는데 오차가 있는 품목(또는 미입력+재고 있는 품목)만 표시됩니다. 한 품목씩 입력할 때 유용합니다.</li>
         <li><b>사이즈별/색상별 정렬</b>: 유품함처럼 사이즈·색상별로 진열된 품목을 같은 순서로 세기 좋습니다.</li>
         <li><b>✏️ 지금 기입 중</b>: 같은 지점을 여러 사람이 동시에 실사할 때 누가 입력 중인지 표시됩니다. 입력 내용도 실시간으로 서로에게 보입니다.</li>
+        <li><b>🎤 음성 입력</b>: "키링 양면 액자 5개"처럼 말하면 상품을 찾아 확인 창을 띄웁니다. 상품·수량을 눈으로 확인하고 [실사 수량에 입력]을 눌러야 반영되며, 마지막에 저장 버튼을 눌러야 최종 저장됩니다.</li>
         <li><b>⚙️ 칼럼</b>: 표 오른쪽 위 버튼으로 칼럼 숨기기·순서·글자 크기를 개인 설정할 수 있습니다.</li>
       </ul>
     </div>
@@ -25107,6 +25691,38 @@ def _fallback_take(job: str, target_key: str):
         conn.close()
 
 
+def _fallback_peek(job: str, target_key: str):
+    """미소비 fallback 페이로드를 consumed 처리하지 않고 확인. (payload, created_at) 또는 None.
+    S3와 fallback 중 어느 쪽이 신선한지 비교한 뒤에 소비 여부를 정해야 할 때 사용한다."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT payload, created_at FROM fallback_payloads "
+            "WHERE job=? AND target_key=? AND consumed_at IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (job, target_key)).fetchone()
+        if not row:
+            return None
+        return row["payload"], row["created_at"]
+    finally:
+        conn.close()
+
+
+def _fallback_discard(job: str, target_key: str) -> bool:
+    """미소비 fallback 페이로드를 사용하지 않고 consumed 처리한다.
+    더 신선한 소스(정상 S3 등)를 택했을 때 오래된 페이로드가 나중에 잘못 소비되지 않게 정리하는 용도."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE fallback_payloads SET consumed_at=? "
+            "WHERE job=? AND target_key=? AND consumed_at IS NULL",
+            (_kst_now().strftime("%Y-%m-%d %H:%M:%S"), job, target_key))
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
 async def _fetch_and_process_s3_csv():
     """S3의 유비플러스 재고현황 CSV를 다운로드하여 재고수불부 형식과 동일하게 파싱/반영"""
     import httpx
@@ -26711,6 +27327,12 @@ PAYMENT_RETENTION_DAYS = 100
 PAYMENT_SLOTS = ("21", "22", "24")
 # 15분 단위로 같은 일자 파일이 덮어쓰기될 때 사용하는 최신본 슬롯. 같은 슬롯을 교체 저장하므로 행이 누적되지 않는다.
 PAYMENT_LIVE_SLOT = "L"
+# L 슬롯은 취소(환불)가 원결제일 행을 갱신하므로 과거 일자도 다시 확인한다.
+PAYMENT_LIVE_LOOKBACK_DAYS = 7
+# 이 시간(분) 안에 갱신된 S3 파일/생성된 PC 페이로드만 "신선"으로 본다.
+# 신선하지 않은 소스로 최신본을 덮어쓰면 오히려 데이터가 과거로 후퇴할 수 있기 때문이다.
+PAYMENT_LIVE_S3_FRESH_MIN = 45
+PAYMENT_LIVE_PAYLOAD_FRESH_MIN = 45
 
 
 def _normalize_payment_card(card_raw: str, pay_type: str):
@@ -26981,18 +27603,44 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
 
     # 1) 다운로드 + 적재
     try:
-        # PC fallback 페이로드 우선 — 없으면 S3 다운로드 (meta는 freshness 판정용, fallback은 비워둠)
-        fb_text = _fallback_take("sync-payment-records", f"{target_date}:{slot}")
+        # 소스 중재: S3가 정상(이 슬롯용으로 재생성됨)이면 S3를 쓰고, S3가 없거나 구형 파일이면서
+        # fallback이 더 최신일 때만 fallback을 쓴다. meta는 freshness 판정용, fallback은 비워둠.
+        # (이전에는 fallback이 무조건 우선이라, 슬롯 몇 시간 전에 만들어진 부분 데이터가
+        #  정상 S3 파일을 덮어쓰는 문제가 있었다 — 2026-12-08 21:05 27행/10:33 사례)
+        target_key = f"{target_date}:{slot}"
+        fb = _fallback_peek("sync-payment-records", target_key)
+        fb_text = fb[0] if fb else None
+        fb_created = _payment_parse_kst_ts(fb[1]) if fb else None
         if fb_text is None and not _src_base:
             raise RuntimeError("결제내역 수신 주소가 설정되지 않았습니다(크론 관리 페이지 또는 main.py).")
-        if fb_text is not None:
-            raw, meta = fb_text.encode("utf-8"), {}
-            result["source"] = "fallback"
-        else:
+        raw, meta = None, {}
+        s3_err = ""
+        if _src_base:
             try:
                 raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
             except urllib.error.HTTPError as he:
-                raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
+                s3_err = f"HTTP {he.code}"
+            except Exception as ue:
+                s3_err = str(ue)[:200]
+
+        use_fallback = False
+        if raw is None and fb_text is not None:
+            use_fallback = True  # S3 실패 — fallback이 유일한 소스
+        elif raw is not None and fb_text is not None:
+            lm_kst = _payment_parse_s3_lm(meta.get("last_modified", ""))
+            expected = datetime.strptime(target_iso, "%Y-%m-%d") + timedelta(hours=int(slot))
+            if lm_kst is not None and lm_kst < expected and fb_created and fb_created > lm_kst:
+                use_fallback = True  # S3가 이 슬롯용으로 재생성되지 않았고 fallback이 더 최신
+        if use_fallback:
+            raw, meta = fb_text.encode("utf-8"), {}
+            result["source"] = "fallback"
+            _fallback_take("sync-payment-records", target_key)
+        elif raw is not None:
+            if fb_text is not None:
+                _fallback_discard("sync-payment-records", target_key)
+                result["fallback_note"] = "대기 중 fallback 페이로드는 정상 S3 수신으로 미사용 처리"
+        else:
+            raise RuntimeError(f"S3 다운로드 실패 {s3_err} (파일 미업로드 가능성): {url}")
         rows, skipped, unknown_cards = _parse_payment_csv(raw, target_iso)
         if not rows:
             raise ValueError(f"유효한 결제 행이 없습니다 (건너뜀 {len(skipped)}건): {url}")
@@ -27073,10 +27721,38 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
     return result
 
 
+def _payment_parse_kst_ts(s: str):
+    """'YYYY-MM-DD HH:MM[:SS]' KST 문자열을 naive datetime으로. 실패하면 None."""
+    from datetime import datetime as _dt
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return _dt.strptime(str(s).strip(), fmt)
+        except (ValueError, AttributeError):
+            continue
+    return None
+
+
+def _payment_parse_s3_lm(lm_raw: str):
+    """S3 Last-Modified(HTTP 날짜)를 KST naive datetime으로. 실패하면 None."""
+    from email.utils import parsedate_to_datetime
+    from datetime import timezone, timedelta
+    try:
+        return (parsedate_to_datetime(lm_raw).astimezone(timezone.utc) + timedelta(hours=9)).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
 async def _sync_payment_latest(target_date: str = "") -> dict:
-    """같은 파일명으로 덮어쓰기되는 결제내역을 15분 주기 최신본(슬롯 L)으로 적재한다.
-    - target_date가 없으면 오늘과 어제 파일을 함께 확인한다(전날 마감 후 정정 반영 확인용).
-    - 파일이 아직 없는 경우는 15분 수신 초기에 정상적으로 발생할 수 있어 크론 실패 알림은 보내지 않는다.
+    """결제내역 최신본(슬롯 L)을 15분 주기로 적재한다. S3와 PC fallback을 신선도로 중재한다.
+    - target_date가 없으면 오늘~PAYMENT_LIVE_LOOKBACK_DAYS일 전까지 확인한다.
+      취소(환불)는 원결제일 행이 갱신되므로 과거 일자도 다시 봐야 한다.
+    - 소스 선택 규칙(쓰기는 이 함수만 하므로 경쟁 없음):
+      · S3 파일이 신선(45분 내 갱신)하면 S3 사용. PC 페이로드가 S3보다 더 최근이면 PC 사용.
+      · S3가 없거나 오래됐으면 신선한(45분 내 생성) PC 페이로드 사용.
+      · 둘 다 없으면 missing — 기존 L 데이터를 지우지 않는다.
+      · 어제보다 오래된 일자는 S3를 보지 않고 PC 페이로드만 사용한다(S3는 정적 파일이라 의미 없음).
+      · S3를 택한 경우 대기 중이던 PC 페이로드는 미사용 처리해 오래된 데이터가 나중에 소비되지 않게 한다.
+    - 파일이 아직 없는 경우는 정상적으로 발생할 수 있어 크론 실패 알림은 보내지 않는다.
     - 같은 (pay_date, 'L')은 교체 저장되므로 누적 중복이 없다.
     """
     import asyncio
@@ -27085,12 +27761,14 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
     from datetime import timedelta
 
     kst_now = _kst_now()
+    now_naive = kst_now.replace(tzinfo=None)
     if target_date:
         targets = [target_date]
     else:
-        today = kst_now.strftime("%Y%m%d")
-        yesterday = (kst_now - timedelta(days=1)).strftime("%Y%m%d")
-        targets = [today, yesterday]
+        targets = [(kst_now - timedelta(days=i)).strftime("%Y%m%d") for i in range(PAYMENT_LIVE_LOOKBACK_DAYS)]
+    s3_dates = {kst_now.strftime("%Y%m%d"), (kst_now - timedelta(days=1)).strftime("%Y%m%d")}
+    if target_date:
+        s3_dates.add(target_date)
 
     result = {"slot": PAYMENT_LIVE_SLOT, "targets": targets, "results": []}
     _src_base = (_cron_source_url("sync-payment-latest") or _cron_source_url("sync-payment-records") or PAYMENT_S3_BASE_URL).strip()
@@ -27099,6 +27777,7 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
 
     for target in targets:
         target_iso = f"{target[0:4]}-{target[4:6]}-{target[6:8]}"
+        target_key = f"{target}:{PAYMENT_LIVE_SLOT}"
         filename = f"유비플러스_결제내역_{target}.csv"
         url = _src_base + urllib.parse.quote(filename)
         log = {
@@ -27109,35 +27788,88 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
         }
         item = {"target_date": target_iso, "url": url}
         try:
-            if not _src_base:
-                raise RuntimeError("결제내역 수신 주소가 설정되지 않았습니다.")
-            try:
-                raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
-            except urllib.error.HTTPError as he:
-                if he.code in (403, 404):
-                    item.update({"status": "missing", "http_status": he.code, "note": "파일이 아직 없습니다."})
-                    log.update({"status": "missing", "note": "15분 최신본 파일 없음", "error": f"HTTP {he.code}"})
-                    result["results"].append(item)
-                    _payment_log_insert(log)
-                    continue
-                raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code}: {url}")
+            # 1) PC fallback 페이로드 확인 (소비는 선택 후에)
+            fb = _fallback_peek("sync-payment-records", target_key)
+            fb_text = fb[0] if fb else None
+            fb_created = _payment_parse_kst_ts(fb[1]) if fb else None
+            fb_age_min = (now_naive - fb_created).total_seconds() / 60 if fb_created else None
+            fb_fresh = fb_created is not None and 0 <= fb_age_min <= PAYMENT_LIVE_PAYLOAD_FRESH_MIN
 
-            rows, skipped, unknown_cards = _parse_payment_csv(raw, target_iso)
+            # 2) S3는 오늘/어제만 시도 (더 오래된 일자는 정적 파일이라 비교 의미 없음)
+            raw, meta = None, {}
+            s3_status = "skipped"
+            if target in s3_dates:
+                if not _src_base:
+                    raise RuntimeError("결제내역 수신 주소가 설정되지 않았습니다.")
+                try:
+                    raw, meta = await asyncio.to_thread(_payment_http_get_meta, url)
+                    s3_status = "ok"
+                except urllib.error.HTTPError as he:
+                    if he.code in (403, 404):
+                        s3_status = "missing"
+                    else:
+                        s3_status = f"http{he.code}"
+                except Exception as ue:
+                    s3_status = "error:" + str(ue)[:120]
+
+            s3_lm = _payment_parse_s3_lm(meta.get("last_modified", "")) if raw is not None else None
+            s3_age_min = (now_naive - s3_lm).total_seconds() / 60 if s3_lm else None
+            s3_fresh = s3_lm is not None and 0 <= s3_age_min <= PAYMENT_LIVE_S3_FRESH_MIN
+
+            # 3) 소스 중재 — 더 신선한 쪽을 택한다
+            use_raw, source, note_extra = None, "", ""
+            if raw is not None:
+                if fb_fresh and fb_text is not None and (
+                        not s3_fresh or (fb_created and s3_lm and fb_created > s3_lm)):
+                    use_raw = fb_text.encode("utf-8")
+                    source = "pc-fallback"
+                    note_extra = f"PC fallback 사용(S3 {'오래됨' if not s3_fresh else '보다 최신'})"
+                    _fallback_take("sync-payment-records", target_key)
+                else:
+                    use_raw = raw
+                    source = "s3"
+                    if fb is not None:
+                        _fallback_discard("sync-payment-records", target_key)
+                        note_extra = "PC 페이로드는 S3가 신선하여 미사용 처리"
+            elif fb_fresh and fb_text is not None:
+                use_raw = fb_text.encode("utf-8")
+                source = "pc-fallback"
+                note_extra = f"PC fallback 사용(S3 {s3_status})"
+                _fallback_take("sync-payment-records", target_key)
+            else:
+                item.update({"status": "missing", "note": "파일이 아직 없습니다.", "s3_status": s3_status})
+                miss_note = "15분 최신본 파일 없음"
+                if fb is not None and not fb_fresh:
+                    miss_note += f" (PC 페이로드는 {fb_age_min:.0f}분 경과로 폐기 기준 초과)" if fb_age_min else ""
+                log.update({"status": "missing", "note": miss_note, "error": ""})
+                result["results"].append(item)
+                # 어제보다 오래된 룩백 일자의 missing은 정상 상태라 로그를 남기지 않는다(15분×5일자 스팸 방지)
+                if target in s3_dates:
+                    _payment_log_insert(log)
+                continue
+
+            rows, skipped, unknown_cards = _parse_payment_csv(use_raw, target_iso)
             if not rows:
-                raise ValueError(f"유효한 결제 행이 없습니다 (건너뜀 {len(skipped)}건)")
+                raise ValueError(f"유효한 결제 행이 없습니다 (건너뜀 {len(skipped)}건, source={source})")
 
             now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
             _save_payment_rows(rows, target_iso, PAYMENT_LIVE_SLOT, now_iso)
             max_pay = max(r[1] for r in rows)
-            lm_str = meta.get("last_modified", "")
+            if source == "s3":
+                lm_dt = _payment_parse_s3_lm(meta.get("last_modified", ""))
+                lm_str = lm_dt.strftime("%Y-%m-%d %H:%M:%S") if lm_dt else ""
+            else:
+                lm_str = fb[1] if fb else ""
             item.update({
                 "status": "success", "inserted": len(rows), "skipped": len(skipped),
-                "max_pay_time": max_pay, "s3_last_modified": lm_str,
+                "max_pay_time": max_pay, "s3_last_modified": lm_str, "source": source,
             })
             log.update({
                 "status": "success", "rows": len(rows), "lm": lm_str,
-                "etag": meta.get("etag", ""), "size": meta.get("size"), "max_pay": max_pay,
-                "freshness": "ok", "note": "15분 최신본",
+                "etag": meta.get("etag", "") if source == "s3" else "",
+                "size": meta.get("size") if source == "s3" else len(use_raw),
+                "max_pay": max_pay, "source": source,
+                "freshness": "ok", "note": ("15분 최신본 " + note_extra).strip(),
             })
             if unknown_cards:
                 item["unknown_cards"] = sorted(unknown_cards)[:20]
@@ -32238,7 +32970,7 @@ def _norm_purchase_datetime(s) -> str:
 
     purchase_records의 중복키 (purchase_datetime, branch_name, item_name, item_code, quantity)는
     문자열 exact match라서, 소스마다 초 표기가 다르면('20:22' vs '20:22:00') 같은 발주가
-    UPSERT되지 못하고 중복 INSERT된다 (2026-12-04 수동업로드(len-16) vs CSV(len-19) 중복 사고).
+    UPSERT되지 못하고 중복 INSERT된다 (2026-12-04 수동업로드(len-16) × CSV(len-19) 중복 사고).
     파싱 불가하면 원문을 그대로 반환(기존 동작과 동일).
     """
     s = re.sub(r"\s+", " ", str(s or "").strip().replace("T", " ").replace("/", "-"))
@@ -32252,6 +32984,7 @@ def _norm_purchase_datetime(s) -> str:
         except ValueError:
             continue
     return s
+
 
 async def _process_purchase_records_upload(file: UploadFile):
     """구매내역 엑셀 업로드 처리 — 헤더 2행, dedup UPSERT, 3개월 이전 데이터 자동 삭제"""
@@ -32775,8 +33508,8 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
             return JSONResponse(status_code=400, content={"detail": "sales target은 YYYYMMDD 형식이어야 합니다."})
         target_key = target
     else:  # sync-payment-records
-        if not _re.fullmatch(r"\d{8}:(21|22|24)", target):
-            return JSONResponse(status_code=400, content={"detail": "payment target은 YYYYMMDD:슬롯(21|22|24) 형식이어야 합니다."})
+        if not _re.fullmatch(r"\d{8}:(21|22|24|L)", target):
+            return JSONResponse(status_code=400, content={"detail": "payment target은 YYYYMMDD:슬롯(21|22|24|L) 형식이어야 합니다."})
         target_key = target
 
     _fallback_put(job, target_key, text)
@@ -32808,8 +33541,13 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             },
             "sync-payment-records": {
                 "last_success": _scalar(
-                    "SELECT MAX(run_at) AS v FROM payment_sync_log WHERE status='success'"),
-                "note": "슬롯별 — payment_sync_log 성공 최신값",
+                    "SELECT MAX(run_at) AS v FROM payment_sync_log WHERE status='success' AND slot IN ('21','22','24')"),
+                "note": "슬롯별 — payment_sync_log 번호 슬롯 성공 최신값 (L 제외)",
+            },
+            "sync-payment-latest": {
+                "last_success": _scalar(
+                    "SELECT MAX(run_at) AS v FROM payment_sync_log WHERE status='success' AND slot='L'"),
+                "note": "15분 최신본 — payment_sync_log L 슬롯 성공 최신값",
             },
             "sync-purchase-records": {
                 "last_success": _scalar(
@@ -32825,11 +33563,42 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             "WHERE consumed_at IS NOT NULL AND consumed_at >= ?",
             ((_kst_now() - _td(days=1)).strftime("%Y-%m-%d %H:%M:%S"),)
         ).fetchone()
+        # PC 라이브 결제수신 필요 여부 — 오늘 날짜의 L 슬롯이 '신선한 S3'로 최근에 채워졌는지로 판정한다.
+        # S3 파일이 15분 덮어쓰기로 정상 동작하면 PC는 아무것도 안 해도 되고(needed=False),
+        # S3가 없거나 오래됐거나 서버 크론 자체가 안 돌면 needed=True가 되어 PC가 자동 투입된다.
+        today_iso = _kst_now().strftime("%Y-%m-%d")
+        live_row = conn.execute(
+            "SELECT run_at, s3_last_modified FROM payment_sync_log "
+            "WHERE slot='L' AND target_date=? AND status='success' AND source='s3' "
+            "ORDER BY run_at DESC LIMIT 1", (today_iso,)).fetchone()
     finally:
         conn.close()
 
+    now_naive = _kst_now().replace(tzinfo=None)
+    live_needed = True
+    live_reason = "오늘 날짜의 S3 최신본 수신 성공이 없습니다(S3 파일 미생성 또는 크론 미실행)."
+    if live_row:
+        run_dt = _payment_parse_kst_ts(live_row["run_at"])
+        lm_dt = _payment_parse_kst_ts(live_row["s3_last_modified"])
+        if run_dt and lm_dt:
+            run_age_min = (now_naive - run_dt).total_seconds() / 60
+            lm_lag_min = (run_dt - lm_dt).total_seconds() / 60
+            if run_age_min <= PAYMENT_LIVE_PAYLOAD_FRESH_MIN and -15 <= lm_lag_min <= PAYMENT_LIVE_S3_FRESH_MIN + 15:
+                live_needed = False
+                live_reason = f"S3 최신본 정상 수신 중 (마지막 {live_row['run_at']}, 파일 갱신 {live_row['s3_last_modified']})"
+            elif run_age_min > PAYMENT_LIVE_PAYLOAD_FRESH_MIN:
+                live_reason = f"S3 최신본 마지막 성공이 {run_age_min:.0f}분 전 — 크론 중단 또는 S3 중단 가능성"
+            else:
+                live_reason = f"S3 파일이 신선하지 않습니다(파일 갱신이 수신 시각보다 {lm_lag_min:.0f}분 이전) — 15분 덮어쓰기 미동작 가능성"
+
     return {
         "jobs": jobs,
+        "payment_live": {
+            "needed": live_needed,
+            "reason": live_reason,
+            "last_s3_run_at": live_row["run_at"] if live_row else "",
+            "last_s3_file_modified": live_row["s3_last_modified"] if live_row else "",
+        },
         "pending_payloads": [dict(r) for r in pending],
         "consumed_last_24h": int(consumed_24h["c"]) if consumed_24h else 0,
         "server_time": _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -36356,8 +37125,8 @@ def _cron_source_url(job: str) -> str:
 # 크론 작업 메타: (path, 이름, 설명, 스케줄, 그룹, 실패로그 prefix, 수동실행 가능)
 CRON_MANAGE_JOBS = [
     # ── 외부 데이터 수신 ──
-    ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯). S3 우선, PC fallback 페이로드 있으면 대체 소비", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
-    ("sync-payment-latest", "결제내역 15분 최신본 수신", "같은 파일명으로 덮어쓰기되는 결제내역 CSV → payment_records 슬롯 L(오늘+어제). 마감 후 정정 반영 확인용", "15분마다", "외부 데이터 수신", "sync-payment-latest", True),
+    ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯). S3 정상이면 S3, 실패/구형이면 PC fallback 소비", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
+    ("sync-payment-latest", "결제내역 15분 최신본 수신", "최근 7일 결제내역 최신본 → payment_records 슬롯 L. S3 신선하면 S3, 아니면 PC 라이브 페이로드 소비(취소/환불 추적용)", "15분마다", "외부 데이터 수신", "sync-payment-latest", True),
     ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분). S3 우선, PC fallback 페이로드 있으면 대체 소비", "매일", "외부 데이터 수신", "sync-sales-records", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),

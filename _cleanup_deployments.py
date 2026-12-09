@@ -8,7 +8,7 @@ PROJECTS = {
     'inventory-sync': 'prj_7HJh7xGQNWIKKksp6s0cEqdOEusP',
     'smallbiz-app': 'prj_TDmJ7ikwC2YkPFf0MKA6DxPjpmka',
 }
-KEEP = 1  # 최신 N개 유지
+KEEP = 3  # 최신 N개 유지 (롤백 여지)
 
 def api(path, method='GET'):
     req = urllib.request.Request('https://api.vercel.com' + path,
