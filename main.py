@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import json
+import math
 import httpx
 from pathlib import Path
 from datetime import datetime
@@ -2948,6 +2949,9 @@ def init_db():
         conn.execute(
             "ALTER TABLE IF EXISTS product_master ADD COLUMN IF NOT EXISTS manual_safety_override BOOLEAN DEFAULT FALSE"
         )
+        conn.execute(
+            "ALTER TABLE IF EXISTS product_master ADD COLUMN IF NOT EXISTS purchase_unit_qty INTEGER DEFAULT 1"
+        )
     else:
         _pm_tbl = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='product_master'"
@@ -2960,6 +2964,8 @@ def init_db():
                 conn.execute("ALTER TABLE product_master ADD COLUMN order_excluded_auto INTEGER")
             if "manual_safety_override" not in _pm_existing:
                 conn.execute("ALTER TABLE product_master ADD COLUMN manual_safety_override BOOLEAN DEFAULT FALSE")
+            if "purchase_unit_qty" not in _pm_existing:
+                conn.execute("ALTER TABLE product_master ADD COLUMN purchase_unit_qty INTEGER DEFAULT 1")
 
     # vendor_master 유비플러스 구매처 상세 컬럼 보강 (additive)
     # vendor_master는 init_db에서 생성하지 않는 테이블이라 존재 여부를 먼저 확인한다.
@@ -3052,10 +3058,13 @@ def init_db():
 
     # purchase_records: created_at=최초등록 시각, updated_at=내용 최종 변경 시각,
     # csv_seen_at=CSV에서 마지막으로 확인된 시각, csv_absent_since=CSV에서 처음 빠진 시각
+    # quantity는 유비플러스 입력단위를 유지하고 inventory_qty는 실제 재고개수 환산값이다.
     for _ddl in (
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS updated_at TEXT",
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS csv_seen_at TEXT",
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS csv_absent_since TEXT",
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS inventory_qty REAL",
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS purchase_unit_qty INTEGER DEFAULT 1",
     ):
         try:
             conn.execute(_ddl)
@@ -17740,6 +17749,9 @@ def _eod_alert_candidates(lookback_days: int = 56) -> dict:
         # 거래처별 발주 허용 지점 제한 (뉴텍월드=김해/부산/세종/일산 등) — 정기 발주와 동일 규칙
         if not _vendor_branch_allowed(pm["supplier"] or "", r["item_name"] or "", bn):
             continue
+        # 품목별 발주 허용 지점 제한 — 정기 발주와 동일 규칙
+        if not _item_branch_allowed(ic, bn):
+            continue
         daily = (r["qty"] or 0) / float(lookback_days)
         if daily <= 0:
             continue
@@ -21054,6 +21066,106 @@ def _vendor_branch_allowed(supplier: str, item_name: str, branch_name: str) -> b
     return branch_name in allowed
 
 
+# 품목별 발주 허용 지점 — 루미 보증서는 양주/화성2호점에서만 사용한다 (2026-12-10 사용자 지시).
+ITEM_ALLOWED_BRANCHES = {
+    "CMAM01-000008": {"경기 양주점", "경기 화성2호점"},
+}
+
+
+def _item_branch_allowed(item_code: str, branch_name: str) -> bool:
+    """품목별 발주 허용 지점 판정. 등록되지 않은 품목은 모든 지점 허용."""
+    allowed = ITEM_ALLOWED_BRANCHES.get((item_code or "").strip())
+    if not allowed:
+        return True
+    return branch_name in allowed
+
+
+# 유비플러스 발주 입력 1단위가 실제 재고 몇 개인지에 대한 환산값.
+# product_master.purchase_unit_qty에 값이 있으면 그 값을 우선 사용하고,
+# 아직 컬럼이 채워지지 않은 환경에서도 아래 확정 품목은 동일하게 동작하도록 한다.
+PURCHASE_UNIT_QTY_OVERRIDES = {
+    "CMAM01-000004": 100,  # [숨의] 보라실_100개 — 유비 발주 1 = 실제 100개
+    "CMFN01-000002": 20,   # 탈지면(8절)_20개 — 유비 발주 1 = 실제 20개
+    "CMFN01-000003": 20,   # 탈지면(무절)_20개 — 유비 발주 1 = 실제 20개
+}
+
+# 과거 구매내역의 작은 수량(1, 2 등)을 실제 재고개수로 해석할 때 사용하는 묶음 크기.
+# 이 품목들은 통상 1000·2000처럼 개별 개수로 입력하지만, 예외적으로 1·2로 입력된 것은
+# 묶음 수로 본다는 사용자 확인 규칙이다. 350·420처럼 부분입고/정정 가능성이 있는
+# 중간 수량은 개별 개수로 유지하기 위해 묶음 수 해석은 20 이하로 제한한다.
+# 유비 발주 입력단위 자체가 묶음인 품목은 PURCHASE_UNIT_QTY_OVERRIDES가 우선한다.
+INVENTORY_PACKAGE_MAX_ENTRY_UNITS = 20
+INVENTORY_PACKAGE_QTY_OVERRIDES = {
+    "CMAM01-000001": 1000,
+    "CMAM01-000004": 100,
+    "CMAM01-000005": 2000,
+    "CMAM01-000006": 2000,
+    "CMAM01-000007": 2000,
+    "CMAM01-000008": 1000,
+    "CMAM01-000009": 1000,
+    "CMFN01-000002": 20,
+    "CMFN01-000003": 20,
+    "CMFN01-000010": 100,
+    "CMFN01-000011": 2000,
+    "CMFN01-000012": 1000,
+}
+
+
+def _pm_get(row, key, default=None):
+    """sqlite Row/dict 겸용 안전 접근."""
+    try:
+        if isinstance(row, dict):
+            return row.get(key, default)
+        return row[key]
+    except Exception:
+        return default
+
+
+def _purchase_unit_qty(product_row) -> int:
+    """품목의 유비플러스 발주 입력단위(1단위당 실제 재고개수)."""
+    item_code = (_pm_get(product_row, "item_code", "") or "").strip()
+    try:
+        configured = int(_pm_get(product_row, "purchase_unit_qty", 0) or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    if configured > 1:
+        return configured
+    return PURCHASE_UNIT_QTY_OVERRIDES.get(item_code, 1)
+
+
+def _order_unit_qty(inventory_qty, purchase_unit_qty: int) -> int:
+    """실제 재고개수 기준 수량을 유비플러스 발주 입력단위 수량으로 변환."""
+    try:
+        qty = float(inventory_qty or 0)
+    except (TypeError, ValueError):
+        qty = 0.0
+    unit = max(int(purchase_unit_qty or 1), 1)
+    if qty <= 0:
+        return 0
+    return int(math.ceil(qty / unit))
+
+
+def _purchase_inventory_qty(item_code: str, source_qty, purchase_unit_qty: int) -> float:
+    """유비플러스 구매수량을 재고개수로 환산.
+
+    purchase_unit_qty가 1보다 큰 품목은 유비플러스 수량 자체가 묶음 단위다.
+    예를 들어 보라실 2는 2개가 아니라 200개이므로 항상 묶음 배수를 곱한다.
+    그 외 확인된 묶음 소모품은 1·2처럼 묶음 크기보다 작게 입력된 과거 값만
+    묶음 수로 해석하고, 1000·2000처럼 이미 개별 개수로 입력된 값은 그대로 둔다.
+    """
+    try:
+        qty = float(source_qty or 0)
+    except (TypeError, ValueError):
+        qty = 0.0
+    unit = max(int(purchase_unit_qty or 1), 1)
+    if unit > 1:
+        return qty * unit
+    package_qty = INVENTORY_PACKAGE_QTY_OVERRIDES.get((item_code or "").strip(), 1)
+    if package_qty > 1 and 0 < abs(qty) <= INVENTORY_PACKAGE_MAX_ENTRY_UNITS:
+        return qty * package_qty
+    return qty
+
+
 DORMANT_INACTIVE_DAYS = 180  # 이 기간 판매/구매가 없고 현재고도 0이면 지점 미사용 품목으로 안전재고에서 제외
 _last_dormant_sweep_date = None  # 프로세스별 스윕 실행일 (하루 1회 가드)
 
@@ -21224,7 +21336,7 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
 
     # ── 4) product_master에서 item_code별 대표 1행 (리드타임/MOQ/소모품여부/전체미발주 - 상품별 공통값) ──
     pm_rows = conn.execute(
-        "SELECT DISTINCT ON (item_code) id, item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category, manual_safety_override "
+        "SELECT DISTINCT ON (item_code) id, item_code, lead_time_days, moq, is_consumable, order_excluded, order_cycle, supplier, category, manual_safety_override, purchase_unit_qty "
         "FROM product_master WHERE item_code IS NOT NULL AND item_code != '' "
         "ORDER BY item_code, id"
     ).fetchall()
@@ -21456,14 +21568,20 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
         if not _vendor_branch_allowed((pm["supplier"] or "") if pm else "", item_name, branch_name):
             continue
 
+        # 5-b. 품목별 발주 허용 지점 제한 (루미 보증서=양주/화성2호점 등)
+        if not _item_branch_allowed(item_code, branch_name):
+            continue
+
         # ── 여기까지 통과 = 발주 대상 확정 ──
         if cycle == "none":
             continue
 
-        # 6. MOQ 적용 최종 수량 (실효 안전재고 기준)
+        # 6. MOQ 적용 최종 수량 (실효 안전재고 기준, 실제 재고개수)
         final_qty = math.ceil(eff_safety / moq) * moq
         if final_qty <= 0:
             continue
+        purchase_unit_qty = _purchase_unit_qty(pm or {})
+        order_unit_qty = _order_unit_qty(final_qty, purchase_unit_qty)
 
         candidate = {
             "branch_code": branch_code,
@@ -21475,6 +21593,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             "auto_qty": auto_qty,
             "moq": moq,
             "final_qty": final_qty,
+            "purchase_unit_qty": purchase_unit_qty,
+            "order_unit_qty": order_unit_qty,
             "lead_time_days": lead_time_days,
             "current_qty": current_qty,
             "daily_avg": round((stat or {}).get("avg", 0), 2)
@@ -21496,6 +21616,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
         cand = candidate_map.get(key)
         d["in_order"] = cand is not None
         d["order_qty"] = int((cand or {}).get("final_qty") or 0)
+        d["purchase_unit_qty"] = int((cand or {}).get("purchase_unit_qty") or 1)
+        d["order_unit_qty"] = int((cand or {}).get("order_unit_qty") or 0)
         if cand:
             d["order_status"] = "발주 포함"
         elif d.get("order_excluded"):
@@ -21508,6 +21630,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             d["order_status"] = "미입고 발주 있음"
         elif not _vendor_branch_allowed(d.get("supplier") or "", d.get("item_name") or "", d.get("branch_name") or ""):
             d["order_status"] = "거래처별 지점 제한"
+        elif not _item_branch_allowed(d.get("item_code") or "", d.get("branch_name") or ""):
+            d["order_status"] = "품목별 지점 제한"
         elif d.get("cycle") == "none":
             d["order_status"] = "발주주기 없음"
         elif int(d.get("eff_qty") or 0) <= 0:
@@ -22038,9 +22162,10 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
 
     def render_rows(items):
         if not items:
-            return '<tr><td colspan="6" style="text-align:center;padding:20px;color:#888;">대상 없음</td></tr>'
+            return '<tr><td colspan="7" style="text-align:center;padding:20px;color:#888;">대상 없음</td></tr>'
         rows = ""
         for it in items:
+            order_unit_qty = it.get('order_unit_qty') or it['final_qty']
             rows += f"""
             <tr>
               <td>{it['branch_name']}</td>
@@ -22048,7 +22173,8 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
               <td>{it['item_name']}</td>
               <td style="text-align:right;">{it['safety_qty']}</td>
               <td style="text-align:right;">{it['moq']}</td>
-              <td style="text-align:right;font-weight:bold;">{it['final_qty']}</td>
+              <td style="text-align:right;">{it['final_qty']}</td>
+              <td style="text-align:right;font-weight:bold;">{order_unit_qty}</td>
             </tr>
             """
         return rows
@@ -22105,8 +22231,8 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
       <h2>주간 발주 대상 <span class="count-badge">{len(weekly)}건</span>
         <a href="/master/purchase-order/preview/export?order_type=weekly" style="font-size:12px;background:#1E2761;color:#fff;padding:4px 12px;border-radius:6px;text-decoration:none;margin-left:8px;">엑셀 다운로드</a>
       </h2>
-      <div class="table-scroll-wrap"><table data-colw data-colver="2026-11-20" style="table-layout:fixed;min-width:780px;"><colgroup><col style="width:140px"><col style="width:110px"><col style="width:240px"><col style="width:90px"><col style="width:70px"><col style="width:130px"></colgroup><thead>
-        <tr><th>지점</th><th>품번</th><th>품명</th><th>안전재고</th><th>MOQ</th><th>최종발주수량</th></tr>
+      <div class="table-scroll-wrap"><table data-colw data-colver="2026-12-10" style="table-layout:fixed;min-width:900px;"><colgroup><col style="width:140px"><col style="width:110px"><col style="width:240px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:120px"></colgroup><thead>
+        <tr><th>지점</th><th>품번</th><th>품명</th><th>안전재고</th><th>MOQ</th><th>내부수량</th><th>발주입력수량</th></tr>
       </thead><tbody>
         {render_rows(weekly)}
       </tbody></table></div>
@@ -22114,8 +22240,8 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
       <h2>월간 발주 대상 <span class="count-badge">{len(monthly)}건</span>
         <a href="/master/purchase-order/preview/export?order_type=monthly" style="font-size:12px;background:#1E2761;color:#fff;padding:4px 12px;border-radius:6px;text-decoration:none;margin-left:8px;">엑셀 다운로드</a>
       </h2>
-      <div class="table-scroll-wrap"><table data-colw data-colver="2026-11-20" style="table-layout:fixed;min-width:780px;"><colgroup><col style="width:140px"><col style="width:110px"><col style="width:240px"><col style="width:90px"><col style="width:70px"><col style="width:130px"></colgroup><thead>
-        <tr><th>지점</th><th>품번</th><th>품명</th><th>안전재고</th><th>MOQ</th><th>최종발주수량</th></tr>
+      <div class="table-scroll-wrap"><table data-colw data-colver="2026-12-10" style="table-layout:fixed;min-width:900px;"><colgroup><col style="width:140px"><col style="width:110px"><col style="width:240px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:120px"></colgroup><thead>
+        <tr><th>지점</th><th>품번</th><th>품명</th><th>안전재고</th><th>MOQ</th><th>내부수량</th><th>발주입력수량</th></tr>
       </thead><tbody>
         {render_rows(monthly)}
       </tbody></table></div>
@@ -23166,8 +23292,9 @@ async def purchase_order_settings_guide(
         <li><b>현재고 ≥ 실효 안전재고</b> → 제외 (재고 충분) — 실효 안전재고는 아래 계산식 참고</li>
         <li><b>소모품 체크</b> → 소모품·기타 품목은 체크 시에만 발주 대상. 장례용품(유골함·수의·스톤함·관·요람·기억머문담·시범판매)은 체크 없이도 발주 대상 (모든 지점 공통)</li>
         <li><b>미입고 발주(접수/승인)</b> 존재 → 제외 + 별도 보고</li>
+        <li><b>거래처/품목별 지점 제한</b> → 허용 지점 외에는 제외 (예: 루미 보증서는 양주·화성2호점만)</li>
         <li>통과 시 <b>주/월 분류</b>: 상품별 발주 방식(order_cycle)·월예외 등록·리드타임 ≥35일 → 월발주, 나머지 주발주</li>
-        <li>최종수량 = 실효 안전재고를 <b>MOQ 배수</b>로 올림</li>
+        <li>최종 내부수량 = 실효 안전재고를 <b>MOQ 배수</b>로 올림. 발주서 수량은 유비플러스 입력단위가 묶음인 품목만 입력단위로 환산 (예: 보라실 내부 300개 → 발주서 3)</li>
       </ol>
     </div>
 
@@ -23225,7 +23352,7 @@ async def purchase_order_settings_guide(
         <button class="btn" type="submit">검색</button>
         <a href="/master/purchase-order/settings-guide" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">초기화</a>
       </form>
-      <table data-colkey="guide-main" data-colw data-colver="2026-11-20" style="table-layout:fixed;min-width:1250px;"><colgroup><col style="width:110px"><col style="width:200px"><col style="width:80px"><col style="width:160px"><col style="width:70px"><col style="width:80px"><col style="width:70px"><col style="width:70px"><col style="width:100px"><col style="width:150px"><col style="width:150px"></colgroup>
+      <table data-colkey="guide-main" data-colw data-colver="2026-12-10" style="table-layout:fixed;min-width:1250px;"><colgroup><col style="width:110px"><col style="width:200px"><col style="width:80px"><col style="width:160px"><col style="width:70px"><col style="width:80px"><col style="width:70px"><col style="width:70px"><col style="width:100px"><col style="width:150px"><col style="width:150px"></colgroup>
         <thead><tr>
           <th>품번</th><th>상품명</th><th>지점행</th><th>적용 분류</th>
           <th>소모품(체크 시, 발주)</th><th>전체미발주</th><th>리드타임</th><th>MOQ</th><th>최소안전재고</th>
@@ -32131,6 +32258,11 @@ async def _process_purchase_records_upload(file: UploadFile):
     success, skipped, errors = 0, 0, []
 
     conn = get_conn()
+    unit_rows = conn.execute(
+        "SELECT DISTINCT ON (item_code) item_code, purchase_unit_qty FROM product_master "
+        "WHERE item_code IS NOT NULL AND item_code != '' ORDER BY item_code, id"
+    ).fetchall()
+    unit_map = {r["item_code"]: r for r in unit_rows}
     data_start_row = header_row + 1
 
     for idx, row in enumerate(ws.iter_rows(min_row=data_start_row, values_only=True), start=data_start_row):
@@ -32151,25 +32283,33 @@ async def _process_purchase_records_upload(file: UploadFile):
                 skipped += 1
                 continue
 
+            unit_row = unit_map.get(item_code) or {"item_code": item_code}
+            purchase_unit_qty = _purchase_unit_qty(unit_row)
+            inventory_qty = _purchase_inventory_qty(item_code, quantity, purchase_unit_qty)
+
             conn.execute("""
                 INSERT INTO purchase_records
-                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                 DO UPDATE SET
                     vendor=excluded.vendor,
                     item_name=excluded.item_name,
                     item_code=excluded.item_code,
+                    inventory_qty=excluded.inventory_qty,
+                    purchase_unit_qty=excluded.purchase_unit_qty,
                     unit_price=excluded.unit_price,
                     total_price=excluded.total_price,
                     status=excluded.status,
                     updated_at=excluded.updated_at
                 WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
+                       purchase_records.inventory_qty, purchase_records.purchase_unit_qty,
                        purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
                   IS DISTINCT FROM
                       (excluded.vendor, excluded.item_name, excluded.item_code,
+                       excluded.inventory_qty, excluded.purchase_unit_qty,
                        excluded.unit_price, excluded.total_price, excluded.status)
-            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now, now))
+            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, now, now))
             success += 1
         except Exception as e:
             errors.append(f"행 {idx}: {str(e)[:50]}")
@@ -32441,6 +32581,11 @@ async def _fetch_and_process_purchase_records_csv():
         history_deleted_count = 0
 
         conn = get_conn()
+        unit_rows = conn.execute(
+            "SELECT DISTINCT ON (item_code) item_code, purchase_unit_qty FROM product_master "
+            "WHERE item_code IS NOT NULL AND item_code != '' ORDER BY item_code, id"
+        ).fetchall()
+        unit_map = {r["item_code"]: r for r in unit_rows}
         for idx in range(data_start_row, len(rows_raw)):
             row = rows_raw[idx]
             if not row or not row[0]:
@@ -32462,25 +32607,33 @@ async def _fetch_and_process_purchase_records_csv():
                 if csv_min_dt is None or purchase_datetime < csv_min_dt:
                     csv_min_dt = purchase_datetime
 
+                unit_row = unit_map.get(item_code) or {"item_code": item_code}
+                purchase_unit_qty = _purchase_unit_qty(unit_row)
+                inventory_qty = _purchase_inventory_qty(item_code, quantity, purchase_unit_qty)
+
                 conn.execute("""
                     INSERT INTO purchase_records
-                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                     DO UPDATE SET
                         vendor=excluded.vendor,
                         item_name=excluded.item_name,
                         item_code=excluded.item_code,
+                        inventory_qty=excluded.inventory_qty,
+                        purchase_unit_qty=excluded.purchase_unit_qty,
                         unit_price=excluded.unit_price,
                         total_price=excluded.total_price,
                         status=excluded.status,
                         updated_at=excluded.updated_at
                     WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
+                           purchase_records.inventory_qty, purchase_records.purchase_unit_qty,
                            purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
                       IS DISTINCT FROM
                           (excluded.vendor, excluded.item_name, excluded.item_code,
+                           excluded.inventory_qty, excluded.purchase_unit_qty,
                            excluded.unit_price, excluded.total_price, excluded.status)
-                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, unit_price, total_price, status, now, now))
+                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, now, now))
                 # CSV 확인 시각 기록 — 삭제 감지의 기준 (내용 무관하게 항상 갱신)
                 conn.execute("""
                     UPDATE purchase_records
@@ -34053,12 +34206,15 @@ def _build_purchase_order_excel(candidates: list, order_type: str) -> bytes:
     def build_row(c):
         pinfo = info.get(c["item_code"], {})
         price = num(pinfo.get("purchase_price", 0))
-        qty = num(c["final_qty"])
+        inventory_qty = num(c["final_qty"])
+        qty = num(c.get("order_unit_qty") or inventory_qty)
         tokens = str(c["branch_name"]).split()
         last_token = tokens[-1] if tokens else ""
-        # 기존 양식: 구분=접수 / 담당자="포포즈 "+지점명 마지막 단어 / 과세설정·공급가액·부가세·메모는 공란
+        memo = f"내부 재고수량 {inventory_qty}개" if qty != inventory_qty else None
+        # 기존 양식: 구분=접수 / 담당자="포포즈 "+지점명 마지막 단어 / 과세설정·공급가액·부가세는 공란
+        # 수량은 유비플러스 발주 입력단위(묶음 품목은 환산된 단위 수량)로 출력한다.
         return [c["branch_name"], "접수", c["item_name"], pinfo.get("supplier", ""), buy_date, buy_time,
-                "포포즈 " + last_token, None, price, qty, None, None, price * qty, None]
+                "포포즈 " + last_token, None, price, qty, None, None, price * qty, memo]
 
     head_font = Font(name="맑은 고딕", size=10, bold=True, color="FF0000")
     head_fill = PatternFill(start_color="156082", end_color="156082", fill_type="solid")
@@ -34264,16 +34420,18 @@ def _compare_po_with_legacy(legacy: dict, system_same: list, system_other: list,
     def add_pair(L, it, loosely):
         used.add(id(it))
         sys_name = _po_norm_strict(it["item_name"])
+        system_order_qty = it.get("order_unit_qty") or it["final_qty"]
         row = {
             "branch_name": L["branch_name"],
             "item_name": L["item_name"],
             "legacy_qty": L["qty"],
-            "system_qty": it["final_qty"],
+            "system_qty": system_order_qty,
+            "system_inventory_qty": it["final_qty"],
             "system_safety": it.get("safety_qty"),
             "system_moq": it.get("moq"),
             "name_note": sys_name if (loosely and sys_name != L["item_name"]) else "",
         }
-        if abs(float(L["qty"]) - float(it["final_qty"])) < 1e-9:
+        if abs(float(L["qty"]) - float(system_order_qty)) < 1e-9:
             matched.append(row)
         else:
             qty_diff.append(row)
@@ -34424,14 +34582,18 @@ def _po_verify_build_export_rows(cmp_res: dict, other_label: str, ctx_all: dict)
     for r in cmp_res["qty_diff"]:
         rows.append([r["branch_name"], r["item_name"], r["system_qty"], r["legacy_qty"],
                      r["system_qty"] - r["legacy_qty"], "수량 불일치" + note_of(r),
-                     "시스템 안전재고 " + str(r["system_safety"]) + " / MOQ " + str(r["system_moq"]) + " 기준"])
+                     "시스템 안전재고 " + str(r["system_safety"]) + " / MOQ " + str(r["system_moq"]) + " 기준"
+                     + (" / 내부 재고수량 " + str(r.get("system_inventory_qty")) + "개"
+                        if r.get("system_inventory_qty") != r.get("system_qty") else "")])
     for r in cmp_res["legacy_only"]:
         verdict, reason = _po_verify_legacy_only_info(r, other_label, ctx_all)
         rows.append([r["branch_name"], r["item_name"], 0, r["legacy_qty"], 0 - r["legacy_qty"], verdict, reason])
     for it in cmp_res["system_only"]:
-        rows.append([str(it["branch_name"]), str(it["item_name"]), it["final_qty"], 0, it["final_qty"],
+        sys_order_qty = it.get("order_unit_qty") or it["final_qty"]
+        rows.append([str(it["branch_name"]), str(it["item_name"]), sys_order_qty, 0, sys_order_qty,
                      "기존 양식에 없음 (시스템만 산출)",
-                     "시스템 안전재고 " + str(it.get("safety_qty")) + " / MOQ " + str(it.get("moq")) + " 기준"])
+                     "시스템 안전재고 " + str(it.get("safety_qty")) + " / MOQ " + str(it.get("moq")) + " 기준"
+                     + (" / 내부 재고수량 " + str(it.get("final_qty")) + "개" if sys_order_qty != it.get("final_qty") else "")])
     rows.sort(key=lambda x: (x[0], x[1]))
     return rows
 
