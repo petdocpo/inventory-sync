@@ -10067,6 +10067,24 @@ def _sc_missing_branches(date_str: str) -> list:
 
 
 STOCK_CLOSING_MAIL_TO = "hs.yu@petdoc.co.kr"
+EOD_ALERT_TEST_EMAIL_TO = os.environ.get("EOD_ALERT_TEST_EMAIL_TO") or STOCK_CLOSING_MAIL_TO
+
+
+def _send_eod_alert_email(result: dict, test_mode: bool = False) -> tuple:
+    mail_to = EOD_ALERT_TEST_EMAIL_TO if test_mode else (os.environ.get("EOD_ALERT_EMAIL_TO") or STOCK_CLOSING_MAIL_TO)
+    mail_lines = [
+        f"{it['branch_name']} | {it['item_name']} | 현재 {it['stock']} | 필요 {it['need']} | 제안 {it['suggest_qty']}"
+        for it in result["items"][:50]
+    ]
+    test_notice = "[테스트 모드] 실제 지점 채널에는 발송되지 않습니다.\n" if test_mode else ""
+    mail_body = (
+        test_notice
+        + f"긴급발주 검토 알림 — 기준일 {result['today']} / 도착 예정 {result['arrival']} (D-{result['days_left']}일)\n"
+        + f"대상 {len(result['items'])}건\n\n" + "\n".join(mail_lines)
+        + (f"\n...외 {len(result['items']) - 50}건" if len(result["items"]) > 50 else "")
+    )
+    subject_prefix = "🧪[테스트] " if test_mode else ""
+    return send_email(mail_to, subject_prefix + f"🚨 긴급발주 검토 알림 ({result['today']})", mail_body)
 
 
 def _sc_mismatch_branches(date_str: str) -> list:
@@ -18391,9 +18409,17 @@ async def master_test_eod_alert(request: Request, session_token: str = Cookie(de
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
-    target_branch_code = data.get("branch_code", "").strip()
-    if not target_branch_code:
+    requested_branch_code = data.get("branch_code", "").strip()
+    if not requested_branch_code:
         return JSONResponse(status_code=400, content={"detail": "테스트 대상 채널 코드가 필요합니다."})
+
+    conn = get_conn()
+    test_row = conn.execute(
+        "SELECT value FROM system_settings WHERE key='eod_alert_test_enabled'"
+    ).fetchone()
+    conn.close()
+    test_mode_forced = bool(test_row and test_row["value"] == "true")
+    target_branch_code = STOCK_CLOSING_TEST_BRANCH_CODE if test_mode_forced else requested_branch_code
 
     result = _eod_alert_candidates()
     by_branch: Dict[str, list] = {}
@@ -18416,11 +18442,17 @@ async def master_test_eod_alert(request: Request, session_token: str = Cookie(de
         send_teams_notification(target_branch_code, title, body, sent_by=f"test_by_{user['login_id']}")
         sent_count += 1
 
+    mail_ok, mail_err = _send_eod_alert_email(result, test_mode=True)
+
     return JSONResponse(content={
         "success": True,
         "item_count": len(result["items"]),
         "branch_count": sent_count,
         "arrival": result["arrival"],
+        "channel": target_branch_code,
+        "forced_test_channel": test_mode_forced,
+        "email_sent": mail_ok,
+        "email_detail": mail_err,
     })
 
 
@@ -18592,12 +18624,15 @@ async def cron_send_eod_alert(authorization: str = Header(default="")):
                 f"기준일 {result['today']} / 도착 예정 {result['arrival']} (D-{result['days_left']}일)\n\n"
                 + "\n".join(lines[:200])
             )
-            send_teams_notification(
+            teams_ok, teams_detail = send_teams_notification(
                 STOCK_CLOSING_TEST_BRANCH_CODE, "🧪[테스트] 🚨 긴급발주 검토 알림", body,
                 sent_by="system_cron_eod_alert_test"
             )
+            mail_ok, mail_err = _send_eod_alert_email(result, test_mode=True)
             return JSONResponse(content={
                 "item_count": len(result["items"]), "sent_count": 1, "test_mode": True,
+                "teams_sent": teams_ok, "teams_detail": teams_detail,
+                "email_sent": mail_ok, "email_detail": mail_err,
             })
 
         by_branch: Dict[str, list] = {}
@@ -18634,18 +18669,7 @@ async def cron_send_eod_alert(authorization: str = Header(default="")):
 
         # SMTP 이메일 요약 발송 — 수신: EOD_ALERT_EMAIL_TO env, 미설정 시 STOCK_CLOSING_MAIL_TO
         # (GMAIL_SENDER_ADDRESS/GMAIL_APP_PASSWORD 미설정 시 send_email이 False 반환 — 발송 실패해도 크론은 정상)
-        mail_to = os.environ.get("EOD_ALERT_EMAIL_TO") or STOCK_CLOSING_MAIL_TO
-        mail_lines = [
-            f"{it['branch_name']} | {it['item_name']} | 현재 {it['stock']} | 필요 {it['need']} | 제안 {it['suggest_qty']}"
-            for it in result["items"][:50]
-        ]
-        mail_body = (
-            f"긴급발주 검토 알림 — 기준일 {result['today']} / 도착 예정 {result['arrival']} (D-{result['days_left']}일)\n"
-            f"대상 {len(result['items'])}건\n\n" + "\n".join(mail_lines)
-            + (f"\n...외 {len(result['items']) - 50}건" if len(result["items"]) > 50 else "")
-        )
-        mail_ok, mail_err = send_email(
-            mail_to, f"🚨 긴급발주 검토 알림 ({result['today']})", mail_body)
+        mail_ok, mail_err = _send_eod_alert_email(result, test_mode=False)
 
         return JSONResponse(content={
             "item_count": len(result["items"]),
@@ -18990,14 +19014,14 @@ async def master_notification_settings_page(session_token: str = Cookie(default=
     conn.close()
     eod_test_on = (eod_test_row["value"] == "true") if eod_test_row else False
     eod_rows += _ns_form_row(
-        "테스트 모드", f"켜면 매일 발송이 지점 채널 대신 테스트 채널({STOCK_CLOSING_TEST_BRANCH_CODE})로 갑니다",
+        "테스트 모드", f"켜면 매일 발송이 지점 채널 대신 테스트 채널({STOCK_CLOSING_TEST_BRANCH_CODE})과 테스트 메일로만 갑니다",
         eod_test_on, "/master/toggle-eod-alert-test"
     )
     eod_rows += f"""
     <div style="display:flex;justify-content:space-between;align-items:center;padding:9px 0;gap:8px;">
       <div style="min-width:0;">
         <div style="font-size:13px;font-weight:600;">지금 테스트 발송</div>
-        <div style="font-size:11px;color:#888;">현재 계산 결과를 테스트 채널({STOCK_CLOSING_TEST_BRANCH_CODE})로 즉시 발송 (지점 채널 무관)</div>
+        <div style="font-size:11px;color:#888;">현재 계산 결과를 테스트 채널({STOCK_CLOSING_TEST_BRANCH_CODE})과 테스트 메일로 즉시 발송 (지점 채널 무관)</div>
       </div>
       <button type="button" class="btn" id="nsEodTestBtn" style="font-size:12px;padding:6px 14px;background:#F97316;flex-shrink:0;" onclick="nsTestEodAlert(this)">발송</button>
     </div>"""
