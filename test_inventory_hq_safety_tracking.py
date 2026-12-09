@@ -21,6 +21,8 @@ class InventoryHqSafetyTrackingTest(unittest.TestCase):
     def test_safety_snapshot_schema_and_cron_exist(self):
         self.assertIn("CREATE TABLE IF NOT EXISTS safety_stock_daily_snapshot", self.src)
         self.assertIn("UNIQUE(snapshot_date, branch_name, item_code, item_name)", self.src)
+        self.assertIn("in_order INTEGER DEFAULT 0", self.src)
+        self.assertIn("quantity_reason TEXT", self.src)
         self.assertIn('/api/cron/snapshot-safety-stock', self.src)
         self.assertIn('("snapshot-safety-stock", "안전재고 자동/수동 스냅샷"', self.src)
 
@@ -28,6 +30,9 @@ class InventoryHqSafetyTrackingTest(unittest.TestCase):
         self.assertIn('/master/purchase-order/safety-stock/tracking', self.src)
         self.assertIn("안전재고 자동/수동 추적", self.src)
         self.assertIn("오늘 스냅샷 저장", self.src)
+        self.assertIn("이번 달 백필", self.src)
+        self.assertIn("발주수량", self.src)
+        self.assertIn("if final_qty <= 0:", self.src)
 
 
 if __name__ == "__main__":
