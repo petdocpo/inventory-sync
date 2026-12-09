@@ -2514,28 +2514,35 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
 
     if USE_POSTGRES:
-        conn.execute("""
-            CREATE OR REPLACE FUNCTION enforce_excluded_inventory_zero() RETURNS trigger AS $$
-            BEGIN
-                IF NEW.branch_code IN ('본사') THEN
-                    NEW.quantity := 0;
-                END IF;
-                RETURN NEW;
-            END;
-            $$ LANGUAGE plpgsql
-        """)
-        conn.execute("DROP TRIGGER IF EXISTS trg_inventory_excluded_zero ON inventory")
-        conn.execute("""
-            CREATE TRIGGER trg_inventory_excluded_zero
-            BEFORE INSERT OR UPDATE ON inventory
-            FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
-        """)
-        conn.execute("DROP TRIGGER IF EXISTS trg_raw_inventory_excluded_zero ON raw_inventory")
-        conn.execute("""
-            CREATE TRIGGER trg_raw_inventory_excluded_zero
-            BEFORE INSERT OR UPDATE ON raw_inventory
-            FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
-        """)
+        try:
+            conn.execute("""
+                CREATE OR REPLACE FUNCTION enforce_excluded_inventory_zero() RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.branch_code IN ('본사') THEN
+                        NEW.quantity := 0;
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql
+            """)
+            conn.execute("DROP TRIGGER IF EXISTS trg_inventory_excluded_zero ON inventory")
+            conn.execute("""
+                CREATE TRIGGER trg_inventory_excluded_zero
+                BEFORE INSERT OR UPDATE ON inventory
+                FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
+            """)
+            conn.execute("DROP TRIGGER IF EXISTS trg_raw_inventory_excluded_zero ON raw_inventory")
+            conn.execute("""
+                CREATE TRIGGER trg_raw_inventory_excluded_zero
+                BEFORE INSERT OR UPDATE ON raw_inventory
+                FOR EACH ROW EXECUTE FUNCTION enforce_excluded_inventory_zero()
+            """)
+        except Exception as e:
+            print(f"본사 재고 트리거 마이그레이션 건너뜀(이미 적용 중일 수 있음): {str(e)[:200]}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     # 외부 연동 실패 시 PC fallback 수집기가 올리는 CSV 페이로드 — sync 크론이 다음 실행 때 S3 대신 소비
     conn.execute(f"""
