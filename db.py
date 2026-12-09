@@ -49,6 +49,9 @@ class ConnWrapper:
     def commit(self):
         self.raw.commit()
 
+    def rollback(self):
+        self.raw.rollback()
+
     def close(self):
         if USE_POSTGRES and self._cursor:
             self._cursor.close()
