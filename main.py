@@ -27839,6 +27839,31 @@ async def _sync_sales_records(target_date: str = "") -> dict:
     return result
 
 
+def _cleanup_sales_retention(result: dict) -> None:
+    """sales_records/sales_excluded_summary의 365일 초과 원본을 정리한다."""
+    from datetime import timedelta
+    try:
+        cutoff = (_kst_now() - timedelta(days=SALES_RETENTION_DAYS)).strftime("%Y-%m-%d")
+        conn = get_conn()
+        try:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM sales_records WHERE sale_date < ?", (cutoff,)
+            ).fetchone()
+            old_cnt = int(cnt_row["c"]) if cnt_row else 0
+            if old_cnt > 0:
+                conn.execute("DELETE FROM sales_records WHERE sale_date < ?", (cutoff,))
+            conn.execute("DELETE FROM sales_excluded_summary WHERE sale_date < ?", (cutoff,))
+            conn.commit()
+        finally:
+            conn.close()
+        result["retention_cutoff"] = cutoff
+        result["deleted_old"] = old_cnt
+    except Exception as e:
+        err_msg = str(e)[:500]
+        result["retention_error"] = err_msg
+        report_cron_failure("cleanup-sales-records", err_msg)
+
+
 def _sales_rolling_dates(end8: str, days: int = SALES_ROLLING_DAYS):
     """rolling 윈도우 날짜 목록을 (YYYYMMDD, YYYY-MM-DD) 오름차순으로 반환."""
     from datetime import timedelta
@@ -27924,6 +27949,7 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
                 "outside_window_rows": outside,
             })
             _sales_rolling_set_status("pc-local", start_iso, end_iso, int(result.get("inserted") or 0))
+            _cleanup_sales_retention(result)
             return result
         except Exception as e:
             err_msg = str(e)[:500]
@@ -27989,6 +28015,7 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
             "sync-sales-latest",
             f"{start_iso}~{end_iso} rolling 판매 수신 실패 — PC 페이로드와 S3 백업 파일이 모두 없습니다."
         )
+    _cleanup_sales_retention(result)
     return result
 
 
@@ -34465,7 +34492,7 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
                                file: UploadFile = File(None)):
     """PC fallback 수집기가 올린 CSV를 저장 — 다음 sync 크론 실행 때 S3 대신 소비된다.
     - job: sync-raw-inventory | sync-purchase-records | sync-sales-records | sync-payment-records
-    - target: sales=YYYYMMDD, payment=YYYYMMDD:슬롯(21|22|24), raw/purchase는 생략(latest)
+    - target: sales=YYYYMMDD 또는 rolling14:YYYYMMDD, payment=YYYYMMDD:슬롯(21|22|24|L), raw/purchase는 생략(latest)
     - body: multipart file=... 또는 text/csv raw body"""
     import re as _re
     auth_header = request.headers.get("authorization", "")
