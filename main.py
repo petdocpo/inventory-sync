@@ -1066,6 +1066,31 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         "results": results
     })
 
+
+@app.get("/api/cron/backfill-payment-snapshots")
+async def cron_backfill_payment_snapshots(authorization: str = Header(default=""), limit: int = 500):
+    """기존 payment_records 이력을 final 결제 스냅샷/현금 이동 원장으로 반복 실행 가능하게 백필한다."""
+    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
+    if authorization != expected:
+        return JSONResponse(status_code=401, content={"detail": "인증 실패"})
+    conn = get_conn()
+    try:
+        result = _payment_backfill_snapshots(conn, max_items=limit)
+        return JSONResponse(content={"status": "ok", **result})
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        report_cron_failure("backfill-payment-snapshots", str(exc)[:300])
+        return JSONResponse(status_code=500, content={"status": "error", "detail": str(exc)[:300]})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def send_push_notification(branch_code: str, title: str, body: str, event_type: str, url: str = "/"):
     """특정 지점의 등록된 기기 중, 해당 알림 종류를 켜놓은 기기에만 웹 푸시 발송 + notification_events 기록."""
     from pywebpush import webpush, WebPushException
@@ -2843,6 +2868,43 @@ def init_db():
             last_updated TEXT,
             action TEXT,
             detail TEXT
+        )
+    """)
+
+    # 결제 마감 기준 스냅샷 — payment_records 원본이 짧게 보관돼도
+    # 마감 비교/현금시재 계산에 필요한 일자별 결제 상태를 길게 보관한다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS payment_day_snapshots (
+            {pk},
+            branch_key TEXT NOT NULL,
+            branch_name TEXT,
+            pay_date TEXT NOT NULL,
+            snapshot_kind TEXT NOT NULL,
+            source_slot TEXT,
+            payload_json TEXT NOT NULL DEFAULT '[]',
+            row_count INTEGER DEFAULT 0,
+            total_amount INTEGER DEFAULT 0,
+            created_at TEXT,
+            version INTEGER DEFAULT 1,
+            UNIQUE(branch_key, pay_date, snapshot_kind, version)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_payment_day_snapshots_date
+        ON payment_day_snapshots (pay_date, branch_key, snapshot_kind, version)
+    """)
+
+    # 현금매출만 따로 보관하는 장기 원장 — 결제 원본 보관기간과 무관하게 시재 이월에 사용한다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS cash_daily_movements (
+            {pk},
+            branch_key TEXT NOT NULL,
+            pay_date TEXT NOT NULL,
+            cash_sale_cnt INTEGER DEFAULT 0,
+            cash_sale_amt INTEGER DEFAULT 0,
+            source_slot TEXT,
+            updated_at TEXT,
+            UNIQUE(branch_key, pay_date)
         )
     """)
 
@@ -28810,6 +28872,14 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
 
         now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
         _save_payment_rows(rows, target_iso, slot, now_iso)
+        if slot == "24":
+            try:
+                snap_conn = get_conn()
+                result["final_snapshots"] = _payment_create_final_snapshots(snap_conn, target_iso, respect_start=True)
+                snap_conn.commit()
+                snap_conn.close()
+            except Exception as snap_exc:
+                result["final_snapshot_error"] = str(snap_exc)[:200]
 
         max_pay = max(r[1] for r in rows)
         prev = _payment_prev_success(target_iso, slot)
@@ -29240,6 +29310,240 @@ def _closing_norm(name) -> str:
     return (name or "").replace(" ", "")
 
 
+# ── 결제 일자 스냅샷 공통 ─────────────────────────────
+
+def _payment_slot_rank(slot) -> tuple:
+    """대표 결제 슬롯 우선순위: 수동 M > 최신 L > 24 > 22 > 21."""
+    s = str(slot or "")
+    fixed = {"M": 50, "L": 40, "24": 30, "22": 20, "21": 10}
+    return (fixed.get(s, 0), s)
+
+
+def _payment_row_net(row: dict) -> int:
+    amt = int(row.get("approve_amount") or 0)
+    return -amt if str(row.get("pay_status") or "") == "취소" else amt
+
+
+def _payment_rows_totals(rows: list) -> tuple:
+    cnt = sum(-1 if str(r.get("pay_status") or "") == "취소" else 1 for r in rows or [])
+    amt = sum(_payment_row_net(r) for r in rows or [])
+    return cnt, amt
+
+
+def _payment_rows_from_payload(payload) -> list:
+    import json
+    try:
+        rows = json.loads(payload or "[]")
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def _payment_live_rows(conn, pay_date: str, branch_key: str = "", slot: str = "") -> tuple:
+    """payment_records에서 지점/날짜의 대표 슬롯 원시행을 읽는다. 반환: (slot, rows)."""
+    params = [pay_date]
+    branch_sql = ""
+    if branch_key:
+        branch_sql = " AND REPLACE(branch_name, ' ', '')=?"
+        params.append(branch_key)
+    slot_rows = conn.execute(
+        "SELECT snapshot_slot, COUNT(*) AS c FROM payment_records WHERE pay_date=?" + branch_sql +
+        " GROUP BY snapshot_slot", tuple(params)).fetchall()
+    slots = [str(r["snapshot_slot"] or "") for r in slot_rows]
+    if not slots:
+        return "", []
+    use_slot = slot if slot in slots else sorted(slots, key=_payment_slot_rank, reverse=True)[0]
+    params = [pay_date, use_slot]
+    branch_sql = ""
+    if branch_key:
+        branch_sql = " AND REPLACE(branch_name, ' ', '')=?"
+        params.append(branch_key)
+    rows = conn.execute(
+        "SELECT pay_datetime, branch_name, customer_name, pay_type, approve_amount, "
+        "card_company, approval_no, card_no_masked, pay_status, receipt_no "
+        "FROM payment_records WHERE pay_date=? AND snapshot_slot=?" + branch_sql +
+        " ORDER BY branch_name, pay_datetime, receipt_no, approval_no, id",
+        tuple(params)).fetchall()
+    return use_slot, [{k: r[k] for k in r.keys()} for r in rows]
+
+
+def _payment_upsert_cash_movement(conn, branch_key: str, pay_date: str, rows: list,
+                                  source_slot: str, now_iso: str) -> None:
+    cash_rows = [r for r in rows or [] if str(r.get("pay_type") or "") == "현금"]
+    cnt, amt = _payment_rows_totals(cash_rows)
+    conn.execute(
+        "INSERT INTO cash_daily_movements (branch_key, pay_date, cash_sale_cnt, cash_sale_amt, source_slot, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(branch_key, pay_date) DO UPDATE SET "
+        "cash_sale_cnt=excluded.cash_sale_cnt, cash_sale_amt=excluded.cash_sale_amt, "
+        "source_slot=excluded.source_slot, updated_at=excluded.updated_at",
+        (branch_key, pay_date, cnt, amt, source_slot or "", now_iso)
+    )
+
+
+def _payment_insert_snapshot(conn, branch_key: str, branch_name: str, pay_date: str,
+                             kind: str, source_slot: str, rows: list, now_iso: str,
+                             version: int = 1) -> bool:
+    import json
+    _, total_amt = _payment_rows_totals(rows)
+    conn.execute(
+        "INSERT INTO payment_day_snapshots "
+        "(branch_key, branch_name, pay_date, snapshot_kind, source_slot, payload_json, row_count, total_amount, created_at, version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (branch_key, branch_name or branch_key, pay_date, kind, source_slot or "",
+         json.dumps(rows or [], ensure_ascii=False, separators=(",", ":")),
+         len(rows or []), total_amt, now_iso, int(version or 1))
+    )
+    _payment_upsert_cash_movement(conn, branch_key, pay_date, rows, source_slot, now_iso)
+    return True
+
+
+def _payment_snapshot_row(conn, pay_date: str, branch_key: str, kind: str = ""):
+    """지점/날짜의 최신 스냅샷. kind가 없으면 start를 final보다 우선한다."""
+    if kind:
+        return conn.execute(
+            "SELECT * FROM payment_day_snapshots WHERE pay_date=? AND branch_key=? AND snapshot_kind=? "
+            "ORDER BY version DESC LIMIT 1", (pay_date, branch_key, kind)).fetchone()
+    rows = conn.execute(
+        "SELECT * FROM payment_day_snapshots WHERE pay_date=? AND branch_key=? "
+        "ORDER BY CASE WHEN snapshot_kind='start' THEN 0 ELSE 1 END, version DESC",
+        (pay_date, branch_key)).fetchall()
+    return rows[0] if rows else None
+
+
+def _payment_capture_start_snapshot(conn, pay_date: str, branch_key: str, branch_name: str = "") -> bool:
+    """마감 입력/진입 시점의 기준 스냅샷을 한 번만 만든다. 이미 있으면 절대 덮어쓰지 않는다."""
+    if not branch_key:
+        return False
+    if _payment_snapshot_row(conn, pay_date, branch_key, "start"):
+        return False
+    slot, rows = _payment_live_rows(conn, pay_date, branch_key)
+    if not rows:
+        any_row = conn.execute("SELECT 1 AS x FROM payment_records WHERE pay_date=? LIMIT 1", (pay_date,)).fetchone()
+        if not any_row:
+            return False
+    now_iso = datetime.now().isoformat()
+    return _payment_insert_snapshot(conn, branch_key, branch_name, pay_date, "start", slot, rows, now_iso, 1)
+
+
+def _payment_create_final_snapshots(conn, pay_date: str, respect_start: bool = True) -> dict:
+    """미시작 지점의 24시 기준 final 스냅샷 생성. 이미 있으면 건너뛴다."""
+    out = {"created": 0, "skipped_start": 0, "existing": 0}
+    branches = conn.execute(
+        "SELECT branch_name FROM payment_records WHERE pay_date=? GROUP BY branch_name",
+        (pay_date,)).fetchall()
+    now_iso = datetime.now().isoformat()
+    for br in branches:
+        name = br["branch_name"] or ""
+        key = _closing_norm(name)
+        if not key:
+            continue
+        if _payment_snapshot_row(conn, pay_date, key, "final"):
+            out["existing"] += 1
+            continue
+        if respect_start and _payment_snapshot_row(conn, pay_date, key, "start"):
+            out["skipped_start"] += 1
+            continue
+        slot, rows = _payment_live_rows(conn, pay_date, key)
+        _payment_insert_snapshot(conn, key, name, pay_date, "final", slot, rows, now_iso, 1)
+        out["created"] += 1
+    return out
+
+
+def _payment_rows_for_branch_date(conn, pay_date: str, branch_key: str, fallback_slot: str = "") -> tuple:
+    """마감용 결제행을 스냅샷 우선으로 읽는다. 반환: (rows, meta)."""
+    try:
+        snap = _payment_snapshot_row(conn, pay_date, branch_key)
+    except Exception:
+        snap = None
+    if snap:
+        return _payment_rows_from_payload(snap["payload_json"]), {
+            "slot": snap["source_slot"] or "", "source": "snapshot", "kind": snap["snapshot_kind"] or "",
+            "created_at": snap["created_at"] or "", "version": int(snap["version"] or 1),
+        }
+    slot, rows = _payment_live_rows(conn, pay_date, branch_key, fallback_slot)
+    return rows, {"slot": slot, "source": "live", "kind": "", "created_at": "", "version": 0}
+
+
+def _payment_rows_for_date(conn, pay_date: str) -> tuple:
+    """날짜 전체 지점의 결제행을 지점별 스냅샷 우선으로 합친다. 반환: (rows, meta)."""
+    rows_by_branch = {}
+    meta_by_branch = {}
+    try:
+        snaps = conn.execute(
+            "SELECT * FROM payment_day_snapshots WHERE pay_date=? "
+            "ORDER BY branch_key, CASE WHEN snapshot_kind='start' THEN 0 ELSE 1 END, version DESC",
+            (pay_date,)).fetchall()
+    except Exception:
+        snaps = []
+    for s in snaps:
+        key = str(s["branch_key"] or "")
+        if not key or key in rows_by_branch:
+            continue
+        rows_by_branch[key] = _payment_rows_from_payload(s["payload_json"])
+        meta_by_branch[key] = {"slot": s["source_slot"] or "", "source": "snapshot",
+                               "kind": s["snapshot_kind"] or "", "created_at": s["created_at"] or "",
+                               "version": int(s["version"] or 1)}
+    branch_rows = conn.execute(
+        "SELECT DISTINCT branch_name FROM payment_records WHERE pay_date=?", (pay_date,)).fetchall()
+    for br in branch_rows:
+        key = _closing_norm(br["branch_name"])
+        if key in rows_by_branch:
+            continue
+        slot, live_rows = _payment_live_rows(conn, pay_date, key)
+        rows_by_branch[key] = live_rows
+        meta_by_branch[key] = {"slot": slot, "source": "live", "kind": "", "created_at": "", "version": 0}
+    all_rows = []
+    for key in sorted(rows_by_branch):
+        all_rows.extend(rows_by_branch[key])
+    slots = sorted({m.get("slot") or "" for m in meta_by_branch.values() if m.get("slot")}, key=_payment_slot_rank, reverse=True)
+    snap_count = sum(1 for m in meta_by_branch.values() if m.get("source") == "snapshot")
+    meta = {"slot": slots[0] if slots else "", "slots": slots, "snapshot_count": snap_count,
+            "branch_count": len(rows_by_branch), "branches": meta_by_branch,
+            "source": "snapshot" if snap_count == len(rows_by_branch) and rows_by_branch else ("mixed" if snap_count else "live")}
+    return all_rows, meta
+
+
+def _payment_available_dates(conn, limit: int = 100) -> list:
+    rows = conn.execute(
+        "SELECT pay_date FROM payment_records UNION SELECT pay_date FROM payment_day_snapshots "
+        "ORDER BY pay_date DESC LIMIT ?", (int(limit),)).fetchall()
+    return [str(r["pay_date"]) for r in rows]
+
+
+def _payment_available_branch_names(conn) -> dict:
+    rows = conn.execute(
+        "SELECT branch_name FROM payment_records UNION SELECT branch_name FROM payment_day_snapshots"
+    ).fetchall()
+    return {_closing_norm(r["branch_name"]): r["branch_name"] for r in rows if r["branch_name"]}
+
+
+def _payment_backfill_snapshots(conn, max_items: int = 500) -> dict:
+    """기존 payment_records 이력을 final 스냅샷/현금 이동 원장으로 옮긴다. 반복 실행 가능."""
+    from datetime import datetime as _dt, timedelta as _td
+    kst_today = (datetime.now(_tz(_td(hours=9))).date() if False else None)
+    # 서버 시간대와 무관하게 KST 날짜를 사용한다.
+    today = (datetime.utcnow() + _td(hours=9)).strftime("%Y-%m-%d")
+    groups = conn.execute(
+        "SELECT pay_date, branch_name FROM payment_records WHERE pay_date<? "
+        "GROUP BY pay_date, branch_name ORDER BY pay_date, branch_name",
+        (today,)).fetchall()
+    out = {"scanned": len(groups), "created": 0, "existing": 0}
+    now_iso = datetime.now().isoformat()
+    for g in groups[:max(0, int(max_items or 500))]:
+        key = _closing_norm(g["branch_name"])
+        if not key:
+            continue
+        if _payment_snapshot_row(conn, pay_date=str(g["pay_date"]), branch_key=key, kind="final"):
+            out["existing"] += 1
+            continue
+        slot, rows = _payment_live_rows(conn, str(g["pay_date"]), key)
+        _payment_insert_snapshot(conn, key, g["branch_name"] or key, str(g["pay_date"]), "final", slot, rows, now_iso, 1)
+        out["created"] += 1
+    conn.commit()
+    return out
+
+
 def _closing_group(card: str) -> str:
     """결제내역/영수증의 분류명을 비교용 묶음으로 변환"""
     if card in CLOSING_CASH_MEMBERS:
@@ -29322,45 +29626,40 @@ def _closing_resolve_branch(conn, user, is_all: bool, branch_raw: str):
 
 
 def _closing_load_all(conn, pay_date: str) -> dict:
-    """해당 일자의 가장 늦은 슬롯 결제내역(지점별·묶음별 순건수/순금액)과 지점별 영수증 입력 값을 읽는다.
-    반환: {"slot", "received_at", "received_rows",
-           "pay": {branch_key: {"name", "groups": {묶음: (순건수, 순금액)}, "cancel": [건수, 금액]}},
-           "receipts": {branch_key: {"id", "name", "method", "lines", "groups"}}}
-    """
-    out = {"slot": "", "received_at": "", "received_rows": 0, "pay": {}, "receipts": {}}
-    meta = conn.execute(
-        "SELECT MAX(snapshot_slot) AS slot FROM payment_records WHERE pay_date=?", (pay_date,)
-    ).fetchone()
-    slot = (meta["slot"] if meta else None) or ""
-    if slot:
-        out["slot"] = slot
+    """해당 일자의 지점별 결제내역(스냅샷 우선)과 영수증 입력 값을 읽는다."""
+    out = {"slot": "", "received_at": "", "received_rows": 0, "payment_meta": {}, "pay": {}, "receipts": {}}
+    pay_rows, pay_meta = _payment_rows_for_date(conn, pay_date)
+    out["slot"] = pay_meta.get("slot") or ""
+    out["payment_meta"] = pay_meta
+    out["received_rows"] = len(pay_rows)
+    try:
         info = conn.execute(
-            "SELECT MAX(created_at) AS received_at, COUNT(*) AS rows_cnt FROM payment_records "
-            "WHERE pay_date=? AND snapshot_slot=?", (pay_date, slot)
+            "SELECT MAX(created_at) AS received_at FROM payment_records WHERE pay_date=?", (pay_date,)
         ).fetchone()
         out["received_at"] = (info["received_at"] if info else None) or ""
-        out["received_rows"] = int(info["rows_cnt"] or 0) if info else 0
+        snap_info = conn.execute(
+            "SELECT MAX(created_at) AS snap_at FROM payment_day_snapshots WHERE pay_date=?", (pay_date,)
+        ).fetchone()
+        if snap_info and snap_info["snap_at"]:
+            out["received_at"] = str(snap_info["snap_at"])
+    except Exception:
+        pass
 
-        ex_sql, ex_params = _closing_excluded_sql()
-        cnt_expr = "CASE WHEN pay_status='취소' THEN -1 ELSE 1 END"
-        amt_expr = "CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END"
-        rows = conn.execute(
-            "SELECT branch_name, card_company, "
-            "SUM(" + cnt_expr + ") AS net_cnt, SUM(" + amt_expr + ") AS net_amt, "
-            "SUM(CASE WHEN pay_status='취소' THEN 1 ELSE 0 END) AS cancel_cnt, "
-            "SUM(CASE WHEN pay_status='취소' THEN approve_amount ELSE 0 END) AS cancel_amt "
-            "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND " + ex_sql +
-            " GROUP BY branch_name, card_company",
-            tuple([pay_date, slot] + ex_params)
-        ).fetchall()
-        for r in rows:
-            key = _closing_norm(r["branch_name"])
-            b = out["pay"].setdefault(key, {"name": r["branch_name"], "groups": {}, "cancel": [0, 0]})
-            g = _closing_group(r["card_company"])
-            c0, a0 = b["groups"].get(g, (0, 0))
-            b["groups"][g] = (c0 + int(r["net_cnt"] or 0), a0 + int(r["net_amt"] or 0))
-            b["cancel"][0] += int(r["cancel_cnt"] or 0)
-            b["cancel"][1] += int(r["cancel_amt"] or 0)
+    excluded = set(CLOSING_EXCLUDED_BRANCHES)
+    for r in pay_rows:
+        key = _closing_norm(r.get("branch_name"))
+        if not key or key in excluded:
+            continue
+        b = out["pay"].setdefault(key, {"name": r.get("branch_name") or key, "groups": {}, "cancel": [0, 0]})
+        g = _closing_group(r.get("card_company"))
+        amt = int(r.get("approve_amount") or 0)
+        is_cancel = str(r.get("pay_status") or "") == "취소"
+        nc, na = (-1, -amt) if is_cancel else (1, amt)
+        c0, a0 = b["groups"].get(g, (0, 0))
+        b["groups"][g] = (c0 + nc, a0 + na)
+        if is_cancel:
+            b["cancel"][0] += 1
+            b["cancel"][1] += amt
 
     ent_rows = conn.execute(
         "SELECT id, branch_key, branch_name, entry_method FROM receipt_entries WHERE pay_date=?", (pay_date,)
@@ -29477,39 +29776,26 @@ setTimeout(poll,5000);setInterval(poll,60000);
 
 
 def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key: str) -> dict:
-    """특정 결제 슬롯의 한 지점 결제내역을 마감 비교 구분별 순건수/순금액으로 집계한다."""
-    if not slot:
-        return {}
-    ex_sql, ex_params = _closing_excluded_sql()
-    rows = conn.execute(
-        "SELECT card_company, "
-        "SUM(CASE WHEN pay_status='취소' THEN -1 ELSE 1 END) AS net_cnt, "
-        "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) AS net_amt "
-        "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? AND " + ex_sql +
-        " GROUP BY card_company",
-        tuple([pay_date, slot, branch_key] + ex_params)
-    ).fetchall()
+    """한 지점의 마감 기준 결제내역을 스냅샷 우선으로 묶음별 순건수/순금액으로 집계한다."""
+    rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
     groups = {}
     for r in rows:
-        g = _closing_group(r["card_company"])
+        g = _closing_group(r.get("card_company"))
+        amt = int(r.get("approve_amount") or 0)
+        is_cancel = str(r.get("pay_status") or "") == "취소"
+        nc, na = (-1, -amt) if is_cancel else (1, amt)
         c0, a0 = groups.get(g, (0, 0))
-        groups[g] = (c0 + int(r["net_cnt"] or 0), a0 + int(r["net_amt"] or 0))
+        groups[g] = (c0 + nc, a0 + na)
     return groups
 
 
 def _closing_payment_detail_rows(conn, pay_date: str, slot: str, branch_key: str) -> list:
-    """특정 슬롯의 한 지점 결제 원시행을 마감 비교 대상과 같은 제외 기준으로 돌려준다."""
-    if not slot:
-        return []
-    ex_sql, ex_params = _closing_excluded_sql()
-    rows = conn.execute(
-        "SELECT pay_datetime, branch_name, customer_name, pay_type, approve_amount, "
-        "card_company, approval_no, card_no_masked, pay_status, receipt_no "
-        "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? AND " + ex_sql +
-        " ORDER BY pay_datetime, receipt_no, approval_no, id",
-        tuple([pay_date, slot, branch_key] + ex_params)
-    ).fetchall()
-    return [{k: r[k] for k in r.keys()} for r in rows]
+    """한 지점의 마감 기준 결제 원시행을 스냅샷 우선으로 돌려준다."""
+    rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
+    excluded = set(CLOSING_EXCLUDED_BRANCHES)
+    rows = [dict(r) for r in rows if _closing_norm(r.get("branch_name")) not in excluded]
+    rows.sort(key=lambda r: (str(r.get("pay_datetime") or ""), str(r.get("receipt_no") or ""), str(r.get("approval_no") or "")))
+    return rows
 
 
 def _closing_payment_identity(row: dict) -> str:
@@ -29664,18 +29950,10 @@ def _closing_save_memo(conn, branch_key: str, branch_name: str, pay_date: str, l
 
 
 def _closing_cash_sale(conn, pay_date: str, slot: str, branch_key: str):
-    """해당 지점·일자·슬롯의 유비플러스 '현금' 결제 순건수/순금액 (취소는 음수 상계).
-    결제구분(pay_type)=현금 전체를 집계한다 — 현금 결제는 카드사 칸에
-    소비자소득공제/사업자지출증빙이 찍혀 card_company='현금'으로는 대부분 누락된다.
-    계좌·카드 결제는 제외 — 현금시재와 맞춰야 하는 건 '현금'뿐이다."""
-    row = conn.execute(
-        "SELECT SUM(CASE WHEN pay_status='취소' THEN -1 ELSE 1 END) AS net_cnt, "
-        "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) AS net_amt "
-        "FROM payment_records WHERE pay_date=? AND snapshot_slot=? "
-        "AND REPLACE(branch_name, ' ', '')=? AND pay_type='현금'",
-        (pay_date, slot or "", branch_key)
-    ).fetchone()
-    return int(row["net_cnt"] or 0), int(row["net_amt"] or 0)
+    """해당 지점·일자의 현금매출 순건수/순금액. 스냅샷을 우선 사용한다."""
+    rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
+    cash_rows = [r for r in rows if str(r.get("pay_type") or "") == "현금"]
+    return _payment_rows_totals(cash_rows)
 
 
 def _closing_cash_load(conn, branch_key: str, pay_date: str) -> dict:
@@ -29732,6 +30010,12 @@ def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
                 return (1, int(s))
             return (0, 0)
 
+        movement_rows = conn.execute(
+            "SELECT pay_date, cash_sale_amt FROM cash_daily_movements "
+            "WHERE branch_key=? AND pay_date>? AND pay_date<?",
+            (branch_key, basis_date, pay_date)).fetchall()
+        movement_sales = {str(r["pay_date"]): int(r["cash_sale_amt"] or 0) for r in movement_rows}
+
         pay_rows = conn.execute(
             "SELECT pay_date, snapshot_slot, "
             "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) net_amt "
@@ -29772,7 +30056,7 @@ def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
         end = base
         while cur < end:
             d = cur.strftime("%Y-%m-%d")
-            carry += overrides.get(d, auto_sales.get(d, 0)) + movements.get(d, 0)
+            carry += overrides.get(d, movement_sales.get(d, auto_sales.get(d, 0))) + movements.get(d, 0)
             cur += _td(days=1)
         return carry
     except Exception:
@@ -30452,17 +30736,18 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
 
     conn = get_conn()
     try:
-        ex_sql, ex_params = _closing_excluded_sql()
-        date_rows = conn.execute(
-            "SELECT DISTINCT pay_date FROM payment_records WHERE " + ex_sql + " ORDER BY pay_date DESC LIMIT 100",
-            tuple(ex_params)
-        ).fetchall()
-        dates = [r["pay_date"] for r in date_rows]
-        branch_rows = conn.execute(
-            "SELECT DISTINCT branch_name FROM payment_records WHERE " + ex_sql + " ORDER BY branch_name",
-            tuple(ex_params)
-        ).fetchall()
-        branch_options = [r["branch_name"] for r in branch_rows]
+        try:
+            dates = _payment_available_dates(conn, 100)
+        except Exception:
+            dates = [r["pay_date"] for r in conn.execute(
+                "SELECT DISTINCT pay_date FROM payment_records ORDER BY pay_date DESC LIMIT 100"
+            ).fetchall()]
+        try:
+            branch_names = _payment_available_branch_names(conn)
+        except Exception:
+            branch_names = {}
+        excluded = set(CLOSING_EXCLUDED_BRANCHES)
+        branch_options = sorted(name for key, name in branch_names.items() if key not in excluded)
 
         date = (date or "").strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
@@ -30475,6 +30760,16 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
         if msg in banners:
             parts.append(_closing_box([banners[msg][1]], banners[msg][0]))
         parts.append(_closing_guide_bar(user, "closing"))
+
+        if date and view_key and (not is_all or branch_sel) and user.get("role") != "master":
+            try:
+                _payment_capture_start_snapshot(conn, date, view_key, branch_sel or user.get("branch_code") or view_key)
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
         data = _closing_load_all(conn, date) if dates else None
         slot = data["slot"] if data else ""
@@ -33109,37 +33404,21 @@ async def closing_payments_page(session_token: str = Cookie(default=None), branc
     conn = get_conn()
     try:
         if all_branches:
-            # 마스터/본사: 지점 미선택 시 전 지점 결제내역
+            # 마스터/본사: 지점 미선택 시 전 지점 결제내역(스냅샷 우선)
             key, name = "", "전 지점"
-            meta = conn.execute(
-                "SELECT MAX(snapshot_slot) AS slot FROM payment_records WHERE pay_date=?", (date,)
-            ).fetchone()
-            slot = (meta["slot"] if meta else None) or ""
-            rows = []
-            if slot:
-                ex_sql, ex_params = _closing_excluded_sql()
-                rows = conn.execute(
-                    "SELECT pay_datetime, branch_name, customer_name, pay_type, card_company, approve_amount, pay_status "
-                    "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND " + ex_sql +
-                    " ORDER BY branch_name, pay_datetime, id",
-                    tuple([date, slot] + ex_params)
-                ).fetchall()
+            rows_all, pay_meta = _payment_rows_for_date(conn, date)
+            slot = pay_meta.get("slot") or ""
+            excluded = set(CLOSING_EXCLUDED_BRANCHES)
+            rows = [r for r in rows_all if _closing_norm(r.get("branch_name")) not in excluded]
+            rows.sort(key=lambda r: (str(r.get("branch_name") or ""), str(r.get("pay_datetime") or "")))
         else:
             resolved = _closing_resolve_branch(conn, user, is_all, branch)
             if not resolved:
                 return RedirectResponse(url="/closing", status_code=303)
             key, name = resolved
-            meta = conn.execute(
-                "SELECT MAX(snapshot_slot) AS slot FROM payment_records WHERE pay_date=?", (date,)
-            ).fetchone()
-            slot = (meta["slot"] if meta else None) or ""
-            rows = []
-            if slot:
-                rows = conn.execute(
-                    "SELECT pay_datetime, customer_name, pay_type, card_company, approve_amount, pay_status "
-                    "FROM payment_records WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? "
-                    "ORDER BY pay_datetime, id", (date, slot, key)
-                ).fetchall()
+            rows, row_meta = _payment_rows_for_branch_date(conn, date, key)
+            slot = row_meta.get("slot") or ""
+            rows.sort(key=lambda r: str(r.get("pay_datetime") or ""))
     finally:
         conn.close()
 
