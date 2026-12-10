@@ -1005,6 +1005,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("scan_view_log", "viewed_at", _retention_days("public.scan_view_log", 7), False),
         ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
+        ("inventory_orphan_cleanup_log", "run_at", _retention_days("public.inventory_orphan_cleanup_log", 7), True),
     ]
 
     results = {}
@@ -21390,6 +21391,7 @@ def _db_admin_collect_overview(refresh: bool = False) -> dict:
                 "retention": annotation["retention"],
                 "retention_days": annotation.get("retention_days"),
                 "note": annotation["note"],
+                "domain": annotation.get("domain") or "운영/백업/로그",
                 "total_bytes": stat["total_bytes"],
                 "table_bytes": stat["table_bytes"],
                 "row_count": row_count,
@@ -21497,6 +21499,9 @@ DB_ADMIN_CSS_JS = """
   .dbadmin-table{min-width:1420px;table-layout:fixed;}
   .dbadmin-table th{position:sticky;top:0;z-index:2;}
   .dbadmin-table td{font-size:12px;vertical-align:top;line-height:1.45;}
+  .dbadmin-group-row td{position:sticky;top:33px;z-index:1;background:#EEF2FF!important;border-top:2px solid #C7D2FE;border-bottom:1px solid #C7D2FE;padding:7px 10px!important;}
+  .dbadmin-group-title{font-size:13px;font-weight:900;color:#1E2761;display:inline-block;margin-right:10px;}
+  .dbadmin-group-sub{font-size:11px;color:#64748B;display:inline-block;}
   .dbadmin-mut{color:#777;font-size:11px;line-height:1.4;}
   .dbadmin-pill{display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;background:#EEF2FF;color:#1E3A8A;}
   .dbadmin-pill.schema-sbz{background:#ECFDF5;color:#047857;}
@@ -21527,6 +21532,16 @@ DB_ADMIN_CSS_JS = """
         if (ok) visible += 1;
       });
       if (count) count.textContent = visible + '개 표시';
+      var groupRows = document.querySelectorAll('#dbadminTable tbody tr.dbadmin-group-row');
+      groupRows.forEach(function(gr){
+        var anyVisible = false;
+        var el = gr.nextElementSibling;
+        while (el && !el.classList.contains('dbadmin-group-row')) {
+          if (el.classList.contains('dbadmin-row') && el.style.display !== 'none') { anyVisible = true; break; }
+          el = el.nextElementSibling;
+        }
+        gr.style.display = anyVisible ? '' : 'none';
+      });
     }
     q.addEventListener('input', apply);
     schema.addEventListener('change', apply);
@@ -21591,13 +21606,23 @@ async def master_db_admin_page(
     data = await asyncio.to_thread(_db_admin_collect_overview, bool(refresh))
     rows = list(data.get("tables") or [])
     sort = (sort or "size").strip()
+
+    def domain_key(r):
+        return dbcat.domain_sort_index(r.get("domain") or "")
+
     if sort == "name":
-        rows.sort(key=lambda r: (r["schema"], r["table"]))
+        rows.sort(key=lambda r: (domain_key(r), r.get("domain") or "", r["schema"] != "public", r["table"]))
     elif sort == "growth":
-        rows.sort(key=lambda r: (-(r.get("monthly_bytes") or 0), r["schema"], r["table"]))
+        rows.sort(key=lambda r: (domain_key(r), r.get("domain") or "", -(r.get("monthly_bytes") or 0), r["schema"] != "public", r["table"]))
     else:
         sort = "size"
-        rows.sort(key=lambda r: (r["schema"] != "public", -(r.get("total_bytes") or 0), r["table"]))
+        rows.sort(key=lambda r: (domain_key(r), r.get("domain") or "", r["schema"] != "public", -(r.get("total_bytes") or 0), r["table"]))
+
+    group_stats = {}
+    for r in rows:
+        st = group_stats.setdefault(r.get("domain") or "운영/백업/로그", {"count": 0, "bytes": 0})
+        st["count"] += 1
+        st["bytes"] += int(r.get("total_bytes") or 0)
 
     def sort_link(label: str, key: str) -> str:
         arrow = " ↓" if sort == key else ""
@@ -21607,7 +21632,18 @@ async def master_db_admin_page(
         return html_lib.escape(str(value or ""), quote=True)
 
     table_rows_html = []
+    current_domain = None
     for item in rows:
+        item_domain = item.get("domain") or "운영/백업/로그"
+        if item_domain != current_domain:
+            current_domain = item_domain
+            gst = group_stats.get(item_domain, {"count": 0, "bytes": 0})
+            table_rows_html.append(f'''
+          <tr class="dbadmin-group-row" data-domain="{esc(item_domain)}">
+            <td colspan="8"><div class="dbadmin-group-title">{esc(item_domain)}</div>
+              <div class="dbadmin-group-sub">{gst["count"]}개 테이블 · 현재 {_db_admin_fmt_bytes(gst["bytes"])}</div></td>
+          </tr>
+            ''')
         schema_class = "schema-sbz" if item["schema"] == "sbz" else ""
         table_cell = (
             f'<span class="dbadmin-pill {schema_class}">{esc(item["schema"])}</span> '
@@ -21646,10 +21682,10 @@ async def master_db_admin_page(
         note_cell = f'<div style="white-space:normal;">{note}</div>' if note else '<span class="dbadmin-mut">-</span>'
         search_text = " ".join([
             item["key"], item["meaning"], item["usage"], item["frequency"],
-            item["retention"], item["note"],
+            item["retention"], item["note"], item.get("domain") or "",
         ])
         table_rows_html.append(f'''
-          <tr class="dbadmin-row" data-schema="{esc(item["schema"])}" data-search="{esc(search_text)}">
+          <tr class="dbadmin-row" data-schema="{esc(item["schema"])}" data-domain="{esc(item.get("domain") or "")}" data-search="{esc(search_text)}">
             <td>{table_cell}</td>
             <td>{esc(item["meaning"])}</td>
             <td>{usage_cell}</td>
@@ -26230,12 +26266,33 @@ def _cleanup_orphan_inventory(branch_codes, source_label: str) -> dict:
         for r in conn.execute("SELECT branch_code, item_code FROM raw_inventory").fetchall():
             raw_keys.add((str(r["branch_code"]), str(r["item_code"])))
 
+        # 상품마스터 동기화는 유비플러스에서 숨김/삭제된 상품을 order_excluded=TRUE로 표시한다.
+        # raw에 없다는 이유만으로 지우지 않고, 마스터에서 판매중지/삭제로 확인된 수량 0 행만 정리한다.
+        pm_known = set()
+        pm_excluded = set()
+        try:
+            for pr in conn.execute("SELECT item_code, COALESCE(order_excluded,FALSE) AS excl FROM product_master").fetchall():
+                code = str(pr["item_code"] or "").strip()
+                if not code:
+                    continue
+                pm_known.add(code)
+                if pr["excl"]:
+                    pm_excluded.add(code)
+        except Exception:
+            # 구형 DB/동기화 전 환경에서는 삭제 기준을 알 수 없으므로 아무것도 지우지 않는다.
+            pm_known, pm_excluded = set(), set()
+
         cutoff = datetime.now() - _td(days=INVENTORY_ORPHAN_GRACE_DAYS)
         now_iso = datetime.now().isoformat()
         candidates = []
+        raw_missing = 0
+        protected_recent = 0
+        protected_unknown_or_active = 0
+        review_nonzero = 0
         for r in inv_rows:
             if (str(r["branch_code"]), str(r["item_code"])) in raw_keys:
                 continue
+            raw_missing += 1
             lu = r["last_updated"]
             if lu:
                 try:
@@ -26243,13 +26300,24 @@ def _cleanup_orphan_inventory(branch_codes, source_label: str) -> dict:
                     if lu_dt.tzinfo is not None:
                         lu_dt = lu_dt.astimezone().replace(tzinfo=None)
                     if lu_dt > cutoff:
+                        protected_recent += 1
                         continue  # 유예 기간 내 갱신 → 보호
                 except Exception:
+                    protected_recent += 1
                     continue  # 파싱 불가 → 보호 (삭제하지 않음)
+            code = str(r["item_code"] or "").strip()
+            if code not in pm_excluded:
+                protected_unknown_or_active += 1
+                continue
+            if int(r["quantity"] or 0) != 0:
+                review_nonzero += 1
+                continue  # 판매중지여도 실재고가 남았을 수 있으므로 자동 삭제하지 않음
             candidates.append(r)
 
-        result = {"mode": mode, "total": total, "candidates": len(candidates),
-                  "deleted": 0, "logged": 0}
+        result = {"mode": mode, "total": total, "raw_missing": raw_missing,
+                  "candidates": len(candidates), "protected_recent": protected_recent,
+                  "protected_unknown_or_active": protected_unknown_or_active,
+                  "review_nonzero": review_nonzero, "deleted": 0, "logged": 0}
         if not candidates:
             return result
 
@@ -26281,11 +26349,13 @@ def _cleanup_orphan_inventory(branch_codes, source_label: str) -> dict:
             return result
 
         action = "deleted" if mode == "live" else "dry_run"
-        detail = ("유비플러스(raw_inventory) 미등록 품목" if mode == "live"
-                  else "dry-run: 삭제 예정 대상 (실삭제하려면 INVENTORY_ORPHAN_MODE=live)")
-        for r in candidates[:INVENTORY_ORPHAN_LOG_LIMIT]:
-            _log_row(r, action, detail)
-        result["logged"] = min(len(candidates), INVENTORY_ORPHAN_LOG_LIMIT)
+        detail = ("상품마스터 판매중지/삭제 + 유비플러스(raw_inventory) 미등록 + 수량 0" if mode == "live"
+                  else "dry-run: 상품마스터 판매중지/삭제 + raw 미등록 + 수량 0 (기본은 로그 생략)")
+        detail_logging = mode == "live" or (os.getenv("INVENTORY_ORPHAN_DETAIL_LOG", "0").strip().lower() in ("1", "true", "yes", "on"))
+        if detail_logging:
+            for r in candidates[:INVENTORY_ORPHAN_LOG_LIMIT]:
+                _log_row(r, action, detail)
+            result["logged"] = min(len(candidates), INVENTORY_ORPHAN_LOG_LIMIT)
 
         if mode == "live":
             ids = [int(r["id"]) for r in candidates]
@@ -27849,10 +27919,12 @@ async def _sync_sales_records(target_date: str = "") -> dict:
 
 
 def _cleanup_sales_retention(result: dict) -> None:
-    """sales_records/sales_excluded_summary의 365일 초과 원본을 정리한다."""
+    """sales_records/sales_excluded_summary의 보관기한 초과 원본을 정리한다.
+    기준일은 db_table_catalog.py가 단일 소스다."""
     from datetime import timedelta
     try:
-        cutoff = (_kst_now() - timedelta(days=SALES_RETENTION_DAYS)).strftime("%Y-%m-%d")
+        days = dbcat.get_retention_info("public.sales_records").get("days") or SALES_RETENTION_DAYS
+        cutoff = (_kst_now() - timedelta(days=int(days))).strftime("%Y-%m-%d")
         conn = get_conn()
         try:
             cnt_row = conn.execute(
@@ -27861,10 +27933,13 @@ def _cleanup_sales_retention(result: dict) -> None:
             old_cnt = int(cnt_row["c"]) if cnt_row else 0
             if old_cnt > 0:
                 conn.execute("DELETE FROM sales_records WHERE sale_date < ?", (cutoff,))
-            conn.execute("DELETE FROM sales_excluded_summary WHERE sale_date < ?", (cutoff,))
+            excl_days = dbcat.get_retention_info("public.sales_excluded_summary").get("days") or days
+            excl_cutoff = (_kst_now() - timedelta(days=int(excl_days))).strftime("%Y-%m-%d")
+            conn.execute("DELETE FROM sales_excluded_summary WHERE sale_date < ?", (excl_cutoff,))
             conn.commit()
         finally:
             conn.close()
+        result["retention_days"] = int(days)
         result["retention_cutoff"] = cutoff
         result["deleted_old"] = old_cnt
     except Exception as e:
@@ -34616,10 +34691,17 @@ async def cron_fallback_status(authorization: str = Header(default="")):
 
     sales_pc_dt = _payment_parse_kst_ts(sales_roll_pc)
     sales_pc_age_h = ((now_naive - sales_pc_dt).total_seconds() / 3600) if sales_pc_dt else None
-    sales_needed = sales_pc_dt is None or sales_pc_age_h is None or sales_pc_age_h > SALES_ROLLING_PAYLOAD_FRESH_HOURS
+    from datetime import timedelta as _td_sales
+    expected_end_iso = (_kst_now() - _td_sales(days=1)).strftime("%Y-%m-%d")
+    last_window_end = str(sales_roll_window).split("~")[-1].strip() if sales_roll_window else ""
+    wrong_window = last_window_end != expected_end_iso
+    sales_needed = (sales_pc_dt is None or sales_pc_age_h is None
+                    or sales_pc_age_h > SALES_ROLLING_PAYLOAD_FRESH_HOURS or wrong_window)
     if sales_pc_dt is None:
         sales_reason = "로컬 PC rolling 판매 수신 성공 기록이 없습니다."
-    elif sales_needed:
+    elif wrong_window:
+        sales_reason = f"로컬 PC rolling 윈도우가 {last_window_end or '없음'}까지라 새 종료일 {expected_end_iso} 수집이 필요합니다."
+    elif sales_pc_age_h > SALES_ROLLING_PAYLOAD_FRESH_HOURS:
         sales_reason = f"로컬 PC rolling 판매 마지막 성공이 {sales_pc_age_h:.1f}시간 전입니다."
     else:
         sales_reason = f"로컬 PC rolling 판매 정상 수신 중 (마지막 {sales_roll_pc})"
@@ -34633,6 +34715,7 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             "last_success": sales_roll_ok,
             "last_source": sales_roll_source,
             "last_window": sales_roll_window,
+            "expected_end_date": expected_end_iso,
         },
         "payment_live": {
             "needed": live_needed,
@@ -38174,7 +38257,7 @@ CRON_MANAGE_JOBS = [
     ("sync-payment-records", "결제내역 서버 백업 수신", "로컬 PC 15분 수집이 멈췄을 때만 S3에서 21/22/24시 슬롯 스냅샷 적재. 로컬 최신본이 신선하면 자동으로 건너뜀", "백업 매일 20:36/22:06/00:06", "외부 데이터 수신", "sync-payment-records", True),
     ("sync-payment-latest", "결제내역 로컬 15분 수신 반영", "로컬 PC가 올린 최근 7일 결제내역을 payment_records 슬롯 L에 반영(메인). 신선한 로컬 페이로드가 없을 때만 서버가 S3로 백업 수신", "15분마다 소비/백업 확인", "외부 데이터 수신", "sync-payment-latest", True),
     ("sync-sales-records", "판매내역 일별 수신(백업)", "유비플러스 판매내역 일별 CSV → sales_records. rolling 수신의 백업/수동 재적재 경로", "백업/수동", "외부 데이터 수신", "sync-sales-records", True),
-    ("sync-sales-latest", "판매내역 14일 rolling 수신", "로컬 PC 유비플러스 추출본을 주본으로 최근 14일을 날짜별 교체. PC가 끊기면 일별 S3를 백업으로 사용", "매일", "외부 데이터 수신", "sync-sales-latest", True),
+    ("sync-sales-latest", "판매내역 14일 rolling 수신", "로컬 PC 유비플러스 추출본을 주본으로 최근 14일을 날짜별 교체. PC가 끊기면 일별 S3를 백업으로 사용. GitHub Actions가 매일 06:30에 호출", "매일 06:30", "외부 데이터 수신", "sync-sales-latest", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
     ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존). DB 직접 접속 실패 시 SOAP 경로 자동 전환", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
@@ -38189,7 +38272,7 @@ CRON_MANAGE_JOBS = [
     ("check-qr-raw-mismatch", "QR-RAW 불일치 검사", "재고 불일치 감지 → 알림", "3시간마다", "알림/리마인더", "check-qr-raw-mismatch", False),
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
     # ── 집계/정리 ──
-    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 원본 365일 삭제 후에도 예산 실적 유지", "매일", "집계/정리", "rollup-monthly-actuals", True),
+    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 rolling 직후 GitHub Actions가 호출", "매일 06:30", "집계/정리", "rollup-monthly-actuals", True),
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
     ("snapshot-safety-stock", "안전재고 자동/수동 스냅샷", "자동 계산값과 기존 수동 안전재고를 매일 저장해 불일치 추이 추적", "매일 1회", "집계/정리", "snapshot-safety-stock", True),
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),

@@ -47,7 +47,7 @@ TABLE_ANNOTATIONS = {
     # ──────────────────────── public: 판매/결제/구매 ────────────────────────
     'public.sales_records': ('POS 판매 원본 (유비플러스 판매 내역)',
         'PC sale_export.py → S3 → 크론 sync-sales-records (fallback 경로 있음)',
-        '매일 (전날분)', '무제한', '날짜 단위 DELETE+INSERT로 교체. 2026-12-10 보관기한 무제한'),
+        '매일 (rolling 최근 14일 보정)', '365일', '날짜 단위 DELETE+INSERT로 교체. 환불은 음수 행으로 보정하고 월별 영구 롤업 생성'),
     'public.payment_records': ('카드/현금 결제 승인 원본',
         'PC payment_export.py → S3 → 크론 sync-payment-records(21/22/24시 슬롯) + sync-payment-latest(최신본)',
         '슬롯별 매일 + 15분마다 최신본', '100일',
@@ -74,6 +74,18 @@ TABLE_ANNOTATIONS = {
     'public.sales_item_alias': ('품번 없는 판매명 → 상품 연결 별칭',
         '수동 등록/시드', '수동', '없음',
         '키링액자 임시 조치 포함 — 사용자 정리 후 분리 예정(보류 작업)'),
+    'public.monthly_sales_actual': ('월별 판매 실적 영구 집계',
+        '크론 rollup-monthly-actuals가 sales_records를 월 단위로 재집계',
+        '매일', '영구', '원본 365일 정리 후에도 월별 판매수량/매출원가 추정은 유지'),
+    'public.monthly_purchase_actual': ('월별 구매 실적 영구 집계',
+        '크론 rollup-monthly-actuals가 purchase_records를 월 단위로 재집계',
+        '매일', '영구', 'purchase_records는 현재 무제한이지만 영구 참조용 집계'),
+    'public.monthly_branch_case_actual': ('월별 지점 장례 건수 집계',
+        '크론 rollup-monthly-actuals가 sales_records의 지점/고객 조합을 월 단위로 집계',
+        '매일', '영구', 'corrected_case_count는 아직 미구현 — 환불/재등록 묶음 보정 필요'),
+    'public.rollup_dirty_month': ('월별 롤업 재계산 대기 목록',
+        '판매/구매 원본이 날짜 단위로 교체될 때 해당 월을 자동 표시',
+        '원본 적재 시', '처리 후에도 감사용으로 남음', 'rollup 크론이 읽고 처리 완료 표시'),
     # ──────────────────────── public: 안전재고/발주 설정 ────────────────────────
     'public.safety_stock': ('현재 안전재고/발주 기준값',
         '수동 입력 + PoPose 화면 저장 + 비교 적용', '수시', '없음 (현재값)', ''),
@@ -220,10 +232,10 @@ TABLE_ANNOTATIONS = {
         'PC watchdog → POST /api/cron/fallback-ingest → 크론이 소비',
         'watchdog 30분 감지 시', '없음',
         '🔴 P0 — 미소비 11건 + 소비된 원문도 계속 보관. consumed 후 삭제 또는 3~7일 보관 권장'),
-    'public.inventory_orphan_cleanup_log': ('고아 재고(연결 끊긴 재고 행) 점검 로그',
-        'raw 수신 후처리(_cleanup_orphan_inventory)가 자동 실행하며 행 단위 기록',
-        '재고 수신 시마다 (15분마다)', '없음',
-        '🔴 P0 최우선 — dry-run인데 행 단위 기록, 월 17~19MB 증가(연 200MB+). 요약 1행+30일 보관 권장'),
+    'public.inventory_orphan_cleanup_log': ('고아 재고 자동정리 감사 로그',
+        'raw 수신 후처리가 상품마스터 판매중지/삭제 + raw 미등록 + 수량 0인 행만 정리 후보로 계산',
+        '재고 수신 시(15분마다), dry-run은 기본 로그 없음', '7일',
+        '2026-12-10 축소 — dry-run 행 로그 생략, 실삭제/비상 상황만 기록. 수량 있는 판매중지 재고는 자동 삭제하지 않고 검토 대상으로 남김'),
     'public.bak_safety_stock_20261021': ('안전재고 수동 백업 (2026-10-21)',
         '수동 백업', '1회성', '없음', '삭제 검토 가능'),
     'public.inventory_backup_20261116': ('재고 수동 백업 (2026-11-16)',
@@ -342,6 +354,7 @@ RETENTION_OVERRIDES = {
     'public.raw_inventory_history': {'label': '90일', 'days': 90, 'date_column': 'synced_at'},
     'public.scan_view_log': {'label': '7일', 'days': 7, 'date_column': 'viewed_at'},
     'public.scan_probe_log': {'label': '7일', 'days': 7, 'date_column': 'probed_at'},
+    'public.inventory_orphan_cleanup_log': {'label': '7일', 'days': 7, 'date_column': 'run_at'},
     'public.safety_stock_daily_snapshot': {'label': '60일', 'days': 60, 'date_column': 'snapshot_date'},
     'public.purchase_history': {'label': '로컬 무제한(외부 원본은 21일)', 'days': None, 'date_column': 'registered_at'},
     'public.purchase_link': {'label': '발주내역 21일에 연동', 'days': 21, 'date_column': 'created_at'},
@@ -351,7 +364,7 @@ RETENTION_OVERRIDES = {
     'public.stock_closing_saves': {'label': '100일', 'days': 100, 'date_column': 'close_date'},
     'public.stock_closing_lines': {'label': '부모 마감 100일에 연동 삭제', 'days': 100, 'date_column': 'close_date'},
     'public.eod_alert_log': {'label': '30일', 'days': 30, 'date_column': 'alerted_at'},
-    'public.sales_records': {'label': '무제한', 'days': None, 'date_column': 'sale_date'},
+    'public.sales_records': {'label': '365일', 'days': 365, 'date_column': 'sale_date'},
     'public.purchase_records': {'label': '무제한', 'days': None, 'date_column': 'purchase_datetime'},
     'public.stock_daily_snapshot': {'label': '임시 보관 — 마감 확정 시 삭제, 미사용분 약 1일', 'days': 1, 'date_column': 'snap_date'},
     'public.scan_pending_confirm': {'label': '처리 후 삭제 (확인 토큰 10분)', 'days': None, 'date_column': 'created_at'},
@@ -388,6 +401,7 @@ METRIC_COLUMN_OVERRIDES = {
     'public.stock_daily_snapshot': 'snap_date',
     'public.hq_bonus_log': 'hq_date',
     'sbz.remote_payments': 'synced_at',
+    'public.rollup_dirty_month': 'requested_at',
 }
 
 METRIC_JOIN_PARENTS = {
@@ -402,6 +416,106 @@ METRIC_JOIN_PARENTS = {
     'sbz.receipt_items': ('sbz.receipts', 'receipt_id', 'created_at'),
     'sbz.stocktake_items': ('sbz.stocktakes', 'stocktake_id', 'created_at'),
 }
+
+
+DOMAIN_ORDER = [
+    '재고/QR',
+    '판매/결제',
+    '구매/발주',
+    '집계/영구 롤업',
+    '안전재고/자동발주',
+    '마감/실사/영수증',
+    '명세서/정산',
+    '마스터 데이터',
+    '소통/평가/설문',
+    '알림/메시지',
+    '계정/권한/시스템',
+    'smallbiz 동기화/미러',
+    'smallbiz 매입/재고',
+    'smallbiz 거래처/명세서',
+    'smallbiz 유니폼',
+    'smallbiz 예산/지점',
+    'smallbiz 계정/시스템',
+    '운영/백업/로그',
+]
+
+_DOMAIN_PUBLIC_EXACT = {
+    'raw_inventory': '재고/QR', 'raw_inventory_history': '재고/QR',
+    'inventory': '재고/QR', 'items': '재고/QR', 'adjustment_log': '재고/QR',
+    'hq_bonus_log': '재고/QR',
+    'product_lead_time': '안전재고/자동발주', 'order_cycle_vendor_rule': '안전재고/자동발주',
+    'purchase_order_monthly_exception': '안전재고/자동발주',
+    'purchase_order_branch_exception': '안전재고/자동발주',
+    'product_branch_order_exclusion': '안전재고/자동발주',
+    'purchase_records': '구매/발주', 'purchase_history': '구매/발주',
+    'purchase_link': '구매/발주', 'purchase_tracking_snapshot': '구매/발주',
+    'parsed_order_mails': '구매/발주',
+    'monthly_sales_actual': '집계/영구 롤업', 'monthly_purchase_actual': '집계/영구 롤업',
+    'monthly_branch_case_actual': '집계/영구 롤업', 'rollup_dirty_month': '집계/영구 롤업',
+    'product_master': '마스터 데이터', 'vendor_master': '마스터 데이터',
+    'accounts': '계정/권한/시스템', 'sessions': '계정/권한/시스템',
+    'login_history': '계정/권한/시스템', 'auto_login_tokens': '계정/권한/시스템',
+    'system_settings': '계정/권한/시스템', 'menu_permission': '계정/권한/시스템',
+    'page_presence': '계정/권한/시스템', 'cron_failure_log': '계정/권한/시스템',
+    'fallback_payloads': '운영/백업/로그', 'inventory_orphan_cleanup_log': '운영/백업/로그',
+    'bak_safety_stock_20261021': '운영/백업/로그', 'inventory_backup_20261116': '운영/백업/로그',
+    'hq_bonus_log_backup_20260724': '운영/백업/로그',
+}
+
+_DOMAIN_SBZ_EXACT = {
+    'sales': 'smallbiz 동기화/미러', 'sale_items': 'smallbiz 동기화/미러',
+    'products': 'smallbiz 매입/재고', 'vendors': 'smallbiz 매입/재고',
+    'vendor_products': 'smallbiz 매입/재고', 'vendor_price_history': 'smallbiz 매입/재고',
+    'custom_field_defs': 'smallbiz 매입/재고',
+}
+
+
+def table_domain(key: str) -> str:
+    """DB 관리 화면에서 사용할 기능 영역. 새 테이블은 보수적으로 운영/시스템 영역에 둔다."""
+    schema, table = split_table_key(key)
+    if schema == 'public':
+        if table in _DOMAIN_PUBLIC_EXACT:
+            return _DOMAIN_PUBLIC_EXACT[table]
+        if table.startswith(('scan_', 'qr_')):
+            return '재고/QR'
+        if table.startswith(('sales_', 'payment_')):
+            return '판매/결제'
+        if table.startswith(('safety_stock', 'eod_alert')):
+            return '안전재고/자동발주'
+        if table.startswith(('stock_closing', 'closing_', 'receipt_', 'daily_stocktake', 'stocktake_')) or table == 'stock_daily_snapshot':
+            return '마감/실사/영수증'
+        if table.startswith('statement_'):
+            return '명세서/정산'
+        if table.startswith(('notice', 'survey_', 'qna_', 'inquir', 'vendor_evaluation', 'eval_')):
+            return '소통/평가/설문'
+        if table.startswith(('teams_', 'push_', 'notification_')):
+            return '알림/메시지'
+        if table.startswith(('permission_', 'login_', 'system_', 'page_', 'cron_')):
+            return '계정/권한/시스템'
+        return '운영/백업/로그'
+    if schema == 'sbz':
+        if table in _DOMAIN_SBZ_EXACT:
+            return _DOMAIN_SBZ_EXACT[table]
+        if table.startswith(('remote_', 'sync_')):
+            return 'smallbiz 동기화/미러'
+        if table.startswith('uniform_'):
+            return 'smallbiz 유니폼'
+        if table.startswith('branch_'):
+            return 'smallbiz 예산/지점'
+        if table.startswith('vendor_'):
+            return 'smallbiz 거래처/명세서'
+        if table.startswith(('purchase_order', 'receipt', 'inventory_', 'stocktake', 'product_lots', 'settlement', 'daily_close', 'attachment')):
+            return 'smallbiz 매입/재고'
+        return 'smallbiz 계정/시스템'
+    return '운영/백업/로그'
+
+
+def domain_sort_index(domain: str) -> int:
+    try:
+        return DOMAIN_ORDER.index(domain)
+    except ValueError:
+        return len(DOMAIN_ORDER)
+
 
 DEFAULT_ANNOTATION = ('(분류 필요)', '-', '-', '-', '')
 
@@ -422,6 +536,7 @@ def get_annotation(key: str) -> dict:
         'retention_days': retention.get('days'),
         'retention_date_column': retention.get('date_column') or '',
         'note': raw[4],
+        'domain': table_domain(key),
     }
 
 
