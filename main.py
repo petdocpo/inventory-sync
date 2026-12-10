@@ -29133,6 +29133,16 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
         result["results"].append(item)
         _payment_log_insert(log)
 
+    if not target_date and (kst_now.hour, kst_now.minute) >= (0, 10):
+        yesterday_iso = (kst_now - timedelta(days=1)).strftime("%Y-%m-%d")
+        try:
+            snap_conn = get_conn()
+            result["final_snapshots"] = _payment_create_final_snapshots(snap_conn, yesterday_iso, respect_start=True)
+            snap_conn.commit()
+            snap_conn.close()
+        except Exception as snap_exc:
+            result["final_snapshot_error"] = str(snap_exc)[:200]
+
     result["status"] = "ok" if any(r.get("status") == "success" for r in result["results"]) else "missing_or_error"
     return result
 
