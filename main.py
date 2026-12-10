@@ -27536,6 +27536,8 @@ async def master_stocktake_result_export(session_token: str = Cookie(default=Non
 # ── 판매내역(유비플러스) 일일 적재 크론 ─────────────────────────
 SALES_S3_BASE_URL = "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/sale/"
 SALES_RETENTION_DAYS = 365
+SALES_ROLLING_DAYS = 14
+SALES_ROLLING_PAYLOAD_FRESH_HOURS = 30
 # True : 품번이 없는 판매 행(장례 서비스·소모품 묶음 등)은 DB에 저장하지 않는다.
 # False: 품번 유무와 관계없이 모두 저장한다(원복). 원복 후에는 과거 데이터를 유비에서 다시 받아 업로드해야 한다.
 # 제외된 행은 sales_excluded_summary에 날짜·상품명별 건수/수량으로 남기고,
@@ -27719,7 +27721,50 @@ def _save_sales_rows(rows: list, now_iso: str, dates: Optional[list] = None) -> 
         conn.commit()
     finally:
         conn.close()
+    try:
+        from rollup_actuals import mark_sales_rollup_dirty
+        mark_sales_rollup_dirty(target_dates, "sales_replace")
+    except Exception:
+        pass
     return target_dates
+
+
+def _apply_sales_rows(rows: list, skipped: list, now_iso: str, replace_dates: list,
+                      result: dict, warning_prefix: str, allow_empty: bool = False) -> None:
+    """파싱된 판매 행을 날짜 교체 단위로 저장하고 제외 내역/경고를 기록한다."""
+    all_dates = sorted(set(replace_dates))
+    kept, excluded = _split_sales_rows(rows)
+    if not kept and not allow_empty:
+        raise ValueError(f"품번이 있는 판매 행이 없습니다 (전체 {len(rows)}행)")
+
+    _save_sales_rows(kept, now_iso, all_dates)
+    result["inserted"] = len(kept)
+    result["dates"] = all_dates
+    result["skipped"] = len(skipped)
+
+    known = _known_excluded_names() if excluded else set()
+    new_names = sorted({name for (d, name) in excluded if name not in known})
+    _save_sales_excluded(excluded, all_dates, now_iso)
+    if excluded:
+        top = sorted(excluded.items(), key=lambda kv: -kv[1][0])[:10]
+        result["excluded_no_code"] = {
+            "rows": sum(v[0] for v in excluded.values()),
+            "qty": sum(v[1] for v in excluded.values()),
+            "top": [f"{name}: {v[0]}건" for (d, name), v in top],
+        }
+    if new_names:
+        result["new_excluded_names"] = new_names[:20]
+        report_cron_failure(
+            "sync-sales-records(경고)",
+            f"{warning_prefix} 품번 없는 새 상품명 {len(new_names)}종이 제외되었습니다. "
+            f"재고 상품이면 유비에서 품번 확인이 필요합니다: {new_names[:10]}"
+        )
+    if skipped:
+        result["skipped_samples"] = [f"{ln}행: {why}" for ln, why in skipped[:5]]
+        report_cron_failure(
+            "sync-sales-records(경고)",
+            f"{warning_prefix} 파일 {len(skipped)}행을 건너뛰었습니다. 예: {result['skipped_samples']}"
+        )
 
 
 async def _sync_sales_records(target_date: str = "") -> dict:
@@ -27762,40 +27807,7 @@ async def _sync_sales_records(target_date: str = "") -> dict:
 
         now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
         all_dates = sorted({r[0] for r in rows})
-        kept, excluded = _split_sales_rows(rows)
-        if not kept:
-            raise ValueError(f"품번이 있는 판매 행이 없습니다 (전체 {len(rows)}행): {url}")
-
-        _save_sales_rows(kept, now_iso, all_dates)
-
-        result["inserted"] = len(kept)
-        result["dates"] = all_dates
-        result["skipped"] = len(skipped)
-
-        # 제외 내역 기록 + 새 제외 상품명 알림 (조용한 누락 방지)
-        known = _known_excluded_names() if excluded else set()
-        new_names = sorted({name for (d, name) in excluded if name not in known})
-        _save_sales_excluded(excluded, all_dates, now_iso)
-        if excluded:
-            top = sorted(excluded.items(), key=lambda kv: -kv[1][0])[:10]
-            result["excluded_no_code"] = {
-                "rows": sum(v[0] for v in excluded.values()),
-                "qty": sum(v[1] for v in excluded.values()),
-                "top": [f"{name}: {v[0]}건" for (d, name), v in top],
-            }
-        if new_names:
-            result["new_excluded_names"] = new_names[:20]
-            report_cron_failure(
-                "sync-sales-records(경고)",
-                f"{target_date} 품번 없는 새 상품명 {len(new_names)}종이 제외되었습니다. "
-                f"재고 상품이면 유비에서 품번 확인이 필요합니다: {new_names[:10]}"
-            )
-        if skipped:
-            result["skipped_samples"] = [f"{ln}행: {why}" for ln, why in skipped[:5]]
-            report_cron_failure(
-                "sync-sales-records(경고)",
-                f"{target_date} 파일 {len(skipped)}행을 건너뛰었습니다. 예: {result['skipped_samples']}"
-            )
+        _apply_sales_rows(rows, skipped, now_iso, all_dates, result, target_date, allow_empty=False)
     except Exception as e:
         err_msg = str(e)[:500]
         result["error"] = err_msg
@@ -27811,7 +27823,7 @@ async def _sync_sales_records(target_date: str = "") -> dict:
                 "SELECT COUNT(*) AS c FROM sales_records WHERE sale_date < ?", (cutoff,)
             ).fetchone()
             old_cnt = int(cnt_row["c"]) if cnt_row else 0
-            if False and old_cnt > 0:  # 보관기한 무제한(2026-12-10) — 판매/요약 삭제 안 함
+            if old_cnt > 0:
                 conn.execute("DELETE FROM sales_records WHERE sale_date < ?", (cutoff,))
             conn.execute("DELETE FROM sales_excluded_summary WHERE sale_date < ?", (cutoff,))
             conn.commit()
@@ -27824,6 +27836,159 @@ async def _sync_sales_records(target_date: str = "") -> dict:
         result["retention_error"] = err_msg
         report_cron_failure("cleanup-sales-records", err_msg)
 
+    return result
+
+
+def _sales_rolling_dates(end8: str, days: int = SALES_ROLLING_DAYS):
+    """rolling 윈도우 날짜 목록을 (YYYYMMDD, YYYY-MM-DD) 오름차순으로 반환."""
+    from datetime import timedelta
+    end_dt = datetime.strptime(end8, "%Y%m%d")
+    out = []
+    for off in range(days - 1, -1, -1):
+        d = end_dt - timedelta(days=off)
+        out.append((d.strftime("%Y%m%d"), d.strftime("%Y-%m-%d")))
+    return out
+
+
+def _sales_rolling_set_status(source: str, start_iso: str, end_iso: str, rows_inserted: int):
+    """rolling 수신 상태를 system_settings에 남긴다. watchdog 판정용."""
+    now = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    values = {
+        "sales_rolling_last_success": now,
+        "sales_rolling_last_source": source,
+        "sales_rolling_last_window": f"{start_iso}~{end_iso}",
+        "sales_rolling_last_rows": str(rows_inserted),
+    }
+    if source == "pc-local":
+        values["sales_rolling_last_pc_success"] = now
+    conn = get_conn()
+    try:
+        for key, value in values.items():
+            conn.execute(
+                "INSERT INTO system_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                (key, value)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def _sync_sales_latest(end_date: str = "") -> dict:
+    """최근 14일 판매내역 rolling 재적재 — 로컬 PC 추출본을 주본, 일별 S3를 백업으로 사용.
+
+    - PC 페이로드 target: rolling14:<종료일 YYYYMMDD>. 종료일은 기본 어제.
+    - PC 페이로드가 같은 종료일이고 30시간 이내면 전체 14일을 authoritative하게 교체한다.
+    - PC 페이로드가 없거나 오래됐으면 일별 S3 파일을 백업으로 내려받는다.
+      이 경우 파일이 존재하는 날짜만 교체하고, 없는 날짜는 기존 데이터를 지우지 않는다.
+    """
+    import asyncio
+    import urllib.parse
+    import urllib.error
+    from datetime import timedelta
+
+    kst_now = _kst_now()
+    if end_date:
+        end8 = end_date
+    else:
+        end8 = (kst_now - timedelta(days=1)).strftime("%Y%m%d")
+    date_pairs = _sales_rolling_dates(end8, SALES_ROLLING_DAYS)
+    target_isos = {iso for _d8, iso in date_pairs}
+    start_iso, end_iso = date_pairs[0][1], date_pairs[-1][1]
+    target_key = f"rolling{SALES_ROLLING_DAYS}:{end8}"
+    result = {
+        "mode": "rolling", "days": SALES_ROLLING_DAYS,
+        "start_date": start_iso, "end_date": end_iso, "target_key": target_key,
+        "results": [], "inserted": 0,
+    }
+    now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
+    now_naive = kst_now.replace(tzinfo=None)
+
+    # 1) 로컬 PC 페이로드 우선 — 같은 종료일의 신선한 파일만 인정한다.
+    fb = _fallback_peek("sync-sales-records", target_key)
+    fb_text = fb[0] if fb else None
+    fb_created = _payment_parse_kst_ts(fb[1]) if fb else None
+    fb_age_h = ((now_naive - fb_created).total_seconds() / 3600) if fb_created else None
+    fb_fresh = fb_created is not None and 0 <= fb_age_h <= SALES_ROLLING_PAYLOAD_FRESH_HOURS
+    if fb_text is not None and fb_fresh:
+        try:
+            rows, skipped = _parse_sales_csv(fb_text.encode("utf-8"))
+            before_filter = len(rows)
+            rows = [r for r in rows if r[0] in target_isos]
+            outside = before_filter - len(rows)
+            _apply_sales_rows(rows, skipped, now_iso, target_isos, result,
+                              f"{start_iso}~{end_iso} PC rolling", allow_empty=True)
+            _fallback_take("sync-sales-records", target_key)
+            result.update({
+                "status": "ok", "source": "pc-local", "payload_created_at": fb[1],
+                "outside_window_rows": outside,
+            })
+            _sales_rolling_set_status("pc-local", start_iso, end_iso, int(result.get("inserted") or 0))
+            return result
+        except Exception as e:
+            err_msg = str(e)[:500]
+            result.update({"status": "error", "source": "pc-local", "error": err_msg})
+            report_cron_failure("sync-sales-latest", err_msg)
+            return result
+    if fb is not None:
+        result["pc_payload_note"] = (
+            f"PC 페이로드가 {fb_age_h:.1f}시간 경과해 백업 소스 확인" if fb_age_h is not None
+            else "PC 페이로드 시각을 해석할 수 없어 백업 소스 확인"
+        )
+
+    # 2) 백업: 일별 S3 파일. 파일이 있는 날짜만 교체한다(없는 날짜를 공백으로 오인해 지우지 않음).
+    _src_base = (_cron_source_url("sync-sales-records") or SALES_S3_BASE_URL).strip()
+    if _src_base and not _src_base.endswith("/"):
+        _src_base += "/"
+    applied_dates = []
+    missing_dates = []
+    errors = []
+    total_inserted = 0
+    for d8, iso in date_pairs:
+        filename = f"유비플러스_판매내역_{d8}.csv"
+        url = _src_base + urllib.parse.quote(filename)
+        item = {"date": iso, "url": url}
+        try:
+            try:
+                raw = await asyncio.to_thread(_sales_http_get, url)
+            except urllib.error.HTTPError as he:
+                if he.code in (403, 404):
+                    item.update({"status": "missing", "note": "S3 파일 없음 — 기존 데이터 유지"})
+                    missing_dates.append(iso)
+                    result["results"].append(item)
+                    continue
+                raise
+            rows, skipped = _parse_sales_csv(raw)
+            rows = [r for r in rows if r[0] == iso]
+            sub = {}
+            _apply_sales_rows(rows, skipped, now_iso, [iso], sub, f"{iso} S3 backup", allow_empty=True)
+            inserted = int(sub.get("inserted") or 0)
+            total_inserted += inserted
+            applied_dates.append(iso)
+            item.update({"status": "success", "inserted": inserted, "skipped": len(skipped)})
+        except Exception as e:
+            err_msg = str(e)[:300]
+            item.update({"status": "error", "error": err_msg})
+            errors.append(f"{iso}: {err_msg}")
+        result["results"].append(item)
+
+    result.update({
+        "source": "s3-backup", "applied_dates": applied_dates,
+        "missing_dates": missing_dates, "inserted": total_inserted,
+    })
+    if applied_dates:
+        result["status"] = "partial" if (missing_dates or errors) else "ok"
+        _sales_rolling_set_status("s3-backup", start_iso, end_iso, total_inserted)
+    else:
+        result["status"] = "missing_or_error"
+    if errors:
+        result["error"] = "; ".join(errors)[:500]
+        report_cron_failure("sync-sales-latest", result["error"])
+    elif not applied_dates:
+        report_cron_failure(
+            "sync-sales-latest",
+            f"{start_iso}~{end_iso} rolling 판매 수신 실패 — PC 페이로드와 S3 백업 파일이 모두 없습니다."
+        )
     return result
 
 
@@ -28223,6 +28388,84 @@ def _payment_log_insert(log: dict) -> None:
         pass
 
 
+def _payment_live_local_health(target_iso: str, now_naive=None) -> tuple:
+    """로컬 PC가 올린 15분 최신본(L)이 신선한지 확인한다.
+    payment_sync_log의 pc 계열 성공 또는 아직 소비되지 않은 신선한 L 페이로드를 정상으로 본다."""
+    if now_naive is None:
+        now_naive = _kst_now().replace(tzinfo=None)
+    target8 = str(target_iso or "").replace("-", "")
+    latest_ts = None
+    latest_desc = ""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT run_at, source FROM payment_sync_log "
+            "WHERE slot='L' AND target_date=? AND status='success' "
+            "AND source IN ('pc-local','pc-fallback') ORDER BY run_at DESC LIMIT 1",
+            (target_iso,)
+        ).fetchone()
+        if row:
+            latest_ts = row["run_at"]
+            latest_desc = f"로컬 수신 성공 {row['run_at']}"
+        fb = conn.execute(
+            "SELECT created_at FROM fallback_payloads "
+            "WHERE job='sync-payment-records' AND target_key=? AND consumed_at IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (target8 + ":L",)
+        ).fetchone()
+        if fb:
+            dt_log = _payment_parse_kst_ts(latest_ts)
+            dt_fb = _payment_parse_kst_ts(fb["created_at"])
+            if dt_fb and (dt_log is None or dt_fb > dt_log):
+                latest_ts = fb["created_at"]
+                latest_desc = f"로컬 페이로드 대기 {fb['created_at']}"
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return False, "로컬 최신본 상태 확인 실패", ""
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    dt = _payment_parse_kst_ts(latest_ts)
+    if not dt:
+        return False, "로컬 15분 최신본 성공 기록이 없습니다", ""
+    age_min = (now_naive - dt).total_seconds() / 60
+    if 0 <= age_min <= PAYMENT_LIVE_PAYLOAD_FRESH_MIN:
+        return True, f"{latest_desc} ({age_min:.0f}분 전)", latest_ts
+    return False, f"로컬 15분 최신본이 {age_min:.0f}분 전에 멈춰 있습니다", latest_ts
+
+
+def _payment_cleanup_old_records(result: dict, kst_now) -> None:
+    """payment_records/payment_sync_log 보관기간 정리. 적재 성공 여부와 독립적으로 실행한다."""
+    from datetime import timedelta
+    try:
+        cutoff = (kst_now - timedelta(days=PAYMENT_RETENTION_DAYS)).strftime("%Y-%m-%d")
+        old_cnt = 0
+        conn = get_conn()
+        try:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM payment_records WHERE pay_date < ?", (cutoff,)
+            ).fetchone()
+            old_cnt = int(cnt_row["c"]) if cnt_row else 0
+            if old_cnt > 0:
+                conn.execute("DELETE FROM payment_records WHERE pay_date < ?", (cutoff,))
+            conn.execute("DELETE FROM payment_sync_log WHERE target_date < ?", (cutoff,))
+            conn.commit()
+        finally:
+            conn.close()
+        result["retention_cutoff"] = cutoff
+        result["deleted_old"] = old_cnt
+    except Exception as e:
+        err_msg = str(e)[:500]
+        result["retention_error"] = err_msg
+        report_cron_failure("cleanup-payment-records", err_msg)
+
+
 async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
     """결제내역 CSV를 받아 payment_records에 슬롯별 스냅샷으로 적재하고, 100일 지난 데이터를 삭제한다.
     - slot: '21' / '22' / '24'. 24시 슬롯(00:10 호출)은 전날 파일을, 21·22시 슬롯은 당일 파일을 처리한다.
@@ -28254,6 +28497,23 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
         "source": "manual" if manual else "auto", "status": "fail", "rows": None, "prev_rows": None,
         "lm": "", "etag": "", "size": None, "max_pay": "", "freshness": "unknown", "note": "", "error": "",
     }
+
+    # 로컬 PC 15분 수집(L)이 신선하면 번호 슬롯은 백업이 필요 없으므로 S3를 읽지 않고 건너뛴다.
+    # 로컬이 멈췄을 때만 기존처럼 서버가 S3에서 슬롯 스냅샷을 만든다.
+    if not manual:
+        local_ok, local_reason, local_seen = _payment_live_local_health(target_iso, kst_now.replace(tzinfo=None))
+        if local_ok:
+            result["status"] = "skipped"
+            result["backup_skipped"] = True
+            result["note"] = "로컬 PC 15분 수집이 정상이라 서버 백업 슬롯을 건너뛰었습니다: " + local_reason
+            log.update({
+                "status": "skipped", "freshness": "ok",
+                "note": "서버 백업 건너뜀 — 로컬 최신본 정상 (" + local_reason + ")",
+                "error": "",
+            })
+            _payment_log_insert(log)
+            _payment_cleanup_old_records(result, kst_now)
+            return result
 
     # 1) 다운로드 + 적재
     try:
@@ -28350,27 +28610,7 @@ async def _sync_payment_records(slot: str, target_date: str = "") -> dict:
     _payment_log_insert(log)
 
     # 2) 보관기간(100일) 지난 데이터 삭제 — 적재 성공 여부와 무관하게 실행
-    try:
-        cutoff = (kst_now - timedelta(days=PAYMENT_RETENTION_DAYS)).strftime("%Y-%m-%d")
-        old_cnt = 0
-        conn = get_conn()
-        try:
-            cnt_row = conn.execute(
-                "SELECT COUNT(*) AS c FROM payment_records WHERE pay_date < ?", (cutoff,)
-            ).fetchone()
-            old_cnt = int(cnt_row["c"]) if cnt_row else 0
-            if old_cnt > 0:
-                conn.execute("DELETE FROM payment_records WHERE pay_date < ?", (cutoff,))
-            conn.execute("DELETE FROM payment_sync_log WHERE target_date < ?", (cutoff,))
-            conn.commit()
-        finally:
-            conn.close()
-        result["retention_cutoff"] = cutoff
-        result["deleted_old"] = old_cnt
-    except Exception as e:
-        err_msg = str(e)[:500]
-        result["retention_error"] = err_msg
-        report_cron_failure("cleanup-payment-records", err_msg)
+    _payment_cleanup_old_records(result, kst_now)
 
     return result
 
@@ -28470,26 +28710,21 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
             s3_age_min = (now_naive - s3_lm).total_seconds() / 60 if s3_lm else None
             s3_fresh = s3_lm is not None and 0 <= s3_age_min <= PAYMENT_LIVE_S3_FRESH_MIN
 
-            # 3) 소스 중재 — 더 신선한 쪽을 택한다
+            # 3) 소스 중재 — 신선한 로컬 PC 페이로드가 있으면 무조건 메인으로 사용한다.
+            # 로컬 페이로드가 없거나 45분 이상 오래됐을 때만 서버가 S3를 백업 소스로 사용한다.
             use_raw, source, note_extra = None, "", ""
-            if raw is not None:
-                if fb_fresh and fb_text is not None and (
-                        not s3_fresh or (fb_created and s3_lm and fb_created > s3_lm)):
-                    use_raw = fb_text.encode("utf-8")
-                    source = "pc-fallback"
-                    note_extra = f"PC fallback 사용(S3 {'오래됨' if not s3_fresh else '보다 최신'})"
-                    _fallback_take("sync-payment-records", target_key)
-                else:
-                    use_raw = raw
-                    source = "s3"
-                    if fb is not None:
-                        _fallback_discard("sync-payment-records", target_key)
-                        note_extra = "PC 페이로드는 S3가 신선하여 미사용 처리"
-            elif fb_fresh and fb_text is not None:
+            if fb_fresh and fb_text is not None:
                 use_raw = fb_text.encode("utf-8")
-                source = "pc-fallback"
-                note_extra = f"PC fallback 사용(S3 {s3_status})"
+                source = "pc-local"
+                note_extra = "로컬 PC 15분 수집 사용(메인)"
                 _fallback_take("sync-payment-records", target_key)
+            elif raw is not None:
+                use_raw = raw
+                source = "s3"
+                note_extra = "서버 S3 백업 사용(신선한 로컬 페이로드 없음)"
+                if fb is not None:
+                    _fallback_discard("sync-payment-records", target_key)
+                    note_extra += "; 오래된 로컬 페이로드는 미사용 처리"
             else:
                 item.update({"status": "missing", "note": "파일이 아직 없습니다.", "s3_status": s3_status})
                 miss_note = "15분 최신본 파일 없음"
@@ -33659,6 +33894,41 @@ async def cron_sync_sales_records(request: Request, date: str = ""):
     return JSONResponse(status_code=500 if failed else 200, content=result)
 
 
+@app.get("/api/cron/sync-sales-latest")
+async def cron_sync_sales_latest(request: Request, end_date: str = ""):
+    import re
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("sync-sales-latest"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    end_date = (end_date or "").strip()
+    if end_date and not re.fullmatch(r"\d{8}", end_date):
+        return JSONResponse(status_code=400, content={"detail": "end_date는 YYYYMMDD 형식이어야 합니다."})
+    result = await _sync_sales_latest(end_date)
+    failed = result.get("status") in ("error", "missing_or_error")
+    return JSONResponse(status_code=500 if failed else 200, content=result)
+
+
+@app.get("/api/cron/rollup-monthly-actuals")
+async def cron_rollup_monthly_actuals(request: Request, months: str = ""):
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if cron_secret and auth_header != f"Bearer {cron_secret}":
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("rollup-monthly-actuals"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    try:
+        from rollup_actuals import rollup_months
+        result = rollup_months(months or None)
+        return JSONResponse(status_code=500 if result.get("status") == "partial_error" else 200, content=result)
+    except Exception as e:
+        err_msg = str(e)[:500]
+        report_cron_failure("rollup-monthly-actuals", err_msg)
+        return JSONResponse(status_code=500, content={"status": "error", "error": err_msg})
+
+
 @app.get("/api/cron/sync-raw-inventory")
 async def cron_sync_raw_inventory(request: Request):
     # Vercel Cron 요청 검증 (Authorization 헤더로 비인가 접근 차단)
@@ -34137,6 +34407,28 @@ async def _fetch_and_process_purchase_records_csv():
                 else:
                     errors.append(f"연결된 발주내역 삭제 실패: {str(herr)[:200]}")
 
+        # 원본 purchase_records는 365일까지만 보관한다. 월별 영구 집계는 rollup 테이블이 담당한다.
+        try:
+            purchase_cutoff = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
+            conn.execute(
+                "DELETE FROM purchase_link WHERE record_id IN "
+                "(SELECT id FROM purchase_records WHERE purchase_datetime < ?)",
+                (purchase_cutoff,)
+            )
+            cur = conn.execute(
+                "DELETE FROM purchase_records WHERE purchase_datetime < ?",
+                (purchase_cutoff,)
+            )
+            old_purchase_deleted = cur.rowcount if hasattr(cur, "rowcount") else 0
+            conn.commit()
+            if old_purchase_deleted:
+                result_deleted_old = int(old_purchase_deleted)
+            else:
+                result_deleted_old = 0
+        except Exception as retention_e:
+            result_deleted_old = 0
+            errors.append(f"구매내역 보관기간 정리 실패: {str(retention_e)[:120]}")
+
         conn.close()
 
         # 매칭/링크 동기화 — 실패해도 구매내역 수신 자체는 성공으로 반환
@@ -34148,6 +34440,7 @@ async def _fetch_and_process_purchase_records_csv():
 
         return {"success": success, "skipped": skipped, "errors": errors[:10],
                 "deleted": deleted_count, "history_deleted": history_deleted_count,
+                "retention_deleted": result_deleted_old,
                 "links": link_stats, "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
@@ -34203,9 +34496,12 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
     if job in ("sync-raw-inventory", "sync-purchase-records"):
         target_key = "latest"
     elif job == "sync-sales-records":
-        if not _re.fullmatch(r"\d{8}", target):
-            return JSONResponse(status_code=400, content={"detail": "sales target은 YYYYMMDD 형식이어야 합니다."})
-        target_key = target
+        if _re.fullmatch(r"\d{8}", target):
+            target_key = target
+        elif _re.fullmatch(r"rolling\d+:\d{8}", target):
+            target_key = target
+        else:
+            return JSONResponse(status_code=400, content={"detail": "sales target은 YYYYMMDD 또는 rolling14:YYYYMMDD 형식이어야 합니다."})
     else:  # sync-payment-records
         if not _re.fullmatch(r"\d{8}:(21|22|24|L)", target):
             return JSONResponse(status_code=400, content={"detail": "payment target은 YYYYMMDD:슬롯(21|22|24|L) 형식이어야 합니다."})
@@ -34254,6 +34550,10 @@ async def cron_fallback_status(authorization: str = Header(default="")):
                 "note": "csv_seen_at/updated_at 최신값",
             },
         }
+        sales_roll_pc = _scalar("SELECT value AS v FROM system_settings WHERE key='sales_rolling_last_pc_success'") or ""
+        sales_roll_ok = _scalar("SELECT value AS v FROM system_settings WHERE key='sales_rolling_last_success'") or ""
+        sales_roll_source = _scalar("SELECT value AS v FROM system_settings WHERE key='sales_rolling_last_source'") or ""
+        sales_roll_window = _scalar("SELECT value AS v FROM system_settings WHERE key='sales_rolling_last_window'") or ""
         pending = conn.execute(
             "SELECT job, target_key, created_at FROM fallback_payloads "
             "WHERE consumed_at IS NULL ORDER BY id DESC LIMIT 20").fetchall()
@@ -34262,40 +34562,51 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             "WHERE consumed_at IS NOT NULL AND consumed_at >= ?",
             ((_kst_now() - _td(days=1)).strftime("%Y-%m-%d %H:%M:%S"),)
         ).fetchone()
-        # PC 라이브 결제수신 필요 여부 — 오늘 날짜의 L 슬롯이 '신선한 S3'로 최근에 채워졌는지로 판정한다.
-        # S3 파일이 15분 덮어쓰기로 정상 동작하면 PC는 아무것도 안 해도 되고(needed=False),
-        # S3가 없거나 오래됐거나 서버 크론 자체가 안 돌면 needed=True가 되어 PC가 자동 투입된다.
+        # 로컬 PC 라이브 결제수신 상태. 새 구조에서는 PC 15분 수집이 메인이고,
+        # 서버의 S3 수신은 신선한 PC 데이터가 없을 때만 사용하는 백업이다.
+        # needed=True는 구형 watchdog과의 호환용이다(구형 watchdog도 PC를 항상 실행하게 된다).
         today_iso = _kst_now().strftime("%Y-%m-%d")
         live_row = conn.execute(
-            "SELECT run_at, s3_last_modified FROM payment_sync_log "
-            "WHERE slot='L' AND target_date=? AND status='success' AND source='s3' "
+            "SELECT run_at, s3_last_modified, source FROM payment_sync_log "
+            "WHERE slot='L' AND target_date=? AND status='success' "
             "ORDER BY run_at DESC LIMIT 1", (today_iso,)).fetchone()
     finally:
         conn.close()
 
     now_naive = _kst_now().replace(tzinfo=None)
+    local_ok, local_reason, local_seen = _payment_live_local_health(today_iso, now_naive)
     live_needed = True
-    live_reason = "오늘 날짜의 S3 최신본 수신 성공이 없습니다(S3 파일 미생성 또는 크론 미실행)."
-    if live_row:
-        run_dt = _payment_parse_kst_ts(live_row["run_at"])
-        lm_dt = _payment_parse_kst_ts(live_row["s3_last_modified"])
-        if run_dt and lm_dt:
-            run_age_min = (now_naive - run_dt).total_seconds() / 60
-            lm_lag_min = (run_dt - lm_dt).total_seconds() / 60
-            if run_age_min <= PAYMENT_LIVE_PAYLOAD_FRESH_MIN and -15 <= lm_lag_min <= PAYMENT_LIVE_S3_FRESH_MIN + 15:
-                live_needed = False
-                live_reason = f"S3 최신본 정상 수신 중 (마지막 {live_row['run_at']}, 파일 갱신 {live_row['s3_last_modified']})"
-            elif run_age_min > PAYMENT_LIVE_PAYLOAD_FRESH_MIN:
-                live_reason = f"S3 최신본 마지막 성공이 {run_age_min:.0f}분 전 — 크론 중단 또는 S3 중단 가능성"
-            else:
-                live_reason = f"S3 파일이 신선하지 않습니다(파일 갱신이 수신 시각보다 {lm_lag_min:.0f}분 이전) — 15분 덮어쓰기 미동작 가능성"
+    live_reason = "로컬 PC 15분 수집이 메인입니다. " + local_reason
+
+    sales_pc_dt = _payment_parse_kst_ts(sales_roll_pc)
+    sales_pc_age_h = ((now_naive - sales_pc_dt).total_seconds() / 3600) if sales_pc_dt else None
+    sales_needed = sales_pc_dt is None or sales_pc_age_h is None or sales_pc_age_h > SALES_ROLLING_PAYLOAD_FRESH_HOURS
+    if sales_pc_dt is None:
+        sales_reason = "로컬 PC rolling 판매 수신 성공 기록이 없습니다."
+    elif sales_needed:
+        sales_reason = f"로컬 PC rolling 판매 마지막 성공이 {sales_pc_age_h:.1f}시간 전입니다."
+    else:
+        sales_reason = f"로컬 PC rolling 판매 정상 수신 중 (마지막 {sales_roll_pc})"
 
     return {
         "jobs": jobs,
+        "sales_rolling": {
+            "needed": sales_needed,
+            "reason": sales_reason,
+            "last_pc_success": sales_roll_pc,
+            "last_success": sales_roll_ok,
+            "last_source": sales_roll_source,
+            "last_window": sales_roll_window,
+        },
         "payment_live": {
             "needed": live_needed,
             "reason": live_reason,
-            "last_s3_run_at": live_row["run_at"] if live_row else "",
+            "pc_primary": True,
+            "local_fresh": local_ok,
+            "local_last_seen": local_seen,
+            "server_backup_needed": not local_ok,
+            "last_live_run_at": live_row["run_at"] if live_row else "",
+            "last_live_source": live_row["source"] if live_row else "",
             "last_s3_file_modified": live_row["s3_last_modified"] if live_row else "",
         },
         "pending_payloads": [dict(r) for r in pending],
@@ -37824,9 +38135,10 @@ def _cron_source_url(job: str) -> str:
 # 크론 작업 메타: (path, 이름, 설명, 스케줄, 그룹, 실패로그 prefix, 수동실행 가능)
 CRON_MANAGE_JOBS = [
     # ── 외부 데이터 수신 ──
-    ("sync-payment-records", "결제내역 수신", "유비플러스 결제내역 CSV → payment_records (21/22/24시 슬롯). S3 정상이면 S3, 실패/구형이면 PC fallback 소비", "슬롯별 매일", "외부 데이터 수신", "sync-payment-records", True),
-    ("sync-payment-latest", "결제내역 15분 최신본 수신", "최근 7일 결제내역 최신본 → payment_records 슬롯 L. S3 신선하면 S3, 아니면 PC 라이브 페이로드 소비(취소/환불 추적용)", "15분마다", "외부 데이터 수신", "sync-payment-latest", True),
-    ("sync-sales-records", "판매내역 수신", "유비플러스 판매내역 CSV → sales_records (전날분). S3 우선, PC fallback 페이로드 있으면 대체 소비", "매일", "외부 데이터 수신", "sync-sales-records", True),
+    ("sync-payment-records", "결제내역 서버 백업 수신", "로컬 PC 15분 수집이 멈췄을 때만 S3에서 21/22/24시 슬롯 스냅샷 적재. 로컬 최신본이 신선하면 자동으로 건너뜀", "백업 매일 20:36/22:06/00:06", "외부 데이터 수신", "sync-payment-records", True),
+    ("sync-payment-latest", "결제내역 로컬 15분 수신 반영", "로컬 PC가 올린 최근 7일 결제내역을 payment_records 슬롯 L에 반영(메인). 신선한 로컬 페이로드가 없을 때만 서버가 S3로 백업 수신", "15분마다 소비/백업 확인", "외부 데이터 수신", "sync-payment-latest", True),
+    ("sync-sales-records", "판매내역 일별 수신(백업)", "유비플러스 판매내역 일별 CSV → sales_records. rolling 수신의 백업/수동 재적재 경로", "백업/수동", "외부 데이터 수신", "sync-sales-records", True),
+    ("sync-sales-latest", "판매내역 14일 rolling 수신", "로컬 PC 유비플러스 추출본을 주본으로 최근 14일을 날짜별 교체. PC가 끊기면 일별 S3를 백업으로 사용", "매일", "외부 데이터 수신", "sync-sales-latest", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
     ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존). DB 직접 접속 실패 시 SOAP 경로 자동 전환", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
@@ -37841,6 +38153,7 @@ CRON_MANAGE_JOBS = [
     ("check-qr-raw-mismatch", "QR-RAW 불일치 검사", "재고 불일치 감지 → 알림", "3시간마다", "알림/리마인더", "check-qr-raw-mismatch", False),
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
     # ── 집계/정리 ──
+    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 원본 365일 삭제 후에도 예산 실적 유지", "매일", "집계/정리", "rollup-monthly-actuals", True),
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
     ("snapshot-safety-stock", "안전재고 자동/수동 스냅샷", "자동 계산값과 기존 수동 안전재고를 매일 저장해 불일치 추이 추적", "매일 1회", "집계/정리", "snapshot-safety-stock", True),
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),
@@ -37969,6 +38282,11 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
             recent_html = _ago_badge(t)
             sd = sales_last["sale_date"] if sales_last else None
             status_html = (f'최신 판매일: {sd}<br>' if sd else '') + _ago_badge(t)
+        elif path == "sync-sales-latest":
+            t = sales_last["loaded_at"] if sales_last else None
+            recent_html = _ago_badge(t)
+            sd = sales_last["sale_date"] if sales_last else None
+            status_html = (f'rolling 최신 판매일: {sd}<br>' if sd else '') + _ago_badge(t)
         elif path == "sync-raw-inventory":
             t = raw_last["t"] if raw_last else None
             recent_html = _ago_badge(t)
@@ -38089,19 +38407,19 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
     <div class="card" style="background:#FFFBEB;border:1px solid #FDE68A;">
       <div style="font-size:14px;font-weight:bold;margin-bottom:4px;">💻 PC 로컬 수집 스크립트 (fallback)</div>
       <p style="font-size:12px;color:#92400E;line-height:1.6;margin-bottom:8px;">
-        S3 외부 파이프라인 장애 시 <b>사무실 PC</b>(C:/Users/PETDOC/ubiplus/)가 유비플러스 DB를 직접 읽어
-        서버로 POST하는 백업 경로입니다. 평시에는 S3가 우선이고, PC는 watchdog이 stale을 감지할 때만 동작합니다.<br>
+        <b>결제내역은 사무실 PC의 15분 로컬 수집이 메인</b>입니다. 서버는 신선한 로컬 데이터가 없을 때만 S3 백업을 사용합니다.
+        재고/판매/구매는 기존대로 S3가 우선이고 PC는 watchdog이 stale을 감지할 때만 동작합니다.<br>
         · DB 접속: 직접 MSSQL 우선 → 실패 시 adowebService SOAP 자동 전환 (SELECT 전용)<br>
-        · 상태 확인: <code>GET /api/cron/fallback-status</code> (Bearer CRON_SECRET)<br>
+        · 결제 예약작업: <code>UbiPlus-Payment-Live-Export</code> · 상태 확인: <code>GET /api/cron/fallback-status</code> (Bearer CRON_SECRET)<br>
         · 대기 페이로드: <b>{fb_pending["c"] if fb_pending else 0}건</b> · 최근 24시간 소비: <b>{fb_consumed["c"] if fb_consumed else 0}건</b>
       </p>
       <table style="font-size:12px;">
         <thead><tr><th>구분</th><th>스크립트 (C:/Users/PETDOC/ubiplus/)</th><th>서버 엔드포인트</th><th>스케줄</th></tr></thead>
         <tbody>
-          <tr><td>재고 fallback</td><td><code>stock_export.py</code></td><td>POST fallback-ingest?job=sync-raw-inventory</td><td rowspan="4">watchdog 30분 감지 시</td></tr>
-          <tr><td>판매 fallback</td><td><code>sale_export.py</code></td><td>POST fallback-ingest?job=sync-sales-records&target=YYYYMMDD</td></tr>
-          <tr><td>결제 fallback</td><td><code>payment_export.py</code></td><td>POST fallback-ingest?job=sync-payment-records&target=YYYYMMDD:슬롯</td></tr>
-          <tr><td>구매 fallback</td><td><code>purchase_export.py</code></td><td>POST fallback-ingest?job=sync-purchase-records</td></tr>
+          <tr><td>재고 fallback</td><td><code>stock_export.py</code></td><td>POST fallback-ingest?job=sync-raw-inventory</td><td>watchdog 15분 감지 시</td></tr>
+          <tr><td>판매 fallback</td><td><code>sale_export.py</code></td><td>POST fallback-ingest?job=sync-sales-records&target=YYYYMMDD</td><td>watchdog 15분 감지 시</td></tr>
+          <tr><td>결제 로컬 수집(메인)</td><td><code>payment_export.py --live</code></td><td>POST fallback-ingest?job=sync-payment-records&target=YYYYMMDD:L</td><td>15분마다</td></tr>
+          <tr><td>구매 fallback</td><td><code>purchase_export.py</code></td><td>POST fallback-ingest?job=sync-purchase-records</td><td>watchdog 15분 감지 시</td></tr>
           <tr><td>상품마스터</td><td><code>product_master_export.py</code></td><td>POST /api/cron/upload-product-master</td><td>매일 10:10</td></tr>
           <tr><td>거래처마스터</td><td><code>vendor_export.py</code></td><td>POST /api/cron/upload-vendor-master</td><td>매일 10:30</td></tr>
           <tr><td>watchdog/오케스트레이터</td><td><code>fallback_watchdog.py</code> · <code>fallback_backfill.py</code></td><td>GET /api/cron/fallback-status</td><td>30분 / 수동 백필</td></tr>
