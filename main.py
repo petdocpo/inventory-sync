@@ -987,15 +987,24 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
     if not _cron_job_enabled("cleanup-old-data"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
+    def _retention_days(key, fallback):
+        try:
+            days = dbcat.get_retention_info(key).get("days")
+            return int(days) if days else int(fallback)
+        except Exception:
+            return int(fallback)
+
+    # 보관기한은 db_table_catalog.py가 단일 기준이다.
+    # 여기 값을 바꾸면 실제 cleanup과 /master/db-admin 표시가 함께 바뀐다.
     targets = [
-        ("scan_log", "scanned_at", 100, True),
-        ("adjustment_log", "adjusted_at", 100, True),
-        ("notification_events", "created_at", 100, False),
-        ("purchase_tracking_snapshot", "created_at", 180, True),
-        ("raw_inventory_history", "synced_at", 90, True),
-        ("scan_view_log", "viewed_at", 7, False),
-        ("scan_probe_log", "probed_at", 30, False),
-        ("safety_stock_daily_snapshot", "snapshot_date", 60, True),
+        ("scan_log", "scanned_at", _retention_days("public.scan_log", 40), True),
+        ("adjustment_log", "adjusted_at", _retention_days("public.adjustment_log", 100), True),
+        ("notification_events", "created_at", _retention_days("public.notification_events", 100), False),
+        ("purchase_tracking_snapshot", "created_at", _retention_days("public.purchase_tracking_snapshot", 180), True),
+        ("raw_inventory_history", "synced_at", _retention_days("public.raw_inventory_history", 90), True),
+        ("scan_view_log", "viewed_at", _retention_days("public.scan_view_log", 7), False),
+        ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
+        ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
     ]
 
     results = {}

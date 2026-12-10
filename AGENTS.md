@@ -25,6 +25,6 @@
 ## DB 관리 페이지 (2026-12-10 구현)
 
 - 경로: `/master/db-admin` (마스터 → 기타설정 → DB 관리). 테이블명/쉬운 의미/실제 사용·적재 루트/보관 기한/최근 기준 월 환산 적재량/현재 크기·행수를 라이브 조회한다.
-- 테이블 주석·보관정책·적재량 측정 규칙은 `db_table_catalog.py`에 있다. `_verify_out/_db_annotations.py`를 운영 코드용으로 옮긴 것이므로 새 테이블이 생기면 여기에 주석을 추가한다.
+- 테이블 주석·보관정책·적재량 측정 규칙은 `db_table_catalog.py`에 있다. `_verify_out/_db_annotations.py`를 운영 코드용으로 옮긴 것이므로 새 테이블이 생기면 여기에 주석을 추가한다. cleanup-old-data가 참조하는 테이블의 보관일수도 이 파일이 단일 기준이므로 여기만 바꾸면 실제 삭제 주기와 DB 관리 페이지 표시가 함께 바뀐다.
 - 적재량은 날짜 컬럼 기준 최근 30일(보관기한이 더 짧으면 그 일수)을 측정해 30일로 환산한다. 기본 캐시 10분(`DB_ADMIN_CACHE_TTL_SECONDS`). 수치는 추정치다.
 - 참고: sales_records·purchase_records는 보관 무제한(2026-12-10). scan_view_log 7일. purchase_history는 inventory UI가 사용하는 외부 Supabase 원본과 inventory DB의 로컬 테이블이 따로 있어 이중 구조다.
