@@ -29828,9 +29828,13 @@ setTimeout(poll,5000);setInterval(poll,60000);
 """ % cfg
 
 
-def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key: str) -> dict:
-    """한 지점의 마감 기준 결제내역을 스냅샷 우선으로 묶음별 순건수/순금액으로 집계한다."""
-    rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
+def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key: str, live_only: bool = False) -> dict:
+    """한 지점의 마감 기준 결제내역을 묶음별 순건수/순금액으로 집계한다.
+    기본은 스냅샷 우선(마감 기준). live_only=True면 라이브 payment_records만 읽는다(마감 후 변경 확인의 현재 쪽)."""
+    if live_only:
+        _s, rows = _payment_live_rows(conn, pay_date, branch_key, slot)
+    else:
+        rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
     groups = {}
     for r in rows:
         g = _closing_group(r.get("card_company"))
@@ -29842,9 +29846,12 @@ def _closing_payment_groups_for_slot(conn, pay_date: str, slot: str, branch_key:
     return groups
 
 
-def _closing_payment_detail_rows(conn, pay_date: str, slot: str, branch_key: str) -> list:
-    """한 지점의 마감 기준 결제 원시행을 스냅샷 우선으로 돌려준다."""
-    rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
+def _closing_payment_detail_rows(conn, pay_date: str, slot: str, branch_key: str, live_only: bool = False) -> list:
+    """한 지점의 마감 기준 결제 원시행. 기본은 스냅샷 우선, live_only=True면 라이브 payment_records만 읽는다."""
+    if live_only:
+        _s, rows = _payment_live_rows(conn, pay_date, branch_key, slot)
+    else:
+        rows, _meta = _payment_rows_for_branch_date(conn, pay_date, branch_key, slot)
     excluded = set(CLOSING_EXCLUDED_BRANCHES)
     rows = [dict(r) for r in rows if _closing_norm(r.get("branch_name")) not in excluded]
     rows.sort(key=lambda r: (str(r.get("pay_datetime") or ""), str(r.get("receipt_no") or ""), str(r.get("approval_no") or "")))
@@ -31249,7 +31256,7 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                 snap = _json.loads(sv["snapshot_json"] or "{}")
             except Exception:
                 snap = {}
-            cur_groups = _closing_payment_groups_for_slot(conn, sel_date, sel_slot, sv["branch_key"])
+            cur_groups = _closing_payment_groups_for_slot(conn, sel_date, sel_slot, sv["branch_key"], live_only=True)
             base_slot = str(sv["payment_slot"] or "")
             snap_rows = snap.get("rows", [])
             embedded_payment_rows = snap.get("payment_rows")
@@ -31259,7 +31266,7 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
             else:
                 # 이전 마감분은 스냅샷에 원시행이 없으므로 보관 중인 당시 슬롯을 사용한다.
                 base_detail_rows = _closing_payment_detail_rows(conn, sel_date, base_slot, sv["branch_key"])
-            cur_detail_rows = _closing_payment_detail_rows(conn, sel_date, sel_slot, sv["branch_key"])
+            cur_detail_rows = _closing_payment_detail_rows(conn, sel_date, sel_slot, sv["branch_key"], live_only=True)
             snap_has_payment = any(int(sr.get("pay_cnt") or 0) != 0 or int(sr.get("pay_amt") or 0) != 0 for sr in snap_rows)
             baseline_missing = bool((not has_embedded_rows) and base_slot and snap_has_payment and not base_detail_rows)
             txn_diffs = [] if baseline_missing else _closing_payment_diff_rows(base_detail_rows, cur_detail_rows)
