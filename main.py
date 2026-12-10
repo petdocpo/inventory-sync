@@ -986,7 +986,6 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
     targets = [
-        ("purchase_records", "created_at", 365, True),
         ("scan_log", "scanned_at", 100, True),
         ("adjustment_log", "adjusted_at", 100, True),
         ("notification_events", "created_at", 100, False),
@@ -27202,7 +27201,7 @@ async def _sync_sales_records(target_date: str = "") -> dict:
                 "SELECT COUNT(*) AS c FROM sales_records WHERE sale_date < ?", (cutoff,)
             ).fetchone()
             old_cnt = int(cnt_row["c"]) if cnt_row else 0
-            if old_cnt > 0:
+            if False and old_cnt > 0:  # 보관기한 무제한(2026-12-10) — 판매/요약 삭제 안 함
                 conn.execute("DELETE FROM sales_records WHERE sale_date < ?", (cutoff,))
             conn.execute("DELETE FROM sales_excluded_summary WHERE sale_date < ?", (cutoff,))
             conn.commit()
