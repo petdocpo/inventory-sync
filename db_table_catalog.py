@@ -243,9 +243,6 @@ TABLE_ANNOTATIONS = {
     'public.hq_bonus_log_backup_20260724': ('HQ 보정 로그 백업 (2026-07-24)',
         '수동 백업', '1회성', '없음', '삭제 검토 가능'),
     # ──────────────────────── sbz: 동기화/미러 ────────────────────────
-    'sbz.remote_payments': ('public 결제내역 복사본 (미러)',
-        'sync engine sync_payments', '⚠ 동기화 중단됨 (마지막 11/26)',
-        '없음', '⚠ 6.7MB stale — 미러 제거 또는 public 직접 읽기 전환 검토(P2)'),
     'sbz.remote_statement_uploads': ('public 명세서 업로드 복사본',
         'sync engine sync_statements', '⚠ 동기화 중단됨', '없음', 'P2 미러 정리 대상'),
     'sbz.remote_statement_rows': ('public 명세서 행 복사본',
@@ -371,6 +368,9 @@ RETENTION_OVERRIDES = {
 }
 
 MEASURE_SKIP_REASONS = {
+    'public.monthly_sales_actual': '월별 집계를 DELETE+INSERT로 재계산',
+    'public.monthly_purchase_actual': '월별 집계를 DELETE+INSERT로 재계산',
+    'public.monthly_branch_case_actual': '월별 집계를 DELETE+INSERT로 재계산',
     'public.raw_inventory': '최신 스냅샷을 DELETE+INSERT로 교체',
     'public.inventory': '현재 재고값을 UPDATE',
     'public.hq_bonus_log': '현재 보정 상태를 UPDATE',
@@ -400,7 +400,6 @@ METRIC_COLUMN_OVERRIDES = {
     'public.safety_stock_daily_snapshot': 'snapshot_date',
     'public.stock_daily_snapshot': 'snap_date',
     'public.hq_bonus_log': 'hq_date',
-    'sbz.remote_payments': 'synced_at',
     'public.rollup_dirty_month': 'requested_at',
 }
 

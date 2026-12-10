@@ -21452,6 +21452,7 @@ def _db_admin_collect_overview(refresh: bool = False) -> dict:
             key=lambda t: t.get("monthly_bytes") or 0,
             reverse=True,
         )[:8]
+        summary["forecasts"] = _db_admin_make_forecasts(tables, generated_at)
         data = {
             "ok": True,
             "error": "",
@@ -21492,6 +21493,12 @@ DB_ADMIN_CSS_JS = """
   .dbadmin-summary-card .lab{font-size:12px;color:#777;margin-bottom:4px;}
   .dbadmin-summary-card .val{font-size:20px;font-weight:800;color:#1E2761;}
   .dbadmin-summary-card .sub{font-size:11px;color:#888;margin-top:4px;}
+  .dbadmin-forecast-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;}
+  .dbadmin-forecast-card{background:#F8FAFF;border:1px solid #C7D2FE;border-radius:10px;padding:12px;}
+  .dbadmin-forecast-card .lab{font-size:12px;color:#555;font-weight:700;}
+  .dbadmin-forecast-card .date{font-size:11px;color:#777;margin-top:2px;}
+  .dbadmin-forecast-card .val{font-size:22px;font-weight:900;color:#1E2761;margin-top:4px;}
+  .dbadmin-forecast-card .sub{font-size:11px;color:#64748B;margin-top:4px;line-height:1.4;}
   .dbadmin-note{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;font-size:12px;color:#475569;line-height:1.55;margin-bottom:12px;}
   .dbadmin-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0;}
   .dbadmin-toolbar input{min-width:220px;flex:1;padding:8px 10px;border:1px solid #CBD5E1;border-radius:8px;font-size:13px;}
@@ -21588,6 +21595,57 @@ def _db_admin_fmt_ts(value) -> str:
         return value.strftime("%m-%d %H:%M")
     text = str(value).replace("T", " ")
     return text[5:16] if len(text) >= 16 else text
+
+
+def _db_admin_add_months(dt, months: int):
+    """월 단위 날짜 이동(말일 초과면 해당 월 말일)."""
+    y = dt.year + (dt.month - 1 + months) // 12
+    m = (dt.month - 1 + months) % 12 + 1
+    mdays = [31, 29 if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) else 28,
+             31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    return dt.replace(year=y, month=m, day=min(dt.day, mdays[m - 1]))
+
+
+def _db_admin_project_table_bytes(item: dict, months: int) -> float:
+    """보관정책을 반영한 대략적인 미래 테이블 크기.
+
+    - 무제한 적재: 현재 크기 + 월 적재량 × 개월
+    - 유한 보관: 월 적재량 × 보관개월을 정상상태로 보고 한 보관주기 안에 수렴한다고 가정
+    - 적재량 측정 불가/현재값 테이블은 현재 크기 유지로 가정
+    """
+    current = float(item.get("total_bytes") or 0)
+    monthly = float(item.get("monthly_bytes") or 0)
+    if monthly <= 0:
+        return current
+    retention_days = item.get("retention_days")
+    if retention_days:
+        retention_months = max(float(retention_days) / 30.0, 1.0 / 30.0)
+        steady = monthly * retention_months
+        convergence = min(1.0, float(months) / retention_months)
+        return steady + (current - steady) * (1.0 - convergence)
+    return current + monthly * float(months)
+
+
+def _db_admin_make_forecasts(tables: list, generated_at: str) -> list:
+    try:
+        base = datetime.strptime(str(generated_at)[:19], "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        base = datetime.now()
+    current_total = sum(float(t.get("total_bytes") or 0) for t in tables)
+    monthly_total = sum(float(t.get("monthly_bytes") or 0) for t in tables)
+    out = []
+    for months in (3, 6, 12):
+        target_dt = _db_admin_add_months(base, months)
+        projected = sum(_db_admin_project_table_bytes(t, months) for t in tables)
+        upper = current_total + monthly_total * months
+        out.append({
+            "months": months,
+            "date": target_dt.strftime("%Y-%m-%d"),
+            "bytes": projected,
+            "delta": projected - current_total,
+            "upper_bytes": upper,
+        })
+    return out
 
 
 @app.get("/master/db-admin", response_class=HTMLResponse)
@@ -21727,6 +21785,26 @@ async def master_db_admin_page(
     </div>
     '''
 
+    forecast_items = []
+    for fc in (summary.get("forecasts") or []):
+        delta = fc.get("delta") or 0
+        delta_sign = "+" if delta >= 0 else "-"
+        forecast_items.append(f'''
+        <div class="dbadmin-forecast-card">
+          <div class="lab">{fc["months"]}개월 후 예상 DB</div>
+          <div class="date">{esc(fc.get("date"))} 기준</div>
+          <div class="val">{_db_admin_fmt_bytes(fc.get("bytes"))}</div>
+          <div class="sub">현재 대비 {delta_sign}{_db_admin_fmt_bytes(abs(delta))} · 단순 상한 {_db_admin_fmt_bytes(fc.get("upper_bytes"))}</div>
+        </div>
+        ''')
+    forecast_html = ""
+    if forecast_items:
+        forecast_html = (
+            '<div style="margin:0 0 14px;"><div style="font-weight:700;font-size:13px;margin-bottom:6px;">보관정책 반영 용량 전망</div>'
+            f'<div class="dbadmin-forecast-grid">{"".join(forecast_items)}</div>'
+            '<div class="dbadmin-mut" style="margin-top:4px;">최근 적재량과 테이블별 보관기한으로 자동 계산한 추정치입니다. 무제한 테이블은 계속 증가하고, 보관기한이 있는 테이블은 정상상태 크기로 수렴한다고 가정합니다.</div></div>'
+        )
+
     top_items = []
     for item in (data.get("top_growth") or [])[:5]:
         top_items.append(
@@ -21763,6 +21841,7 @@ async def master_db_admin_page(
     </div>
     {error_html}
     {summary_html}
+    {forecast_html}
     <div class="dbadmin-note">
       <b>1달 기준 적재량 계산법</b><br>
       날짜 컬럼이 있는 테이블은 최근 30일 동안 남아 있는 행 수를 세어 30일 기준으로 환산합니다.
@@ -31379,13 +31458,35 @@ def _cash_book_collect(conn, month: str):
             b["days"][d] = row
         return row
 
-    # 1) 유비플러스 현금 매출 (슬롯 전체 합산)
-    for r in conn.execute(
-        "SELECT pay_date, REPLACE(branch_name,' ','') bk, "
+    # 1) 유비플러스 현금 매출 — 날짜별 대표 슬롯 1개만 사용한다.
+    # 21/22/24/L 슬롯은 같은 결제의 시간대별 스냅샷이라 전체를 합산하면 중복 계산된다.
+    # 수동 검증 반영 슬롯 M이 있으면 마스터가 확정한 값이므로 최우선으로 본다.
+    def _cash_slot_rank(slot):
+        s = str(slot or "")
+        if s == "M":
+            return (3, 0)
+        if s == "L":
+            return (2, 0)
+        if s.isdigit():
+            return (1, int(s))
+        return (0, 0)
+
+    cash_rows = conn.execute(
+        "SELECT pay_date, snapshot_slot, REPLACE(branch_name,' ','') bk, "
         "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) net_amt "
         "FROM payment_records WHERE pay_date>=? AND pay_date<=? AND pay_type='현금' AND " + ex_sql + " "
-        "GROUP BY pay_date, bk",
-        (month_start, f"{month}-{last_day:02d}", *ex_params)).fetchall():
+        "GROUP BY pay_date, snapshot_slot, bk",
+        (month_start, f"{month}-{last_day:02d}", *ex_params)).fetchall()
+    best_slot = {}
+    for r in cash_rows:
+        key = (r["pay_date"], r["bk"])
+        rank = _cash_slot_rank(r["snapshot_slot"])
+        if key not in best_slot or rank > best_slot[key][0]:
+            best_slot[key] = (rank, str(r["snapshot_slot"] or ""))
+    for r in cash_rows:
+        key = (r["pay_date"], r["bk"])
+        if str(r["snapshot_slot"] or "") != (best_slot.get(key) or (None, ""))[1]:
+            continue
         row = _day(r["bk"], r["pay_date"])
         if row is not None:
             row["sale"] = int(r["net_amt"] or 0)
