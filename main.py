@@ -25,6 +25,7 @@ app = FastAPI()
 
 from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES  # noqa: E402
 from order_policy import effective_order_cycle, resolve_order_cycle, match_vendor_rule  # noqa: E402
+import db_table_catalog as dbcat  # noqa: E402
 
 INVENTORY_EXCLUDED_BRANCH_KEYS = {"본사"}
 
@@ -386,6 +387,7 @@ MENU_DEFINITIONS = {
     "safety-stock": "안전재고 관리",
     "cron-failure-log": "크론 실패 이력",
     "cron-manage": "크론 관리",
+    "db-admin": "DB 관리",
     "stocktake": "지점 월 재고실사(운영팀장)",
     "stocktake-result": "재고실사(결과)",
     "daily-stocktake": "지점 재고 실사 결과",
@@ -21070,6 +21072,16 @@ async def master_page(session_token: str = Cookie(default=None)):
         </div>
       </a>
         """)
+    if menu_allowed("db-admin"):
+        etc_cards.append("""
+      <a href="/master/db-admin" style="text-decoration:none;">
+        <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
+          <div style="font-size:32px;">🗄️</div>
+          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">DB 관리</div>
+          <div style="color:#888;font-size:12px;margin-top:4px;">테이블 용량/보관기한/적재량</div>
+        </div>
+      </a>
+        """)
 
     # ---- 지점 화면 보기 (읽기 전용 뷰 — 로그아웃 없이 지점 계정 화면 확인) ----
     view_as_card_html = ""
@@ -21148,6 +21160,604 @@ async def master_page(session_token: str = Cookie(default=None)):
     <h2 style="margin-bottom:16px;">⚙️ 마스터 관리</h2>
     {groups_html}
     """
+    return HTMLResponse(content=render_page(content, user, "master"))
+
+
+# ── 마스터 > DB 관리 ───────────────────────────────────
+
+DB_ADMIN_CACHE_TTL_SECONDS = int(os.getenv("DB_ADMIN_CACHE_TTL_SECONDS", "600"))
+_DB_ADMIN_CACHE = {"ts": 0.0, "data": None}
+
+
+def _db_admin_quote_ident(value) -> str:
+    return '"' + str(value or '').replace('"', '""') + '"'
+
+
+def _db_admin_metric_expression(column: str, data_type: str, alias: str = "t") -> str:
+    qc = f"{alias}.{_db_admin_quote_ident(column)}"
+    if data_type in ("timestamp without time zone", "timestamp with time zone", "date"):
+        inner = qc
+    else:
+        pattern = r"^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}"
+        inner = (
+            f"CASE WHEN {qc}::text ~ '{pattern}' "
+            f"THEN left(replace({qc}::text, '/', '-'), 19)::timestamp END"
+        )
+    return f"({inner})::timestamp"
+
+
+def _db_admin_choose_metric(schema: str, table: str, col_map: dict) -> dict:
+    key = f"{schema}.{table}"
+    skip_reason = dbcat.measure_skip_reason(key)
+    if skip_reason:
+        return {"status": "skipped", "skip_reason": skip_reason}
+
+    cols = col_map.get((schema, table), {})
+    join_info = dbcat.metric_join_parent(key)
+    if join_info:
+        parent_key, fk_column, parent_column = join_info
+        parent_schema, parent_table = dbcat.split_table_key(parent_key)
+        parent_cols = col_map.get((parent_schema, parent_table), {})
+        if parent_column in parent_cols:
+            return {
+                "status": "measure",
+                "column": parent_column,
+                "data_type": parent_cols[parent_column],
+                "join_parent": parent_key,
+                "join_fk": fk_column,
+            }
+
+    override = dbcat.metric_column_override(key)
+    if override and override in cols:
+        return {"status": "measure", "column": override, "data_type": cols[override]}
+
+    for candidate in dbcat.EVENT_COLUMN_PRIORITY:
+        if candidate in cols:
+            return {"status": "measure", "column": candidate, "data_type": cols[candidate]}
+    return {"status": "no_date_column"}
+
+
+def _db_admin_build_metric_jobs(table_keys: list, col_map: dict) -> tuple:
+    jobs = []
+    choices = {}
+    for schema, table in table_keys:
+        key = f"{schema}.{table}"
+        choice = _db_admin_choose_metric(schema, table, col_map)
+        choices[key] = choice
+        if choice.get("status") != "measure":
+            continue
+
+        annotation = dbcat.get_annotation(key)
+        retention_days = annotation.get("retention_days")
+        window_days = 30
+        if retention_days and retention_days > 0:
+            window_days = min(30, int(retention_days))
+        window_days = max(1, window_days)
+
+        alias = "t"
+        from_sql = f"{_db_admin_quote_ident(schema)}.{_db_admin_quote_ident(table)} t"
+        if choice.get("join_parent"):
+            parent_schema, parent_table = dbcat.split_table_key(choice["join_parent"])
+            fk = _db_admin_quote_ident(choice["join_fk"])
+            from_sql += (
+                f" LEFT JOIN {_db_admin_quote_ident(parent_schema)}.{_db_admin_quote_ident(parent_table)} p"
+                f" ON p.{_db_admin_quote_ident('id')} = t.{fk}"
+            )
+            alias = "p"
+
+        expr = _db_admin_metric_expression(choice["column"], choice["data_type"], alias)
+        key_sql = key.replace("'", "''")
+        sql = (
+            f"SELECT '{key_sql}'::text AS table_key, "
+            f"COUNT(*) FILTER (WHERE {expr} >= NOW() - INTERVAL '{window_days} days') AS window_rows, "
+            f"COUNT(*) AS exact_rows, MIN({expr}) AS first_ts, MAX({expr}) AS latest_ts "
+            f"FROM {from_sql}"
+        )
+        jobs.append({
+            "key": key,
+            "sql": sql,
+            "window_days": window_days,
+            "metric_column": choice["column"],
+            "join_parent": choice.get("join_parent") or "",
+        })
+    return jobs, choices
+
+
+def _db_admin_execute_metric_jobs(conn, jobs: list) -> dict:
+    results = {}
+    batch_size = 50
+    for start in range(0, len(jobs), batch_size):
+        batch = jobs[start:start + batch_size]
+        union_sql = "\nUNION ALL\n".join(job["sql"] for job in batch)
+        try:
+            rows = conn.execute(union_sql).fetchall()
+            for row in rows:
+                item = dict(row)
+                item["error"] = ""
+                results[item["table_key"]] = item
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            for job in batch:
+                try:
+                    row = conn.execute(job["sql"]).fetchone()
+                    item = dict(row) if row else {}
+                    item["error"] = ""
+                    results[job["key"]] = item
+                except Exception as exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    results[job["key"]] = {"table_key": job["key"], "error": str(exc)[:240]}
+    return results
+
+
+def _db_admin_collect_overview(refresh: bool = False) -> dict:
+    import time
+    from datetime import timezone, timedelta
+
+    now_ts = time.time()
+    cached = _DB_ADMIN_CACHE.get("data")
+    if (not refresh and cached is not None
+            and now_ts - float(_DB_ADMIN_CACHE.get("ts") or 0) < DB_ADMIN_CACHE_TTL_SECONDS):
+        return cached
+
+    generated_at = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S KST")
+    empty_summary = {
+        "table_count": 0, "total_bytes": 0, "monthly_rows": 0.0, "monthly_bytes": 0.0,
+        "schemas": {}, "measured_count": 0,
+    }
+    if not USE_POSTGRES:
+        return {
+            "ok": False,
+            "error": "DB 관리 페이지의 라이브 용량/적재량 통계는 PostgreSQL 연결에서만 지원합니다.",
+            "generated_at": generated_at,
+            "tables": [],
+            "top_growth": [],
+            "summary": empty_summary,
+        }
+
+    conn = None
+    try:
+        conn = get_conn()
+        table_rows = conn.execute("""
+            SELECT table_schema, table_name
+            FROM information_schema.tables
+            WHERE table_type='BASE TABLE' AND table_schema IN ('public','sbz')
+            ORDER BY table_schema, table_name
+        """).fetchall()
+        table_keys = [(r["table_schema"], r["table_name"]) for r in table_rows]
+
+        stat_rows = conn.execute("""
+            SELECT schemaname, relname, n_live_tup,
+                   pg_total_relation_size((quote_ident(schemaname)||'.'||quote_ident(relname))::regclass) AS total_bytes,
+                   pg_relation_size((quote_ident(schemaname)||'.'||quote_ident(relname))::regclass) AS table_bytes
+            FROM pg_stat_user_tables
+            WHERE schemaname IN ('public','sbz')
+        """).fetchall()
+        stats = {
+            f"{r['schemaname']}.{r['relname']}": {
+                "rows_est": int(r["n_live_tup"] or 0),
+                "total_bytes": int(r["total_bytes"] or 0),
+                "table_bytes": int(r["table_bytes"] or 0),
+            }
+            for r in stat_rows
+        }
+
+        col_rows = conn.execute("""
+            SELECT table_schema, table_name, column_name, data_type
+            FROM information_schema.columns
+            WHERE table_schema IN ('public','sbz')
+            ORDER BY table_schema, table_name, ordinal_position
+        """).fetchall()
+        col_map = {}
+        for r in col_rows:
+            col_map.setdefault((r["table_schema"], r["table_name"]), {})[r["column_name"]] = r["data_type"]
+
+        jobs, choices = _db_admin_build_metric_jobs(table_keys, col_map)
+        measurements = _db_admin_execute_metric_jobs(conn, jobs)
+        job_map = {job["key"]: job for job in jobs}
+
+        tables = []
+        for schema, table in table_keys:
+            key = f"{schema}.{table}"
+            annotation = dbcat.get_annotation(key)
+            stat = stats.get(key, {"rows_est": 0, "total_bytes": 0, "table_bytes": 0})
+            choice = choices.get(key, {"status": "no_date_column"})
+            job = job_map.get(key)
+            measurement = measurements.get(key, {})
+            row_count = stat["rows_est"]
+            row_count_estimated = True
+            item = {
+                "key": key,
+                "schema": schema,
+                "table": table,
+                "meaning": annotation["meaning"],
+                "usage": annotation["usage"],
+                "frequency": annotation["frequency"],
+                "retention": annotation["retention"],
+                "retention_days": annotation.get("retention_days"),
+                "note": annotation["note"],
+                "total_bytes": stat["total_bytes"],
+                "table_bytes": stat["table_bytes"],
+                "row_count": row_count,
+                "row_count_estimated": row_count_estimated,
+                "measure_status": choice.get("status"),
+                "measure_reason": choice.get("skip_reason") or "",
+                "metric_column": "",
+                "window_days": 0,
+                "window_rows": None,
+                "monthly_rows": None,
+                "monthly_bytes": None,
+                "first_ts": None,
+                "latest_ts": None,
+                "measure_error": "",
+            }
+
+            if choice.get("status") == "measure" and job:
+                item["metric_column"] = job["metric_column"]
+                item["window_days"] = job["window_days"]
+                if job.get("join_parent"):
+                    parent_name = job["join_parent"].split(".", 1)[-1]
+                    item["metric_column"] = f"{parent_name}.{job['metric_column']}"
+                if measurement.get("error"):
+                    item["measure_status"] = "error"
+                    item["measure_error"] = measurement["error"]
+                elif measurement:
+                    exact_rows = int(measurement.get("exact_rows") or 0)
+                    window_rows = int(measurement.get("window_rows") or 0)
+                    monthly_rows = window_rows * 30.0 / float(job["window_days"])
+                    avg_row_bytes = (float(stat["total_bytes"] or 0) / exact_rows) if exact_rows else 0.0
+                    item.update({
+                        "row_count": exact_rows,
+                        "row_count_estimated": False,
+                        "window_rows": window_rows,
+                        "monthly_rows": monthly_rows,
+                        "monthly_bytes": avg_row_bytes * monthly_rows,
+                        "first_ts": measurement.get("first_ts"),
+                        "latest_ts": measurement.get("latest_ts"),
+                    })
+            tables.append(item)
+
+        schema_summary = {}
+        for item in tables:
+            ss = schema_summary.setdefault(item["schema"], {"count": 0, "bytes": 0})
+            ss["count"] += 1
+            ss["bytes"] += int(item["total_bytes"] or 0)
+        measurable = [t for t in tables if t.get("monthly_rows") is not None]
+        summary = {
+            "table_count": len(tables),
+            "total_bytes": sum(int(t["total_bytes"] or 0) for t in tables),
+            "monthly_rows": sum(float(t.get("monthly_rows") or 0) for t in measurable),
+            "monthly_bytes": sum(float(t.get("monthly_bytes") or 0) for t in measurable),
+            "schemas": schema_summary,
+            "measured_count": len(measurable),
+        }
+        top_growth = sorted(
+            [t for t in measurable if (t.get("monthly_bytes") or 0) > 0],
+            key=lambda t: t.get("monthly_bytes") or 0,
+            reverse=True,
+        )[:8]
+        data = {
+            "ok": True,
+            "error": "",
+            "generated_at": generated_at,
+            "tables": tables,
+            "top_growth": top_growth,
+            "summary": summary,
+        }
+        _DB_ADMIN_CACHE["ts"] = now_ts
+        _DB_ADMIN_CACHE["data"] = data
+        return data
+    except Exception as exc:
+        try:
+            if conn:
+                conn.rollback()
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "error": str(exc)[:500],
+            "generated_at": generated_at,
+            "tables": [],
+            "top_growth": [],
+            "summary": empty_summary,
+        }
+    finally:
+        try:
+            if conn:
+                conn.close()
+        except Exception:
+            pass
+
+
+DB_ADMIN_CSS_JS = """
+<style>
+  .dbadmin-summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px;}
+  .dbadmin-summary-card{background:#fff;border:1px solid #E5E7EB;border-radius:10px;padding:14px;}
+  .dbadmin-summary-card .lab{font-size:12px;color:#777;margin-bottom:4px;}
+  .dbadmin-summary-card .val{font-size:20px;font-weight:800;color:#1E2761;}
+  .dbadmin-summary-card .sub{font-size:11px;color:#888;margin-top:4px;}
+  .dbadmin-note{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:10px 12px;font-size:12px;color:#475569;line-height:1.55;margin-bottom:12px;}
+  .dbadmin-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0;}
+  .dbadmin-toolbar input{min-width:220px;flex:1;padding:8px 10px;border:1px solid #CBD5E1;border-radius:8px;font-size:13px;}
+  .dbadmin-toolbar select{padding:8px 10px;border:1px solid #CBD5E1;border-radius:8px;font-size:13px;background:#fff;}
+  .dbadmin-table{min-width:1420px;table-layout:fixed;}
+  .dbadmin-table th{position:sticky;top:0;z-index:2;}
+  .dbadmin-table td{font-size:12px;vertical-align:top;line-height:1.45;}
+  .dbadmin-mut{color:#777;font-size:11px;line-height:1.4;}
+  .dbadmin-pill{display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;background:#EEF2FF;color:#1E3A8A;}
+  .dbadmin-pill.schema-sbz{background:#ECFDF5;color:#047857;}
+  .dbadmin-retention{display:inline-block;border-radius:6px;padding:2px 7px;font-size:11px;font-weight:700;background:#F1F5F9;color:#334155;}
+  .dbadmin-retention.finite{background:#FFF7ED;color:#C2410C;}
+  .dbadmin-growth{font-weight:800;color:#166534;white-space:nowrap;}
+  .dbadmin-sort{color:inherit;text-decoration:none;display:block;}
+  .dbadmin-sort:hover{color:#1E2761;text-decoration:underline;}
+  .dbadmin-topline{display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;margin-bottom:6px;}
+  .dbadmin-topitem{border:1px solid #E5E7EB;background:#fff;border-radius:8px;padding:7px 9px;font-size:11px;min-width:150px;}
+</style>
+<script>
+(function(){
+  function initDbAdminFilter(){
+    var q = document.getElementById('dbadminQ');
+    var schema = document.getElementById('dbadminSchema');
+    var rows = document.querySelectorAll('#dbadminTable tbody tr.dbadmin-row');
+    var count = document.getElementById('dbadminVisibleCount');
+    if (!q || !schema || !rows.length) return;
+    function apply(){
+      var needle = (q.value || '').toLowerCase();
+      var sch = schema.value || '';
+      var visible = 0;
+      rows.forEach(function(tr){
+        var hay = (tr.getAttribute('data-search') || '').toLowerCase();
+        var ok = (!needle || hay.indexOf(needle) >= 0) && (!sch || tr.getAttribute('data-schema') === sch);
+        tr.style.display = ok ? '' : 'none';
+        if (ok) visible += 1;
+      });
+      if (count) count.textContent = visible + '개 표시';
+    }
+    q.addEventListener('input', apply);
+    schema.addEventListener('change', apply);
+    apply();
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initDbAdminFilter);
+  } else {
+    initDbAdminFilter();
+  }
+})();
+</script>
+"""
+
+
+def _db_admin_fmt_bytes(value) -> str:
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if n <= 0:
+        return "0B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while n >= 1024 and idx < len(units) - 1:
+        n /= 1024.0
+        idx += 1
+    if idx >= 2:
+        return f"{n:.1f}{units[idx]}"
+    return f"{n:.0f}{units[idx]}"
+
+
+def _db_admin_fmt_int(value) -> str:
+    try:
+        return f"{int(round(float(value or 0))):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def _db_admin_fmt_ts(value) -> str:
+    if not value:
+        return "-"
+    if hasattr(value, "strftime"):
+        return value.strftime("%m-%d %H:%M")
+    text = str(value).replace("T", " ")
+    return text[5:16] if len(text) >= 16 else text
+
+
+@app.get("/master/db-admin", response_class=HTMLResponse)
+async def master_db_admin_page(
+    session_token: str = Cookie(default=None),
+    refresh: int = 0,
+    sort: str = "size",
+):
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+
+    import asyncio
+    import html as html_lib
+
+    data = await asyncio.to_thread(_db_admin_collect_overview, bool(refresh))
+    rows = list(data.get("tables") or [])
+    sort = (sort or "size").strip()
+    if sort == "name":
+        rows.sort(key=lambda r: (r["schema"], r["table"]))
+    elif sort == "growth":
+        rows.sort(key=lambda r: (-(r.get("monthly_bytes") or 0), r["schema"], r["table"]))
+    else:
+        sort = "size"
+        rows.sort(key=lambda r: (r["schema"] != "public", -(r.get("total_bytes") or 0), r["table"]))
+
+    def sort_link(label: str, key: str) -> str:
+        arrow = " ↓" if sort == key else ""
+        return f'<a class="dbadmin-sort" href="/master/db-admin?sort={key}">{label}{arrow}</a>'
+
+    def esc(value) -> str:
+        return html_lib.escape(str(value or ""), quote=True)
+
+    table_rows_html = []
+    for item in rows:
+        schema_class = "schema-sbz" if item["schema"] == "sbz" else ""
+        table_cell = (
+            f'<span class="dbadmin-pill {schema_class}">{esc(item["schema"])}</span> '
+            f'<b>{esc(item["table"])}</b>'
+        )
+        usage = esc(item["usage"])
+        frequency = esc(item["frequency"])
+        usage_cell = f'<div>{usage}</div><div class="dbadmin-mut">주기: {frequency}</div>'
+
+        finite = item.get("retention_days") is not None
+        retention_class = "dbadmin-retention finite" if finite else "dbadmin-retention"
+        retention_cell = f'<span class="{retention_class}">{esc(item["retention"])}</span>'
+
+        if item.get("measure_status") == "measure" and item.get("monthly_rows") is not None:
+            monthly_rows = _db_admin_fmt_int(item.get("monthly_rows"))
+            monthly_bytes = _db_admin_fmt_bytes(item.get("monthly_bytes"))
+            window_rows = _db_admin_fmt_int(item.get("window_rows"))
+            latest = esc(_db_admin_fmt_ts(item.get("latest_ts")))
+            metric_col = esc(item.get("metric_column"))
+            measure_cell = (
+                f'<div class="dbadmin-growth">월 약 {monthly_rows}행 · {monthly_bytes}</div>'
+                f'<div class="dbadmin-mut">{item["window_days"]}일 측정 {window_rows}행 × 30/{item["window_days"]}<br>'
+                f'기준: {metric_col} · 최신 {latest}</div>'
+            )
+        elif item.get("measure_status") == "skipped":
+            measure_cell = f'—<div class="dbadmin-mut">{esc(item.get("measure_reason"))}</div>'
+        elif item.get("measure_status") == "error":
+            measure_cell = f'—<div class="dbadmin-mut">측정 오류: {esc(item.get("measure_error"))}</div>'
+        else:
+            measure_cell = '—<div class="dbadmin-mut">날짜 컬럼이 없어 계산 불가</div>'
+
+        row_count = _db_admin_fmt_int(item.get("row_count"))
+        if item.get("row_count_estimated"):
+            row_count = "~" + row_count
+        note = esc(item.get("note"))
+        note_cell = f'<div style="white-space:normal;">{note}</div>' if note else '<span class="dbadmin-mut">-</span>'
+        search_text = " ".join([
+            item["key"], item["meaning"], item["usage"], item["frequency"],
+            item["retention"], item["note"],
+        ])
+        table_rows_html.append(f'''
+          <tr class="dbadmin-row" data-schema="{esc(item["schema"])}" data-search="{esc(search_text)}">
+            <td>{table_cell}</td>
+            <td>{esc(item["meaning"])}</td>
+            <td>{usage_cell}</td>
+            <td>{retention_cell}</td>
+            <td>{measure_cell}</td>
+            <td class="num">{_db_admin_fmt_bytes(item.get("total_bytes"))}</td>
+            <td class="num">{row_count}</td>
+            <td>{note_cell}</td>
+          </tr>
+        ''')
+    rows_html = "".join(table_rows_html)
+
+    summary = data.get("summary") or {}
+    schemas = summary.get("schemas") or {}
+    public_info = schemas.get("public", {"count": 0, "bytes": 0})
+    sbz_info = schemas.get("sbz", {"count": 0, "bytes": 0})
+    summary_html = f'''
+    <div class="dbadmin-summary-grid">
+      <div class="dbadmin-summary-card">
+        <div class="lab">전체 테이블 크기</div>
+        <div class="val">{_db_admin_fmt_bytes(summary.get("total_bytes"))}</div>
+        <div class="sub">{summary.get("table_count", 0)}개 테이블 (인덱스 포함)</div>
+      </div>
+      <div class="dbadmin-summary-card">
+        <div class="lab">inventory-sync · public</div>
+        <div class="val">{_db_admin_fmt_bytes(public_info.get("bytes"))}</div>
+        <div class="sub">{public_info.get("count", 0)}개 테이블</div>
+      </div>
+      <div class="dbadmin-summary-card">
+        <div class="lab">smallbiz · sbz</div>
+        <div class="val">{_db_admin_fmt_bytes(sbz_info.get("bytes"))}</div>
+        <div class="sub">{sbz_info.get("count", 0)}개 테이블</div>
+      </div>
+      <div class="dbadmin-summary-card">
+        <div class="lab">최근 기준 월 환산 적재량</div>
+        <div class="val">{_db_admin_fmt_bytes(summary.get("monthly_bytes"))}</div>
+        <div class="sub">약 {_db_admin_fmt_int(summary.get("monthly_rows"))}행/월 · 측정 가능 {summary.get("measured_count", 0)}개</div>
+      </div>
+    </div>
+    '''
+
+    top_items = []
+    for item in (data.get("top_growth") or [])[:5]:
+        top_items.append(
+            f'<div class="dbadmin-topitem"><b>{esc(item["table"])}</b><br>'
+            f'<span class="dbadmin-mut">{esc(item["schema"])} · 최신 {esc(_db_admin_fmt_ts(item.get("latest_ts")))}</span><br>'
+            f'월 약 {_db_admin_fmt_bytes(item.get("monthly_bytes"))} · {_db_admin_fmt_int(item.get("monthly_rows"))}행</div>'
+        )
+    top_growth_html = ""
+    if top_items:
+        top_growth_html = (
+            '<div style="margin:10px 0 12px;"><div style="font-weight:700;font-size:13px;margin-bottom:6px;">월 환산 적재량 상위(최근 기준)</div>'
+            f'<div class="dbadmin-topline">{"".join(top_items)}</div></div>'
+        )
+
+    error_html = ""
+    if not data.get("ok"):
+        error_html = f'''
+        <div class="card" style="border-left:4px solid #DC2626;background:#FEF2F2;color:#991B1B;">
+          라이브 DB 정보를 읽지 못했습니다: {esc(data.get("error"))}
+        </div>
+        '''
+
+    content = f'''
+    {DB_ADMIN_CSS_JS}
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <h2 style="margin:0 0 4px;">🗄️ DB 관리</h2>
+        <div style="font-size:12px;color:#777;">라이브 Supabase 테이블 현황 · 갱신 {esc(data.get("generated_at"))}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <a class="btn" href="/master" style="background:#64748B;text-decoration:none;">← 마스터</a>
+        <a class="btn" href="/master/db-admin?refresh=1&sort={sort}" style="text-decoration:none;">새로고침</a>
+      </div>
+    </div>
+    {error_html}
+    {summary_html}
+    <div class="dbadmin-note">
+      <b>1달 기준 적재량 계산법</b><br>
+      날짜 컬럼이 있는 테이블은 최근 30일 동안 남아 있는 행 수를 세어 30일 기준으로 환산합니다.
+      보관기한이 30일보다 짧으면 그 보관일수만큼만 측정해 환산합니다. 예: 보관 7일 → 최근 7일 행 수 × 30/7.<br>
+      용량은 현재 테이블 크기(인덱스 포함)를 현재 행 수로 나눈 평균값을 곱한 <b>대략적인 추정치</b>입니다.
+      최신값 교체/설정/임시 테이블은 행 증가로 계산하기 어려워 제외합니다.
+    </div>
+    {top_growth_html}
+    <div class="dbadmin-toolbar">
+      <input type="search" id="dbadminQ" placeholder="테이블명·의미·적재 루트 검색">
+      <select id="dbadminSchema">
+        <option value="">전체 스키마</option>
+        <option value="public">public (inventory-sync)</option>
+        <option value="sbz">sbz (smallbiz)</option>
+      </select>
+      <span id="dbadminVisibleCount" style="font-size:12px;color:#777;"></span>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden;">
+      <div class="table-scroll-wrap" style="max-height:72vh;overflow:auto;">
+        <table id="dbadminTable" class="dbadmin-table" data-colkey="db-admin" data-colver="2026-12-10">
+          <colgroup>
+            <col style="width:190px"><col style="width:220px"><col style="width:310px">
+            <col style="width:135px"><col style="width:230px"><col style="width:100px">
+            <col style="width:90px"><col style="width:230px">
+          </colgroup>
+          <thead><tr>
+            <th>{sort_link('테이블', 'name')}</th>
+            <th>쉬운 의미</th>
+            <th>실제 사용/적재 루트</th>
+            <th>보관 기한</th>
+            <th>{sort_link('1달 기준 적재량', 'growth')}</th>
+            <th>{sort_link('현재 크기', 'size')}</th>
+            <th>현재 행</th>
+            <th>비고</th>
+          </tr></thead>
+          <tbody>{rows_html}</tbody>
+        </table>
+      </div>
+    </div>
+    '''
     return HTMLResponse(content=render_page(content, user, "master"))
 
 # ── 마스터 > 데이터 관리 ────────────────────────────────
@@ -33166,11 +33776,6 @@ async def _process_purchase_records_upload(file: UploadFile):
             skipped += 1
 
     conn.commit()
-
-    from datetime import timedelta
-    cutoff = (datetime.now() - timedelta(days=365)).isoformat()
-    conn.execute("DELETE FROM purchase_records WHERE purchase_datetime < ?", (cutoff,))
-    conn.commit()
     conn.close()
 
     return {"success": success, "skipped": skipped, "errors": errors[:10], "header_row_used": header_row}
@@ -33532,9 +34137,6 @@ async def _fetch_and_process_purchase_records_csv():
                 else:
                     errors.append(f"연결된 발주내역 삭제 실패: {str(herr)[:200]}")
 
-        cutoff = (datetime.now() - timedelta(days=365)).isoformat()
-        conn.execute("DELETE FROM purchase_records WHERE purchase_datetime < ?", (cutoff,))
-        conn.commit()
         conn.close()
 
         # 매칭/링크 동기화 — 실패해도 구매내역 수신 자체는 성공으로 반환
