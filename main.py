@@ -992,7 +992,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("notification_events", "created_at", 100, False),
         ("purchase_tracking_snapshot", "created_at", 180, True),
         ("raw_inventory_history", "synced_at", 90, True),
-        ("scan_view_log", "viewed_at", 30, False),
+        ("scan_view_log", "viewed_at", 7, False),
         ("scan_probe_log", "probed_at", 30, False),
         ("safety_stock_daily_snapshot", "snapshot_date", 60, True),
     ]
@@ -11493,14 +11493,12 @@ def is_bot_user_agent(user_agent: str) -> bool:
     return any(pattern.lower() in ua_lower for pattern in BOT_USER_AGENT_PATTERNS)
 
 
+# 슬림화(2026-12-10): prefetch 오스캔 판별(purpose/sec-fetch)·신구버전 구분(_raw_query)·
+# 기본 디버깅에 필요한 헤더만 남긴다. accept·sec-ch-ua·x-vercel 계열 등 분석에 쓰이지 않는 것은 제외.
 SCAN_VIEW_HEADER_KEYS = [
-    "user-agent", "accept", "accept-language", "accept-encoding", "referer", "origin",
-    "purpose", "sec-purpose", "x-purpose", "sec-fetch-dest", "sec-fetch-mode",
-    "sec-fetch-site", "sec-fetch-user", "sec-ch-ua", "sec-ch-ua-mobile",
-    "sec-ch-ua-platform", "cache-control", "pragma", "if-none-match",
-    "if-modified-since", "upgrade-insecure-requests", "priority",
-    "service-worker-navigation-preload", "x-forwarded-for", "x-real-ip",
-    "x-vercel-forwarded-for", "x-vercel-ip-country", "x-vercel-id",
+    "referer", "purpose", "sec-purpose", "x-purpose",
+    "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+    "cache-control", "pragma", "x-forwarded-for",
 ]
 
 
@@ -11538,7 +11536,7 @@ def _scan_log_view(request: Request, request_id: str, branch_code: str, item_cod
         for k in SCAN_VIEW_HEADER_KEYS:
             v = h.get(k)
             if v is not None:
-                hd[k] = _scan_clean(v, 300)
+                hd[k] = _scan_clean(v, 150)
         hd["_cookie_names"] = list(request.cookies.keys())[:20]  # 값은 저장하지 않음
         hd["_raw_query"] = _scan_clean(request.scope.get("query_string", b"").decode("latin-1"), 400)
         hd["_method"] = request.method
@@ -11555,7 +11553,7 @@ def _scan_log_view(request: Request, request_id: str, branch_code: str, item_cod
                 _scan_clean(scan_type, 50),
                 _scan_clean(client_ip, 100),
                 _scan_clean(h.get("user-agent", ""), 500),
-                _scan_clean(_json.dumps(hd, ensure_ascii=False), 4000),
+                _scan_clean(_json.dumps(hd, ensure_ascii=False), 1200),
                 outcome,
                 scan_cid,
             )
