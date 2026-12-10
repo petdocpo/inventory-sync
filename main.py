@@ -34019,6 +34019,16 @@ async def cron_sync_sales_latest(request: Request, end_date: str = ""):
         return JSONResponse(status_code=400, content={"detail": "end_date는 YYYYMMDD 형식이어야 합니다."})
     result = await _sync_sales_latest(end_date)
     failed = result.get("status") in ("error", "missing_or_error")
+    # cron-job.org에 별도 rollup job을 만들지 않도록, 판매 rolling 수신 성공 시
+    # 같은 호출에서 dirty 월+현재/직전 월 롤업을 함께 갱신한다.
+    if not failed:
+        try:
+            from rollup_actuals import rollup_months
+            result["rollup"] = rollup_months(None)
+        except Exception as e:
+            err_msg = str(e)[:500]
+            result["rollup_error"] = err_msg
+            report_cron_failure("rollup-monthly-actuals", err_msg)
     return JSONResponse(status_code=500 if failed else 200, content=result)
 
 
@@ -38257,7 +38267,7 @@ CRON_MANAGE_JOBS = [
     ("sync-payment-records", "결제내역 서버 백업 수신", "로컬 PC 15분 수집이 멈췄을 때만 S3에서 21/22/24시 슬롯 스냅샷 적재. 로컬 최신본이 신선하면 자동으로 건너뜀", "백업 매일 20:36/22:06/00:06", "외부 데이터 수신", "sync-payment-records", True),
     ("sync-payment-latest", "결제내역 로컬 15분 수신 반영", "로컬 PC가 올린 최근 7일 결제내역을 payment_records 슬롯 L에 반영(메인). 신선한 로컬 페이로드가 없을 때만 서버가 S3로 백업 수신", "15분마다 소비/백업 확인", "외부 데이터 수신", "sync-payment-latest", True),
     ("sync-sales-records", "판매내역 일별 수신(백업)", "유비플러스 판매내역 일별 CSV → sales_records. rolling 수신의 백업/수동 재적재 경로", "백업/수동", "외부 데이터 수신", "sync-sales-records", True),
-    ("sync-sales-latest", "판매내역 14일 rolling 수신", "로컬 PC 유비플러스 추출본을 주본으로 최근 14일을 날짜별 교체. PC가 끊기면 일별 S3를 백업으로 사용. GitHub Actions가 매일 06:30에 호출", "매일 06:30", "외부 데이터 수신", "sync-sales-latest", True),
+    ("sync-sales-latest", "판매내역 14일 rolling 수신", "로컬 PC 유비플러스 추출본을 주본으로 최근 14일을 날짜별 교체. PC가 끊기면 일별 S3를 백업으로 사용. cron-job.org가 매일 06:11에 호출", "매일 06:11", "외부 데이터 수신", "sync-sales-latest", True),
     ("sync-raw-inventory", "재고현황 수신", "유비플러스 재고현황 CSV(S3) → raw_inventory. S3 우선, PC fallback 페이로드 있으면 대체 소비", "15분마다", "외부 데이터 수신", "sync-raw-inventory", True),
     ("sync-purchase-records", "구매내역 수신", "구매내역 CSV → purchase_records. S3 우선, PC fallback 페이로드 있으면 대체 소비", "주기적", "외부 데이터 수신", "sync-purchase-records", True),
     ("sync-product-master", "상품마스터 수신", "유비플러스 상품마스터 → product_master (PC가 POST 업로드, 수동 설정값 보존). DB 직접 접속 실패 시 SOAP 경로 자동 전환", "매일 10:10", "외부 데이터 수신", "sync-product-master", True),
@@ -38272,7 +38282,7 @@ CRON_MANAGE_JOBS = [
     ("check-qr-raw-mismatch", "QR-RAW 불일치 검사", "재고 불일치 감지 → 알림", "3시간마다", "알림/리마인더", "check-qr-raw-mismatch", False),
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
     # ── 집계/정리 ──
-    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 rolling 직후 GitHub Actions가 호출", "매일 06:30", "집계/정리", "rollup-monthly-actuals", True),
+    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 rolling 수신 성공 시 같은 호출에서 자동 실행", "sync-sales-latest와 함께", "집계/정리", "rollup-monthly-actuals", True),
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
     ("snapshot-safety-stock", "안전재고 자동/수동 스냅샷", "자동 계산값과 기존 수동 안전재고를 매일 저장해 불일치 추이 추적", "매일 1회", "집계/정리", "snapshot-safety-stock", True),
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),
