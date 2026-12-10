@@ -17,3 +17,7 @@
 
 - `sales_item_alias.match_keyword='키링액자'` — 품번 없는 판매 품명 중 '키링액자'가 포함된 것을 전부 `ACAC01-000001`([아모리펫] 키링 양면 액자)에 묶는 **임시 조치**(2026-12-01). 사용자가 실제 상품 구성을 정리한 뒤 분리 기준을 알려주면 개별 `alias_name` 행으로 분리할 것. 관련 코드: `main.py` init_db 시드부 TODO 주석, `_sales_alias_map`/`_split_sales_rows`.
 - 안전재고 커버일수: `AUTO_SAFETY_CYCLE_COVER["weekly"]=14` → 7일 축소 시뮬레이션 결과 ~3% 발주량 감소, 실질 부족 위험 2건 수준(2026-12-01 분석 `_verify_out/_safety_sim.py`). 사용자가 적용 결정 시 상수만 변경.
+
+## 산출물 형식 (사용자 선호)
+
+- **시각 자료·비교 자료·보고서는 캔버스(.canvas.tsx)가 아니라 HTML 파일 또는 이미지로 만든다.** 캔버스는 IDE 안에서만 보여서 사용자가 직접 열어보기 어렵다. HTML은 브라우저에서 바로 열리고 인쇄/공유 가능하다. 저장 위치는 보통 `C:\Users\PETDOC\Downloads\`.

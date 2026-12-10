@@ -5250,7 +5250,7 @@ def _stock_closing_live_items(target_branch: str, sel_date, mismatch_only: bool 
             (target_branch,)
         ).fetchall()
         snap_rows = conn.execute(
-            "SELECT slot, branch_code, item_code, qr_qty, ups_qty FROM stock_daily_snapshot "
+            "SELECT slot, branch_code, item_code, qr_qty, ups_qty, snapped_at FROM stock_daily_snapshot "
             "WHERE snap_date=? AND branch_code=?",
             (snap_date, target_branch)
         ).fetchall()
@@ -5259,7 +5259,7 @@ def _stock_closing_live_items(target_branch: str, sel_date, mismatch_only: bool 
             "SELECT branch_code, item_code, item_name, quantity FROM inventory"
         ).fetchall()
         snap_rows = conn.execute(
-            "SELECT slot, branch_code, item_code, qr_qty, ups_qty FROM stock_daily_snapshot "
+            "SELECT slot, branch_code, item_code, qr_qty, ups_qty, snapped_at FROM stock_daily_snapshot "
             "WHERE snap_date=?",
             (snap_date,)
         ).fetchall()
@@ -5271,8 +5271,9 @@ def _stock_closing_live_items(target_branch: str, sel_date, mismatch_only: bool 
     }
     raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in fetch_raw_inventory()}
 
-    # 지점별로 해당 날짜에서 가장 늦은 슬롯(24 > 22 > 21)의 스냅샷만 사용
-    slot_rank = {"21": 1, "22": 2, "24": 3}
+    # 지점별로 해당 날짜에서 우선순위가 가장 높은 슬롯의 스냅샷만 사용
+    # M(마감 입력 시점 캡처)이 최우선 — 실제 마감에 사용된 기준. 24는 00:06 자동 fallback, 21/22는 구형 잔재
+    slot_rank = {"21": 1, "22": 2, "24": 3, "M": 4}
     best_rank = {}
     for s in snap_rows:
         rk = slot_rank.get(str(s["slot"]), 0)
@@ -5285,8 +5286,13 @@ def _stock_closing_live_items(target_branch: str, sel_date, mismatch_only: bool 
 
     def _basis_label(s):
         slot = str(s["slot"])
+        if slot == "M":
+            snapped = str(s["snapped_at"] or "")
+            if len(snapped) >= 16:
+                return "스냅샷 " + snapped[5:7] + "/" + snapped[8:10] + " " + snapped[11:16] + " (마감 입력 시점)"
+            return "스냅샷 (마감 입력 시점)"
         if slot == "24":
-            return "스냅샷 " + (sel_date + _td(days=1)).strftime("%m/%d") + " 00:15"
+            return "스냅샷 " + (sel_date + _td(days=1)).strftime("%m/%d") + " 00:06"
         return "스냅샷 " + sel_date.strftime("%m/%d") + " " + slot + ":15"
 
     scan_cnt = {f"{r['branch_code']}|{r['item_code']}": r["cnt"] for r in scan_rows}
@@ -6524,7 +6530,14 @@ async def stock_closing_save(request: Request, session_token: str = Cookie(defau
     if sel_date not in editable_dates:
         raise HTTPException(status_code=400, detail="저장/마감 가능한 기간(해당 일자 + 익일)이 지났습니다.")
 
-    # 서버에서 현재 값을 다시 계산
+    # 온디맨드 스냅샷 — 최초 저장 시도 시점에 QR≠유비플러스 불일치 기준을 고정한다.
+    # 이미 스냅샷이 있으면 유지(덮어쓰지 않음). 실패해도 저장 흐름은 계속한다.
+    try:
+        _capture_stock_snapshot_on_input(branch_code, sel_date)
+    except Exception as e:
+        print(f"[stock-closing] 입력 시점 스냅샷 캡처 실패(저장은 계속): {e}")
+
+    # 서버에서 현재 값을 다시 계산 (방금 캡처된 스냅샷이 있으면 그 고정값이 기준이 된다)
     items = _stock_closing_live_items(branch_code, sel_date, mismatch_only=True)
     lines = []
     missing = 0
@@ -6608,6 +6621,13 @@ async def stock_closing_save(request: Request, session_token: str = Cookie(defau
                 "INSERT INTO stock_closing_lines (save_id, branch_code, close_date, item_code, item_name, "
                 "scan_qty, qr_qty, ups_qty, counted_qty, diff_qty, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (save_id, branch_code, date_str) + ln
+            )
+        if mode == "close":
+            # 마감 확정되면 비교 기준은 동결 라인으로 영구 보존되므로 스냅샷은 삭제한다.
+            # (임시저장 상태에서는 이어서 입력할 때 같은 기준이 필요하므로 유지)
+            conn.execute(
+                "DELETE FROM stock_daily_snapshot WHERE snap_date=? AND branch_code=?",
+                (date_str, branch_code)
             )
         conn.commit()
     finally:
@@ -27933,20 +27953,64 @@ async def cron_sync_payment_latest(request: Request, date: str = ""):
     return JSONResponse(status_code=500 if errors else 200, content=result)
 
 
+def _capture_stock_snapshot_on_input(branch_code: str, sel_date) -> dict:
+    """온디맨드 스냅샷 — 재고 마감 입력(임시저장/마감 저장) 최초 시도 시점에
+    QR ≠ 유비플러스 불일치 행만 slot='M'으로 캡처한다.
+    해당 지점×날짜에 스냅샷이 이미 있으면(입력 캡처든 00:06 fallback이든) 아무것도 하지 않아
+    비교 기준이 고정된다. 불일치 0건이면 행이 생기지 않으며, 이후 새로 생긴 불일치는
+    기존처럼 현재값 fallback으로 표시된다."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    date_str = sel_date.strftime("%Y-%m-%d") if hasattr(sel_date, "strftime") else str(sel_date)
+    conn = get_conn()
+    try:
+        exist = conn.execute(
+            "SELECT 1 AS x FROM stock_daily_snapshot WHERE snap_date=? AND branch_code=? LIMIT 1",
+            (date_str, branch_code)
+        ).fetchone()
+        if exist:
+            return {"created": False, "rows": 0}
+        snapped_at = _dt.now(_tz(_td(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT INTO stock_daily_snapshot "
+            "(snap_date, slot, branch_code, item_code, item_name, qr_qty, ups_qty, snapped_at) "
+            "SELECT DISTINCT ON (i.branch_code, i.item_code) "
+            "CAST(? AS TEXT), 'M', i.branch_code, i.item_code, i.item_name, "
+            "i.quantity, r.quantity, CAST(? AS TEXT) "
+            "FROM inventory i "
+            "LEFT JOIN ("
+            "SELECT DISTINCT ON (branch_code, item_code) branch_code, item_code, quantity "
+            "FROM raw_inventory ORDER BY branch_code, item_code, source DESC"
+            ") r ON r.branch_code = i.branch_code AND r.item_code = i.item_code "
+            "WHERE i.branch_code = ? AND i.quantity <> r.quantity "
+            "ORDER BY i.branch_code, i.item_code "
+            "ON CONFLICT (snap_date, slot, branch_code, item_code) DO NOTHING",
+            (date_str, snapped_at, branch_code)
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM stock_daily_snapshot "
+            "WHERE snap_date=? AND branch_code=? AND slot='M'",
+            (date_str, branch_code)
+        ).fetchone()
+        return {"created": True, "rows": row["cnt"] or 0}
+    finally:
+        conn.close()
+
+
 def _take_stock_snapshot(slot: str) -> dict:
-    """재고 마감용 스냅샷 — QR 재고(inventory)와 유비플러스 재고(raw_inventory)를 stock_daily_snapshot에 저장.
-    slot 21/22는 오늘 날짜·불일치(QR≠UPS) 행만, slot 24(00:16 실행)는 전날 날짜·전체 품목 저장.
-    100일 지난 스냅샷/재고 마감 데이터는 삭제."""
+    """재고 마감용 00:06 fallback 스냅샷 — 전날 날짜로, 아직 스냅샷이 없는 지점만
+    QR ≠ 유비플러스 불일치 행을 저장한다 (마감 입력으로 이미 캡처된 지점은 건너뜀).
+    실제 마감에 사용된 스냅샷은 마감 저장 시 삭제되고, 미마감 날짜는 수정 가능 기간
+    (당일+전일) 경과 후 삭제한다. 100일 지난 재고 마감 데이터는 기존대로 삭제."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     now_kst = _dt.now(_tz(_td(hours=9)))
     snap_day = (now_kst.date() - _td(days=1)) if slot == "24" else now_kst.date()
     snap_date = snap_day.strftime("%Y-%m-%d")
     snapped_at = now_kst.strftime("%Y-%m-%d %H:%M:%S")
     cutoff = (snap_day - _td(days=100)).strftime("%Y-%m-%d")
+    # 수정 가능 기간(당일+전일)이 지난 날짜의 스냅샷은 어떤 슬롯이든 삭제 — 더는 마감할 수 없어 영구 미사용
+    snap_retention = (now_kst.date() - _td(days=1)).strftime("%Y-%m-%d")
 
-    # slot 24(마감)만 전체 품목 저장 — 마감 기준값·최초수량 추적은 이 슬롯이 담당.
-    # slot 21/22는 QR ≠ 유비플러스 불일치 행만 저장한다 (저장량 3분의 1 이하 절감).
-    mismatch_only = str(slot) != "24"
     conn = get_conn()
     try:
         conn.execute(
@@ -27960,14 +28024,16 @@ def _take_stock_snapshot(slot: str) -> dict:
             "SELECT DISTINCT ON (branch_code, item_code) branch_code, item_code, quantity "
             "FROM raw_inventory ORDER BY branch_code, item_code, source DESC"
             ") r ON r.branch_code = i.branch_code AND r.item_code = i.item_code "
-            + ("WHERE i.quantity <> r.quantity " if mismatch_only else "")
-            + "ORDER BY i.branch_code, i.item_code "
-            "ON CONFLICT (snap_date, slot, branch_code, item_code) DO UPDATE SET "
-            "item_name = EXCLUDED.item_name, qr_qty = EXCLUDED.qr_qty, "
-            "ups_qty = EXCLUDED.ups_qty, snapped_at = EXCLUDED.snapped_at",
-            (snap_date, slot, snapped_at)
+            "WHERE i.quantity <> r.quantity "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM stock_daily_snapshot s "
+            "WHERE s.snap_date = CAST(? AS TEXT) AND s.branch_code = i.branch_code"
+            ") "
+            "ORDER BY i.branch_code, i.item_code "
+            "ON CONFLICT (snap_date, slot, branch_code, item_code) DO NOTHING",
+            (snap_date, slot, snapped_at, snap_date)
         )
-        conn.execute("DELETE FROM stock_daily_snapshot WHERE snap_date < ?", (cutoff,))
+        conn.execute("DELETE FROM stock_daily_snapshot WHERE snap_date < ?", (snap_retention,))
         conn.execute("DELETE FROM stock_closing_saves WHERE close_date < ?", (cutoff,))
         conn.commit()
         row = conn.execute(
@@ -28012,8 +28078,10 @@ async def cron_sync_payment_records(request: Request, slot: str = "", date: str 
         return JSONResponse(status_code=400, content={"detail": "date는 YYYYMMDD 형식이어야 합니다."})
 
     snap = None
-    if not date:
-        # 재고 마감용 스냅샷(QR 재고/유비플러스 재고). 결제내역 재수신(date 지정) 요청에서는 실행하지 않는다.
+    if not date and slot == "24":
+        # 재고 마감용 00:06 fallback 스냅샷 — 실제 마감 기준은 입력 시점에 온디맨드 캡처되고,
+        # 여기서는 미입력 지점의 fallback만 만든다. 21/22시 슬롯 스냅샷은 폐지.
+        # 결제내역 재수신(date 지정) 요청에서는 실행하지 않는다.
         snap = _take_stock_snapshot(slot)
 
     result = await _sync_payment_records(slot, date)
