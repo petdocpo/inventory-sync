@@ -98,6 +98,34 @@ def _apply_hq_targets(hq_rows, now) -> dict:
         conn.close()
         return {"applied": 0, "baseline": baseline}
 
+    rollover_row = conn.execute(
+        "SELECT value FROM system_settings WHERE key='hq_rollover_baseline_date'"
+    ).fetchone()
+    if not rollover_row or str(rollover_row["value"] or "") != today:
+        rollover_baseline = 0
+        for branch_code, item_name, item_code, target_total in hq_rows:
+            key = f"{branch_code}|{item_code}"
+            state = state_map.get(key)
+            if state and str(state["hq_date"] or "") == today:
+                continue
+            conn.execute("""
+                INSERT INTO hq_bonus_log (branch_code, item_code, last_hq_total, hq_date, updated_at)
+                VALUES (?, ?, 0, ?, ?)
+                ON CONFLICT(branch_code, item_code) DO UPDATE SET
+                  last_hq_total=0,
+                  hq_date=excluded.hq_date,
+                  updated_at=excluded.updated_at
+            """, (branch_code, item_code, today, now))
+            state_map[key] = {"last_hq_total": 0, "hq_date": today}
+            rollover_baseline += 1
+        conn.execute("""
+            INSERT INTO system_settings (key, value) VALUES ('hq_rollover_baseline_date', ?)
+            ON CONFLICT (key) DO UPDATE SET value=excluded.value
+        """, (today,))
+        conn.commit()
+        conn.close()
+        return {"applied": 0, "baseline": 0, "rollover_baseline": rollover_baseline}
+
     applied = 0
     rollover_baseline = 0
     for branch_code, item_name, item_code, target_total in hq_rows:

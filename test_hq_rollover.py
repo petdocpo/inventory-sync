@@ -71,6 +71,36 @@ class HqRolloverTest(unittest.TestCase):
         self.assertEqual(self.scalar("SELECT quantity FROM inventory"), 20)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM adjustment_log"), 1)
 
+    def test_item_without_prior_state_is_also_protected_on_first_daily_file(self):
+        conn = self.connect()
+        conn.execute("DELETE FROM hq_bonus_log")
+        conn.commit()
+        conn.close()
+
+        first = self.apply_targets(7)
+        self.assertEqual(first["applied"], 0)
+        self.assertEqual(first["rollover_baseline"], 1)
+        self.assertEqual(self.scalar("SELECT quantity FROM inventory"), 13)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM adjustment_log"), 0)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM hq_bonus_log"), 1)
+
+    def test_first_deployed_run_preserves_same_day_state_without_reapplying_it(self):
+        conn = self.connect()
+        conn.execute("UPDATE hq_bonus_log SET last_hq_total=5, hq_date='2026-12-11'")
+        conn.commit()
+        conn.close()
+
+        first = self.apply_targets(5)
+        self.assertEqual(first["applied"], 0)
+        self.assertEqual(self.scalar("SELECT last_hq_total FROM hq_bonus_log"), 5)
+        self.assertEqual(self.scalar("SELECT quantity FROM inventory"), 13)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM adjustment_log"), 0)
+
+        second = self.apply_targets(6)
+        self.assertEqual(second["applied"], 1)
+        self.assertEqual(self.scalar("SELECT delta FROM adjustment_log"), 1)
+        self.assertEqual(self.scalar("SELECT quantity FROM inventory"), 14)
+
 
 if __name__ == "__main__":
     unittest.main()
