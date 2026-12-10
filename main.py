@@ -966,6 +966,24 @@ async def cron_parse_order_mails(authorization: str = Header(default=""), days: 
 
 
 
+LEGACY_SNAPSHOT_RETIRE_DATE = "2027-01-01"
+LEGACY_SNAPSHOT_TABLES = ("safety_stock_daily_snapshot", "purchase_tracking_snapshot")
+
+
+def _legacy_snapshots_retired() -> bool:
+    """2026년 12월까지 유지되는 레거시 스냅샷 기능의 종료 여부(KST)."""
+    try:
+        return _kst_now().strftime("%Y-%m-%d") >= LEGACY_SNAPSHOT_RETIRE_DATE
+    except Exception:
+        return False
+
+
+def _legacy_snapshot_retired_html(feature: str) -> str:
+    return ('<div class="card"><h3 style="margin-top:0;">기능 종료</h3>'
+            + feature + ' 스냅샷 기능은 2026년 12월까지만 운영하고 종료했습니다. '
+            '테이블은 정리 크론 실행 시 자동 삭제됩니다.</div>')
+
+
 def delete_old_records(table: str, date_column: str, days: int, cast_timestamp: bool = False) -> int:
     """지정 테이블에서 date_column 기준 N일 경과한 행을 삭제하고 삭제 건수를 반환합니다."""
     conn = get_conn()
@@ -1010,7 +1028,30 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
 
     results = {}
     had_error = False
+    legacy_retired = _legacy_snapshots_retired()
+    if legacy_retired:
+        conn = get_conn()
+        try:
+            for table in LEGACY_SNAPSHOT_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            conn.commit()
+            for table in LEGACY_SNAPSHOT_TABLES:
+                results[table] = {"deleted_count": 0, "status": "retired_table_dropped"}
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            had_error = True
+            err_msg = "레거시 스냅샷 테이블 삭제 실패: " + str(e)[:300]
+            results["legacy_snapshot_tables"] = {"deleted_count": 0, "status": "error", "detail": err_msg}
+            report_cron_failure("cleanup-old-data", err_msg)
+        finally:
+            conn.close()
+
     for table, col, days, cast in targets:
+        if legacy_retired and table in LEGACY_SNAPSHOT_TABLES:
+            continue
         try:
             deleted = delete_old_records(table, col, days, cast_timestamp=cast)
             results[table] = {"deleted_count": deleted, "status": "ok"}
@@ -23268,6 +23309,8 @@ async def cron_snapshot_safety_stock(authorization: str = Header(default="")):
     expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
     if authorization != expected:
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
+    if _legacy_snapshots_retired():
+        return JSONResponse(content={"status": "retired", "detail": "안전재고 일일 스냅샷은 2026년 12월까지만 운영합니다."})
     if not _cron_job_enabled("snapshot-safety-stock"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
     try:
@@ -23286,6 +23329,8 @@ async def safety_stock_tracking_capture(session_token: str = Cookie(default=None
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
+    if _legacy_snapshots_retired():
+        return JSONResponse(status_code=410, content={"detail": "안전재고 일일 스냅샷 기능은 2026년 12월에 종료했습니다."})
     result = await _capture_safety_stock_snapshot()
     return RedirectResponse(url=f"/master/purchase-order/safety-stock/tracking?date={result['snapshot_date']}", status_code=303)
 
@@ -23297,6 +23342,8 @@ async def safety_stock_tracking_backfill_december(session_token: str = Cookie(de
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
+    if _legacy_snapshots_retired():
+        return JSONResponse(status_code=410, content={"detail": "안전재고 일일 스냅샷 기능은 2026년 12월에 종료했습니다."})
     today = _kst_now().date().isoformat()
     start = f"{today[:7]}-01"
     result = await _backfill_safety_stock_snapshots(start, today)
@@ -23337,6 +23384,8 @@ async def safety_stock_tracking_page(
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
+    if _legacy_snapshots_retired():
+        return HTMLResponse(content=render_page(_legacy_snapshot_retired_html("안전재고 일일"), user, "safety-stock"))
 
     conn = get_conn()
     try:
@@ -23483,6 +23532,8 @@ async def safety_stock_tracking_export(
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    if _legacy_snapshots_retired():
+        return JSONResponse(status_code=410, content={"detail": "안전재고 일일 스냅샷 기능은 2026년 12월에 종료했습니다."})
     snap_date = (date or _kst_now().date().isoformat())[:10]
     rows = _safety_tracking_fetch(snap_date, filter_branch, filter_reason, search_item, show, 0)
 
@@ -25733,6 +25784,8 @@ async def purchase_tracking_status_page(
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
+    if _legacy_snapshots_retired():
+        return HTMLResponse(content=render_page(_legacy_snapshot_retired_html("발주 추적"), user, "purchase-tracking"))
 
     conn = get_conn()
     latest_week_row = conn.execute(
@@ -26062,6 +26115,8 @@ async def purchase_tracking_status_export(
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
+    if _legacy_snapshots_retired():
+        return JSONResponse(status_code=410, content={"detail": "발주 추적 스냅샷 기능은 2026년 12월에 종료했습니다."})
 
     conn = get_conn()
     latest_week_row = conn.execute(
@@ -26171,6 +26226,8 @@ async def purchase_tracking_history_page(
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
+    if _legacy_snapshots_retired():
+        return HTMLResponse(content=render_page(_legacy_snapshot_retired_html("발주 추적 이력"), user, "purchase-tracking"))
 
     conn = get_conn()
 
@@ -26749,6 +26806,8 @@ async def cron_compute_purchase_tracking_snapshot(authorization: str = Header(de
     expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
     if authorization != expected:
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
+    if _legacy_snapshots_retired():
+        return JSONResponse(content={"status": "retired", "detail": "발주 추적 스냅샷은 2026년 12월까지만 운영합니다."})
     if not _cron_job_enabled("compute-purchase-tracking-snapshot"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
@@ -29641,17 +29700,81 @@ def _closing_cash_load(conn, branch_key: str, pay_date: str) -> dict:
 
 
 def _closing_cash_carry(conn, branch_key: str, pay_date: str) -> int:
-    """전일 누적 시재 — 직전 30일 안에 저장된 가장 최근 실제 시재. 없으면 0."""
+    """전일 누적 시재 — 마지막 실사 시재 이후의 모든 현금흐름을 날짜별로 누적한다.
+
+    중간에 실사 입력을 건너뛴 날이 있어도 그 날의 유비플러스 현금매출과
+    저장된 수기 입출금을 누적에 포함한다. 결제 슬롯은 스냅샷이므로 날짜별
+    대표 슬롯 1개(M > L > 24 > 22 > 21)만 사용한다.
+    """
     try:
         from datetime import datetime as _dt, timedelta as _td
         base = _dt.strptime(pay_date, "%Y-%m-%d").date()
         lo = (base - _td(days=30)).strftime("%Y-%m-%d")
-        r = conn.execute(
-            "SELECT actual_cash FROM closing_cash "
+        head = conn.execute(
+            "SELECT pay_date, actual_cash FROM closing_cash "
             "WHERE branch_key=? AND pay_date<? AND pay_date>=? AND actual_cash IS NOT NULL "
             "ORDER BY pay_date DESC LIMIT 1",
             (branch_key, pay_date, lo)).fetchone()
-        return int(r["actual_cash"]) if r else 0
+        if not head:
+            return 0
+        carry = int(head["actual_cash"] or 0)
+        basis_date = str(head["pay_date"])
+        if basis_date >= pay_date:
+            return carry
+
+        def _slot_rank(slot):
+            s = str(slot or "")
+            if s == "M":
+                return (3, 0)
+            if s == "L":
+                return (2, 0)
+            if s.isdigit():
+                return (1, int(s))
+            return (0, 0)
+
+        pay_rows = conn.execute(
+            "SELECT pay_date, snapshot_slot, "
+            "SUM(CASE WHEN pay_status='취소' THEN -approve_amount ELSE approve_amount END) net_amt "
+            "FROM payment_records WHERE REPLACE(branch_name, ' ', '')=? "
+            "AND pay_date>? AND pay_date<? AND pay_type='현금' "
+            "GROUP BY pay_date, snapshot_slot",
+            (branch_key, basis_date, pay_date)).fetchall()
+        best_slot = {}
+        for r in pay_rows:
+            d = str(r["pay_date"])
+            rank = _slot_rank(r["snapshot_slot"])
+            if d not in best_slot or rank > best_slot[d][0]:
+                best_slot[d] = (rank, str(r["snapshot_slot"] or ""))
+        auto_sales = {}
+        for r in pay_rows:
+            d = str(r["pay_date"])
+            if str(r["snapshot_slot"] or "") == (best_slot.get(d) or (None, ""))[1]:
+                auto_sales[d] = int(r["net_amt"] or 0)
+
+        line_rows = conn.execute(
+            "SELECT pay_date, kind, amount FROM closing_cash_lines "
+            "WHERE branch_key=? AND pay_date>? AND pay_date<?",
+            (branch_key, basis_date, pay_date)).fetchall()
+        overrides = {}
+        movements = {}
+        for r in line_rows:
+            d = str(r["pay_date"])
+            kind = str(r["kind"] or "")
+            amt = int(r["amount"] or 0)
+            if kind == "sale":
+                overrides[d] = amt
+            elif kind == "deposit":
+                movements[d] = movements.get(d, 0) + amt
+            elif kind in ("hq", "use", "withdraw"):
+                movements[d] = movements.get(d, 0) - amt
+
+        cur = _dt.strptime(basis_date, "%Y-%m-%d").date() + _td(days=1)
+        end = base
+        while cur < end:
+            d = cur.strftime("%Y-%m-%d")
+            carry += overrides.get(d, auto_sales.get(d, 0)) + movements.get(d, 0)
+            cur += _td(days=1)
+        return carry
     except Exception:
         return 0
 
