@@ -40,15 +40,15 @@ class PurchaseLegacyReaderTest(unittest.TestCase):
         main.get_conn = self.old_get_conn
         os.unlink(self.db_path)
 
-    def test_statement_orders_use_purchase_records_approved_received_only(self):
+    def test_statement_orders_use_purchase_records_received_only(self):
         rows, err, fallback = main._stmt_fetch_orders("2026-12", "")
         self.assertIsNone(err)
         self.assertFalse(fallback)
-        self.assertEqual(len(rows), 2)
-        self.assertEqual([r["quantity"] for r in rows], [2.0, 3.0])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([r["quantity"] for r in rows], [3.0])
         self.assertEqual(rows[0]["product_name"], "발주 박스")
         self.assertEqual(rows[0]["branch"], "경기 일산점")
-        self.assertEqual(rows[0]["order_datetime"], "2026-12-01 09:00:00")
+        self.assertEqual(rows[0]["order_datetime"], "2026-12-02 09:00:00")
 
     def test_new_purchase_records_use_created_at_watermark(self):
         rows, err = main.fetch_new_purchase_records_since("2026-12-02T00:00:00")
@@ -72,8 +72,7 @@ class PurchaseLegacyReaderStructureTest(unittest.TestCase):
         end = src.index("def _stmt_order_item_code", start)
         stmt_body = src[start:end]
         self.assertIn("purchase_records", stmt_body)
-        self.assertIn("승인", stmt_body)
-        self.assertIn("입고", stmt_body)
+        self.assertIn("status='입고'", stmt_body)
         self.assertNotIn("fetch_purchase_history", stmt_body)
 
         start = src.index("async def _stmt_detail_html")
