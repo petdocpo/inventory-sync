@@ -4899,7 +4899,7 @@ async def login_submit(request: Request, login_id: str = Form(...), password: st
     client_ip = request.client.host if request.client else ""
     token = create_session(account["login_id"], account["role"], account["branch_code"], device_info, client_ip, account.get("branch_type"))
     resp = RedirectResponse(url="/", status_code=303)
-    resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True)
+    resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return resp
 
 
@@ -4919,7 +4919,7 @@ async def auto_login(token: str):
         return HTMLResponse(content="<h3>❌ 유효하지 않은 자동로그인 링크입니다.</h3>", status_code=404)
     session_token = create_session(info["login_id"], "branch", info["branch_code"])
     resp = RedirectResponse(url="/", status_code=303)
-    resp.set_cookie(key="session_token", value=session_token, max_age=7 * 24 * 3600, httponly=True)
+    resp.set_cookie(key="session_token", value=session_token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return resp
 
 def send_teams_notification_to_url(webhook_url: str, title: str, message: str, link_url: str = "", link_text: str = "", sent_by: str = "", device_info: str = "", target_label: str = "custom", file_url: str = "", file_name: str = ""):
@@ -17098,7 +17098,7 @@ async def master_branch_manage_page(session_token: str = Cookie(default=None)):
           <td>{display_name}</td>
           <td>{display_code}</td>
           <td>{display_login}</td>
-          <td>{b.get('password', '-')}</td>
+          <td>••••••••</td>
           <td>{type_badge}</td>
           <td>{team_display}</td>
           <td style="display:flex;gap:4px;flex-wrap:wrap;">
@@ -17231,7 +17231,7 @@ async def master_branch_manage_page(session_token: str = Cookie(default=None)):
         document.getElementById('editBranchCode').value = branchCode;
         document.getElementById('editBranchName').value = branchName;
         document.getElementById('editLoginId').value = loginId;
-        document.getElementById('editPassword').value = password;
+        document.getElementById('editPassword').value = '';
         document.querySelector('input[name="editBranchType"][value="' + branchType + '"]').checked = true;
         document.getElementById('editBranchTeam').value = branchTeam || '';
         document.getElementById('editBranchModal').style.display = 'flex';
@@ -17395,10 +17395,10 @@ async def master_branch_manage_update(request: Request, session_token: str = Coo
 
     if branch_type == "hq":
         # 본사 계정은 지점 매칭이 필요 없음 — 지점명 미입력 허용, login_id/password만 필수.
-        if not branch_code or not login_id or not password:
+        if not branch_code or not login_id:
             return JSONResponse(status_code=400, content={"detail": "로그인 ID와 비밀번호를 입력하세요."})
     else:
-        if not branch_code or not branch_name or not login_id or not password:
+        if not branch_code or not branch_name or not login_id:
             return JSONResponse(status_code=400, content={"detail": "모든 항목을 입력하세요."})
 
     err = update_branch_account(branch_code, branch_name, login_id, password, branch_type, team)

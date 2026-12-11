@@ -25,6 +25,27 @@ _INITIAL_BRANCHES = [
 ]
 
 DEFAULT_BRANCH_PASSWORD = "1234"
+
+def _hash_password(password: str, salt: str = "") -> str:
+    """pbkdf2-sha256 해시 (솔트 내장 저장). 표준 라이브러리만 사용."""
+    import hashlib as _hl
+    salt = salt or secrets.token_hex(16)
+    dk = _hl.pbkdf2_hmac("sha256", (password or "").encode("utf-8"), bytes.fromhex(salt), 60000)
+    return f"pbkdf2${salt}${dk.hex()}"
+
+
+def _verify_password(stored: str, given: str) -> bool:
+    """저장값이 해시면 해시 비교, 레거시 평문이면 평문 비교 (마이그레이션 과도기)."""
+    import hmac as _hm
+    if (stored or "").startswith("pbkdf2$"):
+        try:
+            _, salt, _h = stored.split("$", 2)
+            return _hm.compare_digest(_hash_password(given, salt), stored)
+        except Exception:
+            return False
+    return _hm.compare_digest(stored or "", given or "")
+
+
 MASTER_ID = "admin_hq"
 MASTER_PASSWORD = "1234"
 
@@ -146,7 +167,7 @@ def add_branch(branch_code: str, branch_name: str, login_id: str, password: str,
         return "이미 존재하는 로그인 ID입니다."
     conn.execute(
         "INSERT INTO accounts (login_id, password, role, branch_code, branch_name, branch_type, team) VALUES (?, ?, 'branch', ?, ?, ?, ?)",
-        (login_id, password, branch_code, branch_name, branch_type, team)
+        (login_id, _hash_password(password), branch_code, branch_name, branch_type, team)
     )
     conn.commit()
     conn.close()
@@ -182,10 +203,16 @@ def update_branch_account(branch_code: str, branch_name: str, login_id: str, pas
         conn.close()
         return "이미 사용 중인 로그인 ID입니다."
 
-    conn.execute(
-        "UPDATE accounts SET branch_name=?, login_id=?, password=?, branch_type=?, team=? WHERE branch_code=? AND role='branch'",
-        (branch_name, login_id, password, branch_type, team, branch_code)
-    )
+    if (password or "").strip():
+        conn.execute(
+            "UPDATE accounts SET branch_name=?, login_id=?, password=?, branch_type=?, team=? WHERE branch_code=? AND role='branch'",
+            (branch_name, login_id, _hash_password(password.strip()), branch_type, team, branch_code)
+        )
+    else:
+        conn.execute(
+            "UPDATE accounts SET branch_name=?, login_id=?, branch_type=?, team=? WHERE branch_code=? AND role='branch'",
+            (branch_name, login_id, branch_type, team, branch_code)
+        )
     conn.commit()
     conn.close()
     return None
@@ -207,11 +234,21 @@ def delete_branch(branch_code: str) -> Optional[str]:
 def authenticate(login_id: str, password: str) -> Optional[Dict]:
     conn = get_conn()
     row = conn.execute(
-        "SELECT * FROM accounts WHERE login_id=? AND password=?",
-        (login_id, password)
+        "SELECT * FROM accounts WHERE login_id=?",
+        (login_id,)
     ).fetchone()
+    if not row or not _verify_password(row["password"], password):
+        conn.close()
+        return None
+    # 레거시 평문 저장분은 로그인 성공 시점에 해시로 자동 업그레이드
+    if not (row["password"] or "").startswith("pbkdf2$"):
+        try:
+            conn.execute("UPDATE accounts SET password=? WHERE login_id=?", (_hash_password(password), login_id))
+            conn.commit()
+        except Exception:
+            pass
     conn.close()
-    return dict(row) if row else None
+    return dict(row)
 
 
 def create_session(login_id: str, role: str, branch_code: Optional[str], device_info: str = "", client_ip: str = "", branch_type: Optional[str] = None) -> str:
