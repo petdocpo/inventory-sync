@@ -608,79 +608,6 @@ def _purchase_record_status_badge(status) -> str:
             f'border-radius:10px;font-size:11px;">{label}</span>')
 
 
-async def delete_purchase_history_rows(order_ids: list):
-    """service_role 키로 purchase_history 특정 행들을 삭제 (RLS 우회, 서버 전용)."""
-    supabase_url = os.environ.get("PURCHASE_SUPABASE_URL", "")
-    service_key = os.environ.get("PURCHASE_SUPABASE_SERVICE_ROLE_KEY", "")
-    if not supabase_url or not service_key or not order_ids:
-        return False, "설정 또는 대상이 없습니다."
-
-    headers = {
-        "apikey": service_key,
-        "Authorization": f"Bearer {service_key}",
-        "Prefer": "return=representation"
-    }
-
-    try:
-        async with httpx.AsyncClient() as client:
-            for oid in order_ids:
-                params = {"order_id": f"eq.{oid}"}
-                print(f"[DEBUG delete] params={params}")
-                res = await client.delete(
-                    f"{supabase_url}/rest/v1/purchase_history",
-                    params=params,
-                    headers=headers,
-                    timeout=15.0
-                )
-                print(f"[DEBUG delete] status={res.status_code}")
-                print(f"[DEBUG delete] body_response={res.text}")
-                if res.status_code not in (200, 204):
-                    return False, f"삭제 요청 실패 (order_id={oid}, status {res.status_code}, body: {res.text})"
-        return True, None
-    except Exception as e:
-        print(f"[DEBUG delete] exception={str(e)}")
-        return False, f"삭제 중 오류: {str(e)}"
-
-
-async def update_purchase_history_quantity(order_id: str, quantity: float):
-    """service_role 키로 특정 발주건의 수량만 수정 (RLS 우회, 서버 전용)."""
-    supabase_url = os.environ.get("PURCHASE_SUPABASE_URL", "")
-    service_key = os.environ.get("PURCHASE_SUPABASE_SERVICE_ROLE_KEY", "")
-    if not supabase_url or not service_key:
-        return False, "설정이 되어있지 않습니다."
-
-    headers = {
-        "apikey": service_key,
-        "Authorization": f"Bearer {service_key}",
-        "Content-Type": "application/json",
-        "Prefer": "return=representation"
-    }
-    params = {"order_id": f"eq.{order_id}"}
-    body = {"quantity": quantity}
-
-    print(f"[DEBUG update] url={supabase_url}/rest/v1/purchase_history")
-    print(f"[DEBUG update] params={params}")
-    print(f"[DEBUG update] body={body}")
-    print(f"[DEBUG update] service_key_len={len(service_key)}")
-
-    try:
-        async with httpx.AsyncClient() as client:
-            res = await client.patch(
-                f"{supabase_url}/rest/v1/purchase_history",
-                params=params,
-                headers=headers,
-                json=body,
-                timeout=15.0
-            )
-
-        if res.status_code not in (200, 204):
-            return False, f"수정 실패 (status {res.status_code}, body: {res.text})"
-        return True, None
-    except Exception as e:
-        print(f"[DEBUG update] exception={str(e)}")
-        return False, f"수정 중 오류: {str(e)}"
-    
-
 @app.get("/api/debug/check-service-key")
 async def debug_check_service_key(authorization: str = Header(default="")):
     expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
@@ -719,15 +646,10 @@ async def purchase_history_delete(request: Request, session_token: str = Cookie(
     if not user or user["role"] != "master":
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
-    data = await request.json()
-    order_ids = data.get("order_ids", [])
-    if not order_ids:
-        return JSONResponse(status_code=400, content={"detail": "삭제할 항목이 없습니다."})
-
-    success, err = await delete_purchase_history_rows(order_ids)
-    if not success:
-        return JSONResponse(status_code=400, content={"detail": err})
-    return JSONResponse(content={"status": "ok", "deleted_count": len(order_ids)})
+    return JSONResponse(status_code=410, content={
+        "status": "retired",
+        "detail": "purchase_history는 레거시 아카이브 대상입니다. 발주 정정·취소는 유비플러스 purchase_records에서 처리하세요."
+    })
 
 
 @app.post("/purchase-history/update-quantity")
@@ -736,21 +658,10 @@ async def purchase_history_update_quantity(request: Request, session_token: str 
     if not user or user["role"] != "master":
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
-    data = await request.json()
-    order_id = data.get("order_id", "")
-    quantity = data.get("quantity")
-    if not order_id or quantity is None:
-        return JSONResponse(status_code=400, content={"detail": "필수 항목이 누락되었습니다."})
-
-    try:
-        quantity = float(quantity)
-    except (TypeError, ValueError):
-        return JSONResponse(status_code=400, content={"detail": "수량은 숫자여야 합니다."})
-
-    success, err = await update_purchase_history_quantity(order_id, quantity)
-    if not success:
-        return JSONResponse(status_code=400, content={"detail": err})
-    return JSONResponse(content={"status": "ok"})
+    return JSONResponse(status_code=410, content={
+        "status": "retired",
+        "detail": "purchase_history는 레거시 아카이브 대상입니다. 수량 정정은 유비플러스 purchase_records에서 처리하세요."
+    })
 
 
 @app.get("/api/cron/parse-order-mails")
@@ -2236,6 +2147,7 @@ async def purchase_history_page(
     branch_filter: str = "",
     vendor_filter: str = "",
     product_filter: str = "",
+    status_filter: str = "",
     date_from: str = "",
     date_to: str = ""
 ):
@@ -2243,7 +2155,8 @@ async def purchase_history_page(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
-    is_master = user["role"] == "master"
+    from html import escape as _esc
+
     is_master = user["role"] == "master"
     if is_master:
         target_branch = branch_filter or None
@@ -2253,31 +2166,35 @@ async def purchase_history_page(
         my_branch_info = next((b for b in my_branches if b["branch_code"] == my_branch_code), None)
         target_branch = my_branch_info["branch_name"] if my_branch_info else my_branch_code
 
-    rows, err = await fetch_purchase_history(branch_name=target_branch)
-
-    if not err and rows:
-        if vendor_filter:
-            rows = [r for r in rows if vendor_filter.lower() in (r.get("vendor") or "").lower()]
-        if product_filter:
-            rows = [r for r in rows if product_filter.lower() in (r.get("product_name") or "").lower()]
-        if date_from:
-            rows = [r for r in rows if (r.get("order_datetime") or r.get("registered_at") or "") >= date_from]
-        if date_to:
-            rows = [r for r in rows if (r.get("order_datetime") or r.get("registered_at") or "") <= date_to + "T23:59:59"]
+    rows, err, total_count = fetch_purchase_records(
+        branch_name=target_branch,
+        vendor_filter=vendor_filter.strip(),
+        product_filter=product_filter.strip(),
+        status_filter=status_filter,
+        date_from=date_from,
+        date_to=date_to,
+        limit=500,
+    )
 
     branch_filter_html = ""
     if is_master:
         branches = get_branches(branch_type='branch')
         options = '<option value="">전체 지점</option>'
         for b in branches:
+            branch_name = _esc(b["branch_name"], quote=True)
             sel = 'selected' if b["branch_name"] == branch_filter else ''
-            options += f'<option value="{b["branch_name"]}" {sel}>{b["branch_name"]}</option>'
+            options += f'<option value="{branch_name}" {sel}>{branch_name}</option>'
         branch_filter_html = f"""
         <div>
           <label style="font-size:12px;color:#888;">지점</label>
           <select name="branch_filter">{options}</select>
         </div>
         """
+
+    status_options = ""
+    for value, label in [("", "전체 상태"), ("접수", "접수"), ("승인", "승인"), ("입고", "입고"), ("반려", "반려")]:
+        sel = 'selected' if status_filter == value else ''
+        status_options += f'<option value="{value}" {sel}>{label}</option>'
 
     content_filter_html = f"""
     <div class="card">
@@ -2286,19 +2203,23 @@ async def purchase_history_page(
           {branch_filter_html}
           <div>
             <label style="font-size:12px;color:#888;">거래처</label>
-            <input type="text" name="vendor_filter" value="{vendor_filter}" placeholder="거래처명 검색">
+            <input type="text" name="vendor_filter" value="{_esc(vendor_filter, quote=True)}" placeholder="거래처명 검색">
           </div>
           <div>
             <label style="font-size:12px;color:#888;">상품명</label>
-            <input type="text" name="product_filter" value="{product_filter}" placeholder="상품명 검색">
+            <input type="text" name="product_filter" value="{_esc(product_filter, quote=True)}" placeholder="상품명 검색">
+          </div>
+          <div>
+            <label style="font-size:12px;color:#888;">상태</label>
+            <select name="status_filter">{status_options}</select>
           </div>
           <div>
             <label style="font-size:12px;color:#888;">시작일</label>
-            <input type="date" name="date_from" value="{date_from}">
+            <input type="date" name="date_from" value="{_esc(date_from, quote=True)}">
           </div>
           <div>
             <label style="font-size:12px;color:#888;">종료일</label>
-            <input type="date" name="date_to" value="{date_to}">
+            <input type="date" name="date_to" value="{_esc(date_to, quote=True)}">
           </div>
         </div>
         <div style="display:flex;gap:8px;">
@@ -2310,147 +2231,72 @@ async def purchase_history_page(
     </div>
     """
 
-    master_toolbar_html = ""
-    if is_master:
-        master_toolbar_html = """
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-          <button type="button" class="btn" id="phSelectAllBtn" style="background:#64748B;font-size:12px;padding:6px 12px;">전체선택</button>
-          <button type="button" class="btn btn-red" id="phDeleteBtn" style="font-size:12px;padding:6px 12px;">선택 삭제</button>
-        </div>
-        <div id="phSelectedSummary" style="display:none;font-size:12px;color:#1E2761;background:#EFF6FF;padding:6px 10px;border-radius:6px;margin-bottom:10px;"></div>
-        """
+    total_qty = 0.0
+    for r in rows:
+        try:
+            total_qty += float(r.get("quantity") or 0)
+        except Exception:
+            pass
 
-    total_count = len(rows) if not err else 0
-    total_qty = 0
-    if not err and rows:
-        for r in rows:
-            q = r.get("quantity")
-            if isinstance(q, (int, float)):
-                total_qty += q
+    limit_note_html = ""
+    if total_count > len(rows):
+        limit_note_html = (f'<div style="font-size:12px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;'
+                           f'padding:8px 10px;border-radius:6px;margin-bottom:10px;">'
+                           f'필터 조건 전체 {total_count}건 중 최신 {len(rows)}건만 표시합니다. 날짜·상태·거래처 필터로 범위를 좁혀주세요.</div>')
 
     summary_bar_html = f"""
     <div class="card" style="display:flex;gap:24px;padding:12px 16px;">
       <div><span style="color:#888;font-size:12px;">건수</span> <b style="font-size:16px;">{total_count}건</b></div>
-      <div><span style="color:#888;font-size:12px;">수량 합계</span> <b style="font-size:16px;">{total_qty:g}</b></div>
+      <div><span style="color:#888;font-size:12px;">표시 수량 합계</span> <b style="font-size:16px;">{total_qty:g}</b></div>
     </div>
     """
 
     if err:
-        rows_html = f'<tr><td colspan="7" style="text-align:center;color:#888;padding:24px;">{err}</td></tr>'
+        rows_html = f'<tr><td colspan="6" style="text-align:center;color:#888;padding:24px;">{_esc(err)}</td></tr>'
     elif not rows:
-        rows_html = '<tr><td colspan="7" style="text-align:center;color:#888;padding:24px;">발주 내역이 없습니다.</td></tr>'
+        rows_html = '<tr><td colspan="6" style="text-align:center;color:#888;padding:24px;">발주 내역이 없습니다.</td></tr>'
     else:
         rows_html = ""
         for r in rows:
-            order_dt_raw = r.get("order_datetime") or r.get("registered_at") or "-"
-            if order_dt_raw != "-":
-                try:
-                    from datetime import timezone as _tz, timedelta as _td
-                    _dt = datetime.fromisoformat(str(order_dt_raw).replace("Z", "+00:00"))
-                    if _dt.tzinfo is None:
-                        _dt = _dt.replace(tzinfo=_tz.utc)
-                    order_dt = _dt.astimezone(_tz(_td(hours=9))).strftime("%Y-%m-%d")
-                except Exception:
-                    order_dt = order_dt_raw[:10]
-            else:
-                order_dt = "-"
-            status = r.get("send_status") or ""
-            status_badge = '<span class="badge-green">완료</span>' if status == "완료" else '<span class="badge-red">대기</span>'
-            oid = r.get("order_id", "")
-            qty = r.get("quantity", "-")
-            if isinstance(qty, (int, float)):
-                qty = int(qty) if qty == int(qty) else qty
-            check_cell = f'<td style="text-align:center;"><input type="checkbox" class="ph-check" value="{oid}" style="width:16px;height:16px;"></td>' if is_master else ""
-            qty_cell = f'<td style="text-align:right;">{qty}</td>'
+            order_dt = str(r.get("purchase_datetime") or "-").replace("T", " ")
+            order_dt = order_dt[:16] if order_dt != "-" else "-"
+            qty_val = r.get("quantity", "-")
+            try:
+                qty_num = float(qty_val)
+                qty = int(qty_num) if qty_num.is_integer() else qty_num
+            except Exception:
+                qty = _esc(str(qty_val))
             rows_html += f"""
             <tr>
-                {check_cell}
-                <td style="font-size:12px;">{order_dt}</td>
-                <td>{r.get('branch', '-')}</td>
-                <td>{r.get('vendor', '-')}</td>
-                <td>{r.get('product_name', '-')}</td>
-                {qty_cell}
-                <td>{status_badge}</td>
+                <td style="font-size:12px;">{_esc(order_dt)}</td>
+                <td>{_esc(str(r.get('branch_name') or '-'))}</td>
+                <td>{_esc(str(r.get('vendor') or '-'))}</td>
+                <td>{_esc(str(r.get('item_name') or '-'))}</td>
+                <td style="text-align:right;">{qty}</td>
+                <td>{_purchase_record_status_badge(r.get('status'))}</td>
             </tr>
             """
 
-    check_header = '<th style="width:36px;text-align:center;"><input type="checkbox" id="phAllCheck" style="width:16px;height:16px;"></th>' if is_master else ""
-
     content = f"""
     <h2 style="margin-bottom:16px;">📦 발주내역</h2>
+    <div class="card" style="background:#F0F9FF;border:1px solid #BAE6FD;font-size:13px;color:#0C4A6E;">
+      유비플러스 구매내역(purchase_records) 기준입니다. 상태는 접수/승인/입고/반려 그대로 표시되며,
+      내용 수정·취소는 유비플러스에서 처리해야 이 화면에 반영됩니다.
+    </div>
     {content_filter_html}
     {summary_bar_html}
     <div class="card">
-      {master_toolbar_html}
+      {limit_note_html}
       <table>
         <thead><tr>
-          {check_header}
           <th>발주일시</th><th>지점</th><th>거래처</th><th>상품명</th><th>수량</th><th>상태</th>
         </tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
     </div>
-    <script>
-      (function() {{
-        var allCheck = document.getElementById('phAllCheck');
-        var selectBtn = document.getElementById('phSelectAllBtn');
-        var deleteBtn = document.getElementById('phDeleteBtn');
-        function applyAll(checked) {{
-          document.querySelectorAll('.ph-check').forEach(function(c) {{ c.checked = checked; }});
-          if (allCheck) allCheck.checked = checked;
-        }}
-        if (allCheck) {{ allCheck.addEventListener('click', function() {{ applyAll(allCheck.checked); }}); }}
-        if (selectBtn) {{
-          selectBtn.addEventListener('click', function() {{
-            var next = !(allCheck && allCheck.checked);
-            applyAll(next);
-          }});
-        }}
-        function updateSelectedSummary() {{
-          var checkedBoxes = document.querySelectorAll('.ph-check:checked');
-          var summaryEl = document.getElementById('phSelectedSummary');
-          if (!summaryEl) return;
-          if (checkedBoxes.length === 0) {{
-            summaryEl.style.display = 'none';
-            return;
-          }}
-          var qtySum = 0;
-          checkedBoxes.forEach(function(c) {{
-            var qtyEl = document.getElementById('qtyDisplay_' + c.value);
-            if (qtyEl) {{
-              var v = parseFloat(qtyEl.innerText);
-              if (!isNaN(v)) qtySum += v;
-            }}
-          }});
-          summaryEl.style.display = 'block';
-          summaryEl.innerText = '선택 ' + checkedBoxes.length + '건 / 수량 합계 ' + qtySum;
-        }}
-        document.querySelectorAll('.ph-check').forEach(function(c) {{
-          c.addEventListener('change', updateSelectedSummary);
-        }});
-        if (allCheck) {{ allCheck.addEventListener('click', function() {{ setTimeout(updateSelectedSummary, 0); }}); }}
-        if (selectBtn) {{ selectBtn.addEventListener('click', function() {{ setTimeout(updateSelectedSummary, 0); }}); }}
-
-        if (deleteBtn) {{
-          deleteBtn.addEventListener('click', async function() {{
-            var checked = Array.from(document.querySelectorAll('.ph-check:checked')).map(c => c.value);
-            if (checked.length === 0) {{ alert('삭제할 항목을 선택하세요.'); return; }}
-            if (!confirm(checked.length + '건을 삭제합니다. 되돌릴 수 없습니다. 계속할까요?')) return;
-            const res = await fetch('/purchase-history/delete', {{
-              method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
-              body: JSON.stringify({{ order_ids: checked }})
-            }});
-            if (res.ok) {{ location.reload(); }} else {{
-              const err = await res.json();
-              alert('오류: ' + (err.detail || '삭제 실패'));
-            }}
-          }});
-        }}
-      }})();
-
-    </script>
     """
     return HTMLResponse(content=render_page(content, user, "purchase-history"))
+
 
 def init_db():
     conn = get_conn()

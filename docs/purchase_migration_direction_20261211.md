@@ -8,19 +8,37 @@
 3. **인벤토리 /purchase-history 페이지는 purchase_records 기반으로 전환** — status(접수/승인/입고/반려) 칼럼을 그대로 표시.
 4. **데이터 흐름은 인벤토리 → smallbiz 단방향** — smallbiz→인벤토리 push(SBZ-) 불필요, 제거.
 
-## 실측 메모
-- purchase_records 신선함(당일 데이터 유입, 3일 228건) / vendor 25종, branch 10개 지점만(본사·지점간이동 형태 행 없음)
-- purchase_history 271건 모두 send_status='완료', order_id는 {base-uuid}-{라인접미사} 라인키(271/271 unique), SBZ- 0건
-- purchase_link 263~264건, 메일 발주 매칭률 ~97%
+## 실측 메모 (2026-12-11 운영 DB 확인)
+- `purchase_records`: 2,482행, `max(purchase_datetime)=2026-12-11 07:21:00` — 전환 대상 테이블 정상 가동.
+- `purchase_history`: 271행, `max(registered_at)=2026-12-08 05:19:01+00` — 신규 적재 정지. order_id는 `{base-uuid}-{라인접미사}` 라인키(271/271 unique), 같은 발주의 라인은 base uuid를 공유. SBZ- 0건.
+- `purchase_link`: 264행, `max(updated_at)=2026-12-10T22:50:24.766218` — 운영 `cron_enabled:sync-purchase-links=off` 설정 시각(2026-12-11 02:43:28) 이후 갱신 없음. 즉 현재 작성자는 운영 설정상 멈춘 상태지만, 코드 제거분은 아직 배포 전이다.
+- `parsed_order_mails`: `created_at` 컬럼 없음. 실제 컬럼은 `message_id, parsed_at, msg_date, subject, to_addr, vendor, rows_inserted, status, note`. 현재 로컬 운영 테이블은 0행.
+- `purchase_history`의 REST 조회 경로는 별도 물리 DB가 아니라 같은 Supabase 프로젝트를 REST로 읽는 경로다. `/purchase-history`는 이제 이 REST 경로를 사용하지 않고 로컬 SQL로 `purchase_records`를 읽는다.
 
 ## 진행 상태
-- **1단계 코드/운영 중지 설정 완료(2026-12-11, 배포 대기)** — inventory-sync에서 `parse-order-mails`는 영구 중지 스텁으로 바꿨고, `sync-purchase-links`/`cleanup-purchase-history` 크론과 수동 실행 경로를 제거했다. 운영 `system_settings`의 세 크론도 `off`로 설정해 현재 배포본에서도 자동 실행을 중지했다. `sync-purchase-records`가 CSV 삭제 동기화 중 연결된 `purchase_history`를 자동 삭제하지 않도록 막았다. 코드 제거분은 사용자 배포 승인 후 운영에 반영된다.
-- 외부 스케줄러(cron-job.org)의 호출 등록과 Google Apps Script 트리거는 코드에서 제거할 수 없으므로 사용자가 직접 삭제/비활성화해야 한다.
+- **1단계 코드/운영 중지 설정 완료(2026-12-11, 배포 대기)** — inventory-sync에서 `parse-order-mails`는 영구 중지 스텁으로 바꿨고, `sync-purchase-links`/`cleanup-purchase-history` 크론과 수동 실행 경로를 제거했다. 운영 `system_settings`의 세 크론도 `off`로 설정해 현재 배포본에서도 자동/수동 크론 실행을 중지했다. `sync-purchase-records`가 CSV 삭제 동기화 중 연결된 `purchase_history`를 자동 삭제하지 않도록 막았다. 코드 제거분은 사용자 배포 승인 후 운영에 반영된다.
+- **2단계 /purchase-history 전환 완료(2026-12-11, 배포 대기)** — 페이지는 `purchase_records`를 SQL에서 직접 필터링해 조회한다. 지점 사용자는 자기 지점으로 강제되고 마스터는 지점 필터를 선택할 수 있다. 상태는 접수/승인/입고/반려를 변환하지 않고 그대로 표시한다. 페이지는 읽기 전용이며, 유비플러스가 원천이므로 삭제 체크박스와 수량 수정 UI를 제거했다. 레거시 `/purchase-history/delete`, `/purchase-history/update-quantity` API도 410 retired 응답으로 바꿔 purchase_history 변경 경로를 닫았다.
+- cron-job.org에는 대상 호출이 없음을 사용자가 확인했다. Google Apps Script 트리거 비활성화만 사용자 수동 조치로 남아 있다.
+
+## 삭제/아카이브 전 안전 게이트 (사용자 지적 반영)
+`purchase_link`, `purchase_history`, `parsed_order_mails`는 DROP하지 않는다. 특히 `purchase_link`는 아래 조건을 모두 만족하기 전까지 rename/삭제하면 안 된다.
+
+1. **smallbiz 중복제거 대체 배포** — 현재 smallbiz `sync/engine.py`의 PR- 생성은 `purchase_link`를 1차 중복제거 기준으로 사용한다. 링크된 record는 이미 purchase_history 발주로 downstream PO가 만들어졌다고 보고 PR- 중복 생성을 막는 장치다. `order_group` 또는 동등한 영구 exclusion으로 대체하고 운영 배포까지 확인해야 한다.
+2. **기존 링크 264행 백필** — 대체 장치가 기존 `purchase_link` 관계를 모두 흡수했는지 검증한다. order_id 묶음은 접미사를 제거한 base uuid 기준이어야 한다(검토 A).
+3. **작성자 중지 확인** — 현재 운영 설정상 갱신은 멈췄지만, 코드 제거 배포 후에도 갱신이 없는지 확인한다.
+4. **커버리지 감사 통과** — 옛 purchase_history에만 있고 purchase_records/대체 매핑에 흡수되지 않은 행이 없는지 감사한다. 판매 미러의 8/17~30 갭 사례처럼 무결과 전제를 두지 않는다. 매칭률(recall)뿐 아니라 오매칭(precision)도 수동 검토한다(검토 H).
+5. **삭제가 아니라 rename 보관** — 최종적으로도 `purchase_history_archive` 등 rename 보관이 원칙이며 DROP은 하지 않는다.
+
+### parsed_order_mails 해석 보정
+`parsed_order_mails`는 메일 원문이나 파싱된 품목 payload를 저장하지 않는다. 저장하는 것은 Message-ID, 제목/수신자/거래처, 처리 시각, 적재 행수, 상태 정도의 **처리 ledger**다. 따라서 “파싱 원본·증거”라는 의미는 제한적이며, 원본 증거는 Gmail/발송 시스템에 있다. 현재 운영 테이블이 0행이고 smallbiz/runtime 코드에서 이 테이블을 읽는 활성 경로도 없으므로 보관 가치와 보관기한은 별도 확인 후 결정한다. 다만 이것도 최종 정리 단계까지 삭제하지 않는다.
 
 ## 남은 작업 순서 (다음 세션 시작점)
 1. ~~inventory-sync: 메일 파싱 크론 중지 / sync-purchase-links / cleanup-purchase-history 크론 제거~~ — 완료
-2. inventory-sync: /purchase-history 페이지를 purchase_records 쿼리로 전환 (status 그대로 표시)
-3. smallbiz: sync/engine.py PH- pull·push·purchase_link dedup·_history_match_index 제거, PR- pull 단일 소스화
-4. 양쪽: purchase_history → purchase_history_archive rename 보관 (DROP 금지)
-5. 미결: purchase_records에 발주내역(본사)·지점간이동 포함 여부 — 유비플러스 CSV 내보내기 메뉴 범위 사용자 확인 필요
-6. 보류 작업: smallbiz 거래처 재고메일 항목선택(migration 031 mail_excluded 적용됨, 코드 미착수 — vendor_portal.py/vendor_stock.html 완성 필요)
+2. ~~inventory-sync: /purchase-history 페이지를 purchase_records 쿼리로 전환 (status 그대로 표시)~~ — 완료
+3. inventory-sync 레거시 reader 정리 — `check-new-purchase` 알림과 거래명세서 대조(`_stmt_fetch_orders`)가 아직 purchase_history를 읽는다. 각각 purchase_records 기반으로 전환할지, 아카이브 조회용으로 남길지, 폐기할지 결정한다.
+4. smallbiz: `sync/engine.py`의 PH- pull/push, purchase_link dedup, `_history_match_index` 제거/대체, PR- pull 단일 소스화 — 특히 `purchase_link` 대체는 검토 B/G에 따라 두 레포 배포 순서를 조율한다.
+5. 커버리지 감사 — purchase_history ↔ purchase_link ↔ purchase_records 매핑을 점검하고 누락/오매칭 목록을 만든다. 단위 환산(`inventory_qty`, `purchase_unit_qty`) 정합성도 같이 본다(검토 D).
+6. 양쪽: purchase_history → purchase_history_archive rename 보관 (DROP 금지). purchase_link는 대체 장치 운영 확인 전까지 유지하고, 이후 rename/보관 여부를 결정한다.
+7. parsed_order_mails 보관기한 결정 — 원본 메일이 아니라 처리 ledger라는 점을 전제로, 보관 필요성과 기간을 정한다.
+8. 미결: purchase_records에 발주내역(본사)·지점간이동 포함 여부 — 유비플러스 CSV 내보내기 메뉴 범위 사용자 확인 필요.
+9. 보류 작업: smallbiz 거래처 재고메일 항목선택(migration 031 mail_excluded 적용됨, 코드 미착수 — vendor_portal.py/vendor_stock.html 완성 필요).
