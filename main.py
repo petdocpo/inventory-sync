@@ -590,6 +590,31 @@ def fetch_purchase_records(branch_name: str = None, vendor_filter: str = "", pro
                 pass
 
 
+def fetch_new_purchase_records_since(since_iso: str, limit: int = 500):
+    """created_at이 watermark 이후인 purchase_records 조회 — 신규 발주 알림용."""
+    try:
+        limit = max(1, min(int(limit or 500), 1000))
+    except Exception:
+        limit = 500
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.execute(
+            "SELECT id, purchase_datetime, branch_name, vendor, item_name, item_code, quantity, status, created_at "
+            "FROM purchase_records WHERE created_at > ? ORDER BY created_at ASC, id ASC LIMIT ?",
+            (since_iso or "", limit)
+        )
+        return [{k: r[k] for k in r.keys()} for r in cur.fetchall()], None
+    except Exception as e:
+        return [], f"조회 중 오류: {str(e)}"
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _purchase_record_status_badge(status) -> str:
     from html import escape
     raw = str(status or "").strip() or "-"
@@ -18062,12 +18087,14 @@ async def cron_check_new_purchase(authorization: str = Header(default="")):
         else:
             last_checked = now - timedelta(minutes=10)
 
-        rows, err = await fetch_purchase_history(limit=500)
+        if last_checked.tzinfo is not None:
+            last_checked = last_checked.astimezone(timezone.utc).replace(tzinfo=None)
+        rows, err = fetch_new_purchase_records_since(last_checked.isoformat(), limit=500)
         if err:
             report_cron_failure("check-new-purchase", err)
             return JSONResponse(status_code=500, content={"detail": err})
 
-        new_rows = [r for r in rows if r.get("registered_at") and r["registered_at"] > last_checked.isoformat()]
+        new_rows = rows
 
         branches = get_branches(branch_type='branch')
         branch_name_to_code = {b["branch_name"]: b["branch_code"] for b in branches}
@@ -18075,7 +18102,7 @@ async def cron_check_new_purchase(authorization: str = Header(default="")):
         # 지점별로 신규 발주를 묶음 (요약 알림 1건으로 발송하기 위함)
         rows_by_branch: Dict[str, list] = {}
         for r in new_rows:
-            branch_name = r.get("branch", "")
+            branch_name = r.get("branch_name", "")
             branch_code = branch_name_to_code.get(branch_name)
             if not branch_code:
                 continue
@@ -18083,11 +18110,11 @@ async def cron_check_new_purchase(authorization: str = Header(default="")):
 
         sent_count = 0
         for branch_code, branch_rows in rows_by_branch.items():
-            branch_name = branch_rows[0].get("branch", "")
+            branch_name = branch_rows[0].get("branch_name", "")
             count = len(branch_rows)
 
             preview = "\n".join(
-                f"{r.get('vendor', '-')} {r.get('product_name', '-')}_{r.get('quantity', '-')}개"
+                f"{r.get('vendor', '-')} {r.get('item_name', '-')}_{r.get('quantity', '-')}개({r.get('status', '-')})"
                 for r in branch_rows[:10]
             )
             more_note = f"\n...외 {count - 10}건" if count > 10 else ""
@@ -18107,12 +18134,12 @@ async def cron_check_new_purchase(authorization: str = Header(default="")):
         if existing_ts:
             conn2.execute(
                 "UPDATE system_settings SET value=?, updated_at=NOW() WHERE key='purchase_new_last_checked_at'",
-                (now.isoformat(),)
+                (now.replace(tzinfo=None).isoformat(),)
             )
         else:
             conn2.execute(
                 "INSERT INTO system_settings (key, value) VALUES ('purchase_new_last_checked_at', ?)",
-                (now.isoformat(),)
+                (now.replace(tzinfo=None).isoformat(),)
             )
         conn2.commit()
         conn2.close()
@@ -18697,7 +18724,7 @@ async def master_test_purchase_new(request: Request, session_token: str = Cookie
     if not target_branch_code:
         return JSONResponse(status_code=400, content={"detail": "테스트 대상 채널 코드가 필요합니다."})
 
-    rows, err = await fetch_purchase_history(limit=10)
+    rows, err, _total = fetch_purchase_records(limit=10)
     if err:
         return JSONResponse(status_code=500, content={"detail": err})
 
@@ -39707,19 +39734,44 @@ def _stmt_match_item(raw_name: str, vendor: str, products: list, aliases: list):
     return "", ""
 
 
-async def _stmt_fetch_orders(month: str, vendor: str):
-    """발주내역(Supabase purchase_history)에서 해당 월 rows 조회."""
-    rows, err = await fetch_purchase_history(limit=2000)
-    if err:
-        return [], err, False
-    if not rows:
-        return [], None, False
-    filtered = []
-    for r in rows:
-        dt = str(r.get("order_datetime") or r.get("registered_at") or "")
-        if not dt.startswith(month):
-            continue
-        filtered.append(r)
+def _stmt_fetch_orders(month: str, vendor: str):
+    """거래명세서 대조용 purchase_records 조회 — 승인/입고만 발주 확정으로 본다."""
+    conn = None
+    try:
+        clauses = ["status IN ('승인','입고')"]
+        params = []
+        if month:
+            clauses.append("substr(purchase_datetime, 1, 7)=?")
+            params.append(month)
+        conn = get_conn()
+        cur = conn.execute(
+            "SELECT id, purchase_datetime, branch_name, vendor, item_name, item_code, quantity, status, created_at "
+            "FROM purchase_records WHERE " + " AND ".join(clauses) +
+            " ORDER BY purchase_datetime, id LIMIT 5000",
+            params
+        )
+        filtered = []
+        for r in cur.fetchall():
+            row = {k: r[k] for k in r.keys()}
+            filtered.append({
+                "order_id": str(row.get("id") or ""),
+                "order_datetime": row.get("purchase_datetime") or "",
+                "registered_at": row.get("created_at") or "",
+                "branch": row.get("branch_name") or "",
+                "vendor": row.get("vendor") or "",
+                "product_name": row.get("item_name") or "",
+                "quantity": row.get("quantity"),
+                "status": row.get("status") or "",
+                "item_code": row.get("item_code") or "",
+            })
+    except Exception as e:
+        return [], f"구매내역 조회 중 오류: {str(e)}", False
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
     vendor_fallback = False
     if vendor and filtered:
         vn = _stmt_norm(vendor)
@@ -39732,7 +39784,6 @@ async def _stmt_fetch_orders(month: str, vendor: str):
         else:
             vendor_fallback = True
     return filtered, None, vendor_fallback
-
 
 def _stmt_order_item_code(order_row: dict, products: list, aliases: list):
     name = str(order_row.get("product_name") or "")
@@ -39881,7 +39932,7 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
 
     products = _stmt_products()
     aliases = _stmt_alias_rows()
-    orders, oerr, vendor_fallback = await _stmt_fetch_orders(up.get("month") or "", up.get("vendor") or "")
+    orders, oerr, vendor_fallback = _stmt_fetch_orders(up.get("month") or "", up.get("vendor") or "")
     data = _stmt_compare(upload_id)
     if not data:
         return '<div class="card">업로드 내역을 찾을 수 없습니다.</div>'
@@ -39897,7 +39948,7 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
         caveat = f'<div class="card" style="border-left:4px solid #B91C1C;"><b>발주내역 조회 실패:</b> {_stmt_esc(oerr)}</div>'
     elif vendor_fallback:
         caveat = '<div class="card" style="border-left:4px solid #B45309;">⚠️ 거래처명으로 발주내역을 필터링했으나 일치하는 행이 없어 <b>해당 월 전체 발주내역</b>과 비교했습니다.</div>'
-    caveat += '<div class="card" style="font-size:12px;color:#888;">참고: 발주내역은 시스템에 최근 약 3주치만 보관됩니다(자동 삭제). 지난달 명세서는 발주내역이 일부만 남아 있을 수 있습니다.</div>'
+    caveat += '<div class="card" style="font-size:12px;color:#888;">참고: 발주 수량은 유비플러스 purchase_records의 승인/입고 건 기준입니다. 접수/반려는 제외되며 정정은 유비플러스에서 해야 반영됩니다.</div>'
 
     # ── 명세서 행 테이블 (편집 가능) ──
     prod_opts = _stmt_product_options(products)
@@ -39952,8 +40003,7 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
               <td style="font-size:11px;">{ven}</td>
               <td>{pn}</td>
               <td style="font-size:11px;color:#888;">{_stmt_esc(it['code'])}</td>
-              <td style="text-align:right;"><input type="number" step="any" class="po-qty" data-oid="{oid}" value="{_stmt_esc(q)}" style="width:70px;text-align:right;"></td>
-              <td><button type="button" class="btn po-qty-save" data-oid="{oid}" style="padding:3px 8px;font-size:11px;">수정</button></td>
+              <td style="text-align:right;">{_stmt_fmt_qty(q)}</td>
             </tr>"""
     for o in cmp_data["unmatched_orders"]:
         od = str(o.get("order_datetime") or o.get("registered_at") or "")[:10]
@@ -40041,12 +40091,12 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
     </div>
 
     <div class="card">
-      <b>🧾 발주내역 상세 — 수량 수정</b>
-      <div style="font-size:11px;color:#888;margin:4px 0 8px;">수정 버튼을 누르면 발주내역 메뉴의 해당 발주 건 수량이 실제로 변경됩니다.</div>
+      <b>🧾 유비플러스 구매내역 상세</b>
+      <div style="font-size:11px;color:#888;margin:4px 0 8px;">읽기 전용입니다. 수량·상태 정정은 유비플러스에서 정정해야 이 화면에 반영됩니다.</div>
       <div class="table-scroll-wrap">
       <table style="width:100%;font-size:12px;">
-        <thead><tr><th>발주일</th><th>지점</th><th>거래처</th><th>상품명</th><th>품번</th><th style="text-align:right;">수량</th><th></th></tr></thead>
-        <tbody>{order_detail_html if order_detail_html else '<tr><td colspan="7" style="text-align:center;color:#888;padding:16px;">해당 월 발주내역이 없습니다.</td></tr>'}</tbody>
+        <thead><tr><th>발주일</th><th>지점</th><th>거래처</th><th>상품명</th><th>품번</th><th style="text-align:right;">수량</th></tr></thead>
+        <tbody>{order_detail_html if order_detail_html else '<tr><td colspan="6" style="text-align:center;color:#888;padding:16px;">해당 월 발주내역이 없습니다.</td></tr>'}</tbody>
       </table>
       </div>
     </div>
@@ -40174,25 +40224,6 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
       if (d && d.status==='ok'){ saveMsg.textContent='저장됨 ('+d.saved+'행)'; setTimeout(function(){location.reload();},600); }
       else { saveMsg.textContent='저장 실패: '+((d&&d.detail)||'오류'); }
     }).catch(function(e){ saveBtn.disabled=false; saveMsg.textContent='저장 실패: '+e; });
-  });
-
-  // 발주내역 수량 수정
-  document.querySelectorAll('.po-qty-save').forEach(function(btn){
-    btn.addEventListener('click', function(){
-      var oid = btn.getAttribute('data-oid');
-      var inp = document.querySelector('.po-qty[data-oid="'+oid+'"]');
-      var q = inp ? parseFloat(inp.value) : NaN;
-      if (isNaN(q)) { alert('수량을 입력하세요.'); return; }
-      btn.disabled = true;
-      fetch('/purchase-history/update-quantity', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({order_id: oid, quantity: q})
-      }).then(function(r){return r.json();}).then(function(d){
-        btn.disabled = false;
-        if (d && d.status==='ok'){ btn.textContent='완료'; setTimeout(function(){location.reload();},600); }
-        else { alert('수정 실패: '+((d&&d.detail)||'오류')); }
-      }).catch(function(e){ btn.disabled=false; alert('수정 실패: '+e); });
-    });
   });
 
   // 별칭 삭제
@@ -40404,7 +40435,7 @@ async def statement_check_month_page(
 
     products = _stmt_products()
     aliases = _stmt_alias_rows()
-    orders, oerr, _fb = await _stmt_fetch_orders(month, "")
+    orders, oerr, _fb = _stmt_fetch_orders(month, "")
     # 해당 월 명세서가 있는 거래처의 발주만 집계 (없으면 전체 + 안내)
     vn_set = [_stmt_norm(v) for v in eff_vendors if _stmt_norm(v)]
     order_scope_all = False

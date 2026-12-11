@@ -18,7 +18,7 @@
 ## 진행 상태
 - **1단계 코드/운영 중지 설정 완료(2026-12-11, 배포 대기)** — inventory-sync에서 `parse-order-mails`는 영구 중지 스텁으로 바꿨고, `sync-purchase-links`/`cleanup-purchase-history` 크론과 수동 실행 경로를 제거했다. 운영 `system_settings`의 세 크론도 `off`로 설정해 현재 배포본에서도 자동/수동 크론 실행을 중지했다. `sync-purchase-records`가 CSV 삭제 동기화 중 연결된 `purchase_history`를 자동 삭제하지 않도록 막았다. 코드 제거분은 사용자 배포 승인 후 운영에 반영된다.
 - **2단계 /purchase-history 전환 완료(2026-12-11, 배포 대기)** — 페이지는 `purchase_records`를 SQL에서 직접 필터링해 조회한다. 지점 사용자는 자기 지점으로 강제되고 마스터는 지점 필터를 선택할 수 있다. 상태는 접수/승인/입고/반려를 변환하지 않고 그대로 표시한다. 페이지는 읽기 전용이며, 유비플러스가 원천이므로 삭제 체크박스와 수량 수정 UI를 제거했다. 레거시 `/purchase-history/delete`, `/purchase-history/update-quantity` API도 410 retired 응답으로 바꿔 purchase_history 변경 경로를 닫았다.
-- cron-job.org에는 대상 호출이 없음을 사용자가 확인했다. Google Apps Script 트리거 비활성화만 사용자 수동 조치로 남아 있다.
+- cron-job.org에는 대상 호출이 없음을 사용자가 확인했다. Google Apps Script 발주 메일 트리거도 사용자가 비활성화했다(2026-12-11 확인).
 
 ## 삭제/아카이브 전 안전 게이트 (사용자 지적 반영)
 `purchase_link`, `purchase_history`, `parsed_order_mails`는 DROP하지 않는다. 특히 `purchase_link`는 아래 조건을 모두 만족하기 전까지 rename/삭제하면 안 된다.
@@ -35,7 +35,7 @@
 ## 남은 작업 순서 (다음 세션 시작점)
 1. ~~inventory-sync: 메일 파싱 크론 중지 / sync-purchase-links / cleanup-purchase-history 크론 제거~~ — 완료
 2. ~~inventory-sync: /purchase-history 페이지를 purchase_records 쿼리로 전환 (status 그대로 표시)~~ — 완료
-3. inventory-sync 레거시 reader 정리 — `check-new-purchase` 알림과 거래명세서 대조(`_stmt_fetch_orders`)가 아직 purchase_history를 읽는다. 각각 purchase_records 기반으로 전환할지, 아카이브 조회용으로 남길지, 폐기할지 결정한다.
+3. ~~inventory-sync 레거시 reader 정리~~ — 완료(배포 대기). `check-new-purchase`는 purchase_records.created_at watermark 기준으로 전환하고, 거래명세서 대조(`_stmt_fetch_orders`)는 purchase_records의 승인/입고 행만 읽는다. 거래명세서 화면의 발주 수량 수정 UI는 제거하고 읽기 전용으로 바꿨다.
 4. smallbiz: `sync/engine.py`의 PH- pull/push, purchase_link dedup, `_history_match_index` 제거/대체, PR- pull 단일 소스화 — 특히 `purchase_link` 대체는 검토 B/G에 따라 두 레포 배포 순서를 조율한다.
 5. 커버리지 감사 — purchase_history ↔ purchase_link ↔ purchase_records 매핑을 점검하고 누락/오매칭 목록을 만든다. 단위 환산(`inventory_qty`, `purchase_unit_qty`) 정합성도 같이 본다(검토 D).
 6. 양쪽: purchase_history → purchase_history_archive rename 보관 (DROP 금지). purchase_link는 대체 장치 운영 확인 전까지 유지하고, 이후 rename/보관 여부를 결정한다.
