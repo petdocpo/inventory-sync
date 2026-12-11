@@ -29311,6 +29311,67 @@ def _payment_snapshot_row(conn, pay_date: str, branch_key: str, kind: str = ""):
     return rows[0] if rows else None
 
 
+def _payment_rows_content_fp(rows: list) -> str:
+    """결제 원시행 dict 목록의 내용 지문 — 라이브/스냅샷 페이로드 양쪽에 같은 기준으로 쓴다."""
+    import hashlib
+    keys = ("pay_datetime", "branch_name", "customer_name", "pay_type", "approve_amount",
+            "card_company", "approval_no", "card_no_masked", "pay_status", "receipt_no")
+    canon = sorted("|".join(str(r.get(k) or "") for k in keys) for r in (rows or []))
+    return hashlib.sha256(chr(10).join(canon).encode("utf-8")).hexdigest()
+
+
+def _payment_refresh_start_snapshot(conn, pay_date: str, branch_key: str, branch_name: str = "") -> dict:
+    """마감 저장 전 결제 기준 갱신 — 라이브가 최신 start 스냅샷과 다르면 새 버전으로 재촬영한다.
+
+    - 마감 저장 후에는 잠금 (저장된 마감이 자체 스냅샷을 가지므로 기준을 바꾸지 않는다)
+    - 스냅샷이 없으면 v1 촬영 (기존 capture와 동일)
+    - 내용이 같으면 아무것도 하지 않는다
+    - 최신이 아닌 구버전 start 스냅샷은 3시간이 지나면 삭제한다
+    """
+    import json as _json
+    if not branch_key:
+        return {"action": "no_branch"}
+    if _closing_get_save(conn, branch_key, pay_date):
+        return {"action": "locked"}
+    slot, live_rows = _payment_live_rows(conn, pay_date, branch_key)
+    if not live_rows:
+        return {"action": "no_rows"}
+    snap = _payment_snapshot_row(conn, pay_date, branch_key, "start")
+    now_iso = datetime.now().isoformat()
+    if not snap:
+        _payment_insert_snapshot(conn, branch_key, branch_name, pay_date, "start", slot, live_rows, now_iso, 1)
+        action, newver = "captured_v1", 1
+    else:
+        try:
+            snap_rows = _json.loads(snap["payload_json"] or "[]")
+        except Exception:
+            snap_rows = []
+        if _payment_rows_content_fp(snap_rows) == _payment_rows_content_fp(live_rows):
+            action, newver = "unchanged", None
+        else:
+            row = conn.execute(
+                "SELECT MAX(version) AS v FROM payment_day_snapshots "
+                "WHERE pay_date=? AND branch_key=? AND snapshot_kind='start'",
+                (pay_date, branch_key)).fetchone()
+            newver = int((row["v"] if row else 0) or 0) + 1
+            _payment_insert_snapshot(conn, branch_key, branch_name, pay_date, "start", slot, live_rows, now_iso, newver)
+            action = "recaptured"
+    # 최신이 아닌 start 구버전은 3시간이 지나면 삭제 — 디버깅 유예 후 정리
+    try:
+        from datetime import timedelta as _tdp
+        cutoff = (datetime.now() - _tdp(hours=3)).isoformat()
+        conn.execute(
+            """DELETE FROM payment_day_snapshots
+               WHERE pay_date=? AND branch_key=? AND snapshot_kind='start'
+                 AND version < COALESCE((SELECT MAX(version) FROM payment_day_snapshots
+                          WHERE pay_date=? AND branch_key=? AND snapshot_kind='start'), 0)
+                 AND COALESCE(created_at, '') < ?""",
+            (pay_date, branch_key, pay_date, branch_key, cutoff))
+    except Exception:
+        pass
+    return {"action": action, "version": newver}
+
+
 def _payment_capture_start_snapshot(conn, pay_date: str, branch_key: str, branch_name: str = "") -> bool:
     """마감 입력/진입 시점의 기준 스냅샷을 한 번만 만든다. 이미 있으면 절대 덮어쓰지 않는다."""
     if not branch_key:
@@ -30731,7 +30792,7 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
 
         if date and view_key and (not is_all or branch_sel) and user.get("role") != "master":
             try:
-                _payment_capture_start_snapshot(conn, date, view_key, branch_sel or user.get("branch_code") or view_key)
+                _payment_refresh_start_snapshot(conn, date, view_key, branch_sel or user.get("branch_code") or view_key)
                 conn.commit()
             except Exception:
                 try:
