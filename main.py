@@ -788,13 +788,48 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
     })
 
 
+PAYMENT_BACKFILL_RETIRE_DATE = "2026-12-25"  # 2주 관찰 후 자동 폐기 (2026-12-11 결정)
+
+
 @app.get("/api/cron/backfill-payment-snapshots")
 async def cron_backfill_payment_snapshots(authorization: str = Header(default=""), limit: int = 500):
-    """기존 payment_records 이력을 final 결제 스냅샷/현금 이동 원장으로 반복 실행 가능하게 백필한다."""
+    """기존 payment_records 이력을 final 결제 스냅샷/현금 이동 원장으로 반복 실행 가능하게 백필한다.
+
+    자동 폐기 장치: PAYMENT_BACKFILL_RETIRE_DATE 이후에는 미스냅샷 잔량을 먼저 확인하고,
+    0건이면 아무 작업 없이 종료한다(사실상 폐기 — 외부 스케줄러 호출만 남은 상태).
+    잔량이 있으면 정규 스냅샷 경로에 이상이 있다는 뜻이므로 계속 동작하며 경고를 남긴다."""
     expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
     if authorization != expected:
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     conn = get_conn()
+    from datetime import timedelta as _tdf
+    today_kst = (datetime.utcnow() + _tdf(hours=9)).strftime("%Y-%m-%d")
+    if today_kst >= PAYMENT_BACKFILL_RETIRE_DATE:
+        try:
+            cutoff = (datetime.utcnow() + _tdf(hours=9) - _tdf(days=2)).strftime("%Y-%m-%d")
+            remaining = conn.execute(
+                """SELECT COUNT(*) AS c FROM (
+                     SELECT pay_date, branch_name FROM payment_records WHERE pay_date<? GROUP BY 1,2
+                   ) g WHERE NOT EXISTS (
+                     SELECT 1 FROM payment_day_snapshots s
+                     WHERE s.pay_date=g.pay_date AND s.branch_key=REPLACE(g.branch_name,' ','')
+                   )""",
+                (cutoff,)).fetchone()["c"]
+        except Exception:
+            remaining = -1  # 확인 실패 시 안전하게 계속 동작
+        if remaining == 0:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return JSONResponse(content={
+                "status": "retired",
+                "detail": f"{PAYMENT_BACKFILL_RETIRE_DATE}부로 자동 폐기 — 미스냅샷 잔량 0건. cron-job.org 스케줄을 제거하면 완전히 종료됩니다."})
+        if remaining > 0:
+            report_cron_failure(
+                "backfill-payment-snapshots(경고)",
+                f"폐기일 경과 후에도 미스냅샷 {remaining}건 — 정규 스냅샷 생성 경로 점검 필요")
+    # 잔량이 있거나(-1 포함) 폐기일 이전이면 정상 동작
     try:
         result = _payment_backfill_snapshots(conn, max_items=limit)
         return JSONResponse(content={"status": "ok", **result})
