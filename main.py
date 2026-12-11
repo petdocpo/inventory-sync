@@ -31407,6 +31407,8 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                     state, color = "⚠️ 새 불일치", "#DC2626"; stat["new_bad"] += 1
                 elif chgc or chga:
                     state, color = ("🔁 값 변경 · 오차 남음" if (cdc or cda) else "🔁 값 변경"), "#B45309"; stat["changed"] += 1
+                elif cdc or cda:
+                    state, color = "⏳ 오차 유지", "#B45309"; stat["same"] += 1
                 else:
                     state, color = "변동 없음", "#64748B"; stat["same"] += 1
                 rows.append({"label": lb, "snap": (spc, spa), "cur": (cpc, cpa), "chg": (chgc, chga),
@@ -31476,12 +31478,22 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
         sv, rows, stat = item["save"], item["rows"], item["stat"]
         txn_diffs, txn_stat = item["txn_diffs"], item["txn_stat"]
         txn_total = sum(txn_stat.values())
+        bad_now = sum(1 for r in rows if r["cur_diff"][0] or r["cur_diff"][1])
+        bad_then = sum(1 for r in rows if r["snap_diff"][0] or r["snap_diff"][1])
+        resolved_n = stat["resolved"]
         if item["baseline_missing"]:
             headline, hcolor, hbg = '마감 당시 원시 결제행이 없어 건별 비교 불가', '#6B7280', '#F8FAFC'
+        elif bad_now == 0 and resolved_n > 0:
+            headline, hcolor, hbg = '✅ 불일치 ' + str(resolved_n) + '건 해소 — 현재 영수증과 정확히 일치합니다', '#166534', '#F0FDF4'
+        elif bad_now == 0 and bad_then == 0:
+            headline, hcolor, hbg = ('✅ 처음부터 일치 — 변화 없이 정확합니다' if not txn_total
+                                     else '✅ 결제 변화 ' + str(txn_total) + '건 — 영수증과 여전히 정확히 일치합니다'), '#166534', '#F0FDF4'
+        elif resolved_n > 0:
+            headline, hcolor, hbg = '🔶 ' + str(resolved_n) + '건 해소, 아직 불일치 ' + str(bad_now) + '건 남음', '#B45309', '#FFFBEB'
         elif txn_total:
-            headline, hcolor, hbg = '⚠️ 결제내역 변화 ' + str(txn_total) + '건', '#B45309', '#FFFBEB'
+            headline, hcolor, hbg = '⚠️ 결제내역 변화 ' + str(txn_total) + '건 · 불일치 ' + str(bad_now) + '건 미해결', '#B45309', '#FFFBEB'
         else:
-            headline, hcolor, hbg = '✅ 결제내역 변화 없음', '#166534', '#F0FDF4'
+            headline, hcolor, hbg = '⚠️ 불일치 ' + str(bad_now) + '건 미해결 — 결제내역 변동은 없음', '#B45309', '#FFFBEB'
         h.append('<h3 style="margin:16px 0 8px;">' + _esc(sv["branch_name"] or sv["branch_key"]) + '</h3>')
         h.append('<div class="card" style="padding:12px;margin-bottom:8px;background:' + hbg + ';">'
                  '<div style="font-size:16px;font-weight:bold;color:' + hcolor + ';">' + _esc(headline) + '</div>'
@@ -31496,6 +31508,24 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                  '<span style="display:inline-block;margin-right:8px;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">내용 변경 ' + str(txn_stat.get("changed", 0)) + '</span>'
                  '<span style="display:inline-block;padding:3px 8px;border-radius:8px;background:#fff;border:1px solid #E2E8F0;">집계 상태: 해소 ' + str(stat["resolved"]) + ' / 새 불일치 ' + str(stat["new_bad"]) + '</span>'
                  '</div></div>')
+        mism_rows = [r for r in rows if (r["snap_diff"][0] or r["snap_diff"][1]) or (r["cur_diff"][0] or r["cur_diff"][1])]
+        if mism_rows:
+            h.append('<div class="card" style="margin-bottom:8px;"><div style="font-weight:bold;font-size:13px;margin-bottom:8px;">'
+                     '📌 불일치 추적 — 마감 시 차이가 지금 해소됐는지</div>'
+                     '<div class="table-scroll-wrap"><table data-colw data-colver="2026-12-11-track" style="table-layout:fixed;min-width:680px;font-size:12px;"><colgroup>'
+                     '<col style="width:150px"><col style="width:120px"><col style="width:120px"><col style="width:150px"><col style="width:140px"></colgroup>'
+                     '<thead><tr><th>구분</th><th style="text-align:right;">마감 당시 차이<br>(결제−영수증)</th>'
+                     '<th style="text-align:right;">현재 기준 차이</th><th>상태</th><th>마감 메모</th></tr></thead><tbody>')
+            for r in mism_rows:
+                bg = ' style="background:#F0FDF4;"' if '해소' in r['state'] else (' style="background:#FEF2F2;"' if '새 불일치' in r['state'] else '')
+                h.append('<tr' + bg + '><td>' + _esc(r['label']) + '</td>'
+                         '<td style="text-align:right;">' + _sgnpair(r['snap_diff']) + '</td>'
+                         '<td style="text-align:right;">' + _sgnpair(r['cur_diff']) + '</td>'
+                         '<td style="color:' + r['color'] + ';font-weight:bold;">' + _esc(r['state']) + '</td>'
+                         '<td style="font-size:11px;color:#555;">' + _esc(r['memo']) + '</td></tr>')
+            h.append('</tbody></table></div>'
+                     '<div style="font-size:11px;color:#888;margin-top:6px;">차이는 (결제내역−영수증). 현재 기준 차이가 0이면 영수증과 정확히 일치하는 상태입니다.</div></div>')
+
         if item["baseline_missing"]:
             h.append('<div class="card" style="font-size:13px;color:#666;margin-bottom:8px;">'
                      '마감 당시 슬롯의 원시 결제행이 보관 기간 경과 등으로 남아 있지 않아 건별 비교는 생략했습니다. 아래 집계 상세만 참고해 주세요.</div>')
