@@ -5988,9 +5988,19 @@ async def stock_closing_verify(
             raw_map[str(r["branch_code"]) + "|" + str(r["item_code"])] = r.get("quantity")
     except Exception:
         pass
-        for _sv0 in saves:
+        _cc2 = None
+        try:
+            _cc2 = get_conn()
+            for _sv0 in saves:
+                try:
+                    _capture_stock_reflect_record(_cc2, _sv0["branch_code"], str(_sv0["close_date"])[:10], _sv0["id"], "manual", user["login_id"] if user else "")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
             try:
-                _capture_stock_reflect_record(conn, _sv0["branch_code"], str(_sv0["close_date"])[:10], _sv0["id"], "manual", user["login_id"] if user else "")
+                if _cc2: _cc2.close()
             except Exception:
                 pass
 
