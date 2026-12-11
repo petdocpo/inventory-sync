@@ -6365,11 +6365,16 @@ async def stock_closing_verify(
             f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
             "</tr>"
         )
+        diff_close = l["diff_qty"] if l["diff_qty"] is not None else (
+            (int(counted) - int(ups_close)) if counted is not None and ups_close is not None else None)
+        diff_close_txt = (f"{int(diff_close):+,}" if diff_close is not None else "-")
         simple_rows_html += (
             "<tr>"
             f"<td>{_html.escape(str(s.get('branch_code') or bk))}</td>"
             f"<td>{_html.escape(str(l['item_name'] or ''))}</td>"
-            f"<td style='text-align:right;font-weight:bold;'>{counted if counted is not None else '-'}</td>"
+            f"<td style='text-align:right;'>{diff_close_txt}</td>"
+            f"<td style='text-align:right;'>{delta_txt}</td>"
+            f"<td style='text-align:right;font-weight:bold;'>{ups_now if ups_now is not None else '-'}</td>"
             f"<td style='text-align:right;font-size:11px;color:#666;'>{refl_txt}</td>"
             f"<td style='color:{vcolor};font-weight:bold;white-space:nowrap;'>{verdict}</td>"
             "</tr>"
@@ -6411,10 +6416,11 @@ async def stock_closing_verify(
                 + '<div class="card" style="margin-bottom:10px;font-size:12px;color:#64748B;line-height:1.6;">'
                 '먼저 <b>판정</b>만 확인하면 됩니다. 현재 UPS 수량에는 마감 이후 정상 판매·입고도 섞일 수 있어, '
                 '정확한 숫자 비교가 필요할 때만 아래 상세 표를 펼쳐 주세요.</div>'
-                + '<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-simple" style="table-layout:fixed;min-width:620px;"><colgroup>'
-                '<col style="width:100px"><col style="width:260px"><col style="width:90px"><col style="width:110px"><col style="width:150px"></colgroup><thead><tr>'
-                '<th>지점</th><th>상품명</th><th style="text-align:right;">실사수량</th><th style="text-align:right;">반영 시각</th><th>판정</th>'
-                '</tr></thead><tbody>' + simple_rows_html + '</tbody></table></div></div>'
+                + '<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-11-simple" style="table-layout:fixed;min-width:790px;"><colgroup>'
+                '<col style="width:90px"><col style="width:210px"><col style="width:80px"><col style="width:80px"><col style="width:80px"><col style="width:105px"><col style="width:140px"></colgroup><thead><tr>'
+                '<th>지점</th><th>상품명</th><th style="text-align:right;">기존 오차</th><th style="text-align:right;">반영 수량</th><th style="text-align:right;">현재 수량</th><th style="text-align:right;">반영 시각</th><th>판정</th>'
+                '</tr></thead><tbody>' + simple_rows_html + '</tbody></table></div>'
+                '<div style="font-size:11px;color:#888;margin-top:6px;">기존 오차 = 마감 시점 실사−유비플러스 · 반영 수량 = 마감 후 유비플러스 변동량 · 현재 수량 = 지금 유비플러스 재고. 기존 오차와 반영 수량이 같으면(부호 동일) 정확히 반영된 것입니다.</div></div>'
                 + '<details style="margin-top:10px;"><summary style="cursor:pointer;font-size:13px;color:#475569;margin-bottom:6px;">UPS 수량 상세 보기</summary>'
                 + '<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-detail" style="table-layout:fixed;min-width:900px;"><colgroup>'
                 '<col style="width:90px"><col style="width:200px"><col style="width:70px"><col style="width:80px"><col style="width:90px">'
