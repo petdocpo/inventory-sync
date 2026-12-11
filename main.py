@@ -534,6 +534,80 @@ async def fetch_purchase_history(branch_name: str = None, limit: int = 200):
     except Exception as e:
         return [], f"조회 중 오류: {str(e)}"
 
+
+def fetch_purchase_records(branch_name: str = None, vendor_filter: str = "", product_filter: str = "",
+                           status_filter: str = "", date_from: str = "", date_to: str = "", limit: int = 500):
+    """purchase_records 조회 — /purchase-history 페이지용. (rows, err, filtered_total) 반환."""
+    try:
+        limit = max(1, min(int(limit or 500), 1000))
+    except Exception:
+        limit = 500
+
+    clauses, params = [], []
+    if branch_name:
+        clauses.append("branch_name = ?")
+        params.append(branch_name)
+    if vendor_filter:
+        clauses.append("LOWER(COALESCE(vendor, '')) LIKE ?")
+        params.append(f"%{vendor_filter.lower()}%")
+    if product_filter:
+        clauses.append("LOWER(COALESCE(item_name, '')) LIKE ?")
+        params.append(f"%{product_filter.lower()}%")
+    if status_filter:
+        clauses.append("status = ?")
+        params.append(status_filter)
+    if date_from:
+        clauses.append("purchase_datetime >= ?")
+        params.append(str(date_from)[:10])
+    if date_to:
+        clauses.append("purchase_datetime <= ?")
+        params.append(str(date_to)[:10] + " 23:59:59")
+
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = None
+    try:
+        conn = get_conn()
+        total_row = conn.execute(
+            "SELECT COUNT(*) AS c FROM purchase_records" + where_sql, params
+        ).fetchone()
+        total = int(total_row["c"] or 0) if total_row else 0
+        cur = conn.execute(
+            "SELECT id, purchase_datetime, branch_name, vendor, item_name, item_code, quantity, "
+            "inventory_qty, purchase_unit_qty, unit_price, total_price, status "
+            "FROM purchase_records" + where_sql +
+            " ORDER BY purchase_datetime DESC, id DESC LIMIT ?",
+            params + [limit]
+        )
+        rows = [{k: r[k] for k in r.keys()} for r in cur.fetchall()]
+        return rows, None, total
+    except Exception as e:
+        return [], f"조회 중 오류: {str(e)}", 0
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _purchase_record_status_badge(status) -> str:
+    from html import escape
+    raw = str(status or "").strip() or "-"
+    label = escape(raw)
+    if raw == "입고":
+        return f'<span class="badge-green">{label}</span>'
+    if raw == "반려":
+        return f'<span class="badge-red">{label}</span>'
+    if raw == "승인":
+        return (f'<span style="background:#DBEAFE;color:#1D4ED8;padding:2px 8px;'
+                f'border-radius:10px;font-size:11px;">{label}</span>')
+    if raw == "접수":
+        return (f'<span style="background:#FEF3C7;color:#92400E;padding:2px 8px;'
+                f'border-radius:10px;font-size:11px;">{label}</span>')
+    return (f'<span style="background:#E5E7EB;color:#374151;padding:2px 8px;'
+            f'border-radius:10px;font-size:11px;">{label}</span>')
+
+
 async def delete_purchase_history_rows(order_ids: list):
     """service_role 키로 purchase_history 특정 행들을 삭제 (RLS 우회, 서버 전용)."""
     supabase_url = os.environ.get("PURCHASE_SUPABASE_URL", "")
@@ -11920,11 +11994,27 @@ async def scan_done(request: Request, rid: str):
     return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
 
+def _scan_probe_enabled() -> bool:
+    """스캔 화면 진단 로깅 스위치. system_settings['scan_probe_enabled']=='true' 일 때만 켬.
+    기본 OFF — 모바일 스캔 화면 문제 추적이 필요할 때만 마스터가 켠다."""
+    try:
+        conn = get_conn()
+        row = conn.execute(
+            "SELECT value FROM system_settings WHERE key='scan_probe_enabled'"
+        ).fetchone()
+        conn.close()
+        return bool(row and row["value"] == "true")
+    except Exception:
+        return False
+
+
 @app.post("/scan/probe")
 async def scan_probe(request: Request):
     """관측 전용: 완료 화면의 JS 실행 여부/상태를 기록한다. 재고는 절대 변경하지 않는다."""
     from fastapi.responses import Response
     import json as _json
+    if not _scan_probe_enabled():
+        return Response(status_code=204)
     conn = None
     try:
         raw = await request.body()
@@ -18421,6 +18511,35 @@ async def master_toggle_eod_alert_test(session_token: str = Cookie(default=None)
     return RedirectResponse(url="/master/notification-settings", status_code=303)
 
 
+@app.post("/master/toggle-scan-probe")
+async def master_toggle_scan_probe(session_token: str = Cookie(default=None)):
+    """스캔 화면 진단 로깅(scan_probe_log) on/off — system_settings['scan_probe_enabled']."""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT value FROM system_settings WHERE key='scan_probe_enabled'"
+    ).fetchone()
+    current = (row["value"] == "true") if row else False
+    new_value = "false" if current else "true"
+
+    if row:
+        conn.execute(
+            "UPDATE system_settings SET value=?, updated_at=NOW() WHERE key='scan_probe_enabled'",
+            (new_value,)
+        )
+    else:
+        conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ('scan_probe_enabled', ?)",
+            (new_value,)
+        )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/master/notification-settings", status_code=303)
+
+
 @app.post("/master/toggle-stocktake-notify")
 async def master_toggle_stocktake_notify(session_token: str = Cookie(default=None)):
     """재고실사 품목 선정 알림 on/off — system_settings['stocktake_notify_enabled']."""
@@ -18921,6 +19040,11 @@ async def master_notification_settings_page(session_token: str = Cookie(default=
     # 그룹5: 기타
     info, is_enabled = _ns_teams_enabled("unsubmitted_reminder")
     misc_rows = _ns_form_row(info["label"], info["on_desc"] if is_enabled else info["off_desc"], is_enabled, info["toggle_route"])
+    # 스캔 화면 진단 로깅 스위치 — 알림은 아니지만 마스터 on/off 스위치 모음에 같이 둔다
+    misc_rows += _ns_form_row(
+        "스캔 화면 진단 로깅",
+        "켜면 스캔 완료/검토 화면의 브라우저 상태가 scan_probe_log에 기록됨(모바일 화면 이슈 추적용, 평시 OFF)" if _scan_probe_enabled() else "기록 안 함 — 모바일 스캔 화면 이슈 추적이 필요할 때만 켜기",
+        _scan_probe_enabled(), "/master/toggle-scan-probe")
 
     content = f"""
     <h2 style="margin-bottom:16px;">⏰ 알림 설정</h2>
