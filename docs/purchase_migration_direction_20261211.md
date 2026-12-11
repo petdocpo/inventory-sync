@@ -36,8 +36,8 @@
 1. ~~inventory-sync: 메일 파싱 크론 중지 / sync-purchase-links / cleanup-purchase-history 크론 제거~~ — 완료
 2. ~~inventory-sync: /purchase-history 페이지를 purchase_records 쿼리로 전환 (status 그대로 표시)~~ — 완료
 3. ~~inventory-sync 레거시 reader 정리~~ — 완료(배포 대기). `check-new-purchase`는 purchase_records.created_at watermark 기준으로 전환하고, 거래명세서 대조(`_stmt_fetch_orders`)는 purchase_records의 승인/입고 행만 읽는다. 거래명세서 화면의 발주 수량 수정 UI는 제거하고 읽기 전용으로 바꿨다.
-4. smallbiz: `sync/engine.py`의 PH- pull/push, purchase_link dedup, `_history_match_index` 제거/대체, PR- pull 단일 소스화 — 특히 `purchase_link` 대체는 검토 B/G에 따라 두 레포 배포 순서를 조율한다.
-5. 커버리지 감사 — purchase_history ↔ purchase_link ↔ purchase_records 매핑을 점검하고 누락/오매칭 목록을 만든다. 단위 환산(`inventory_qty`, `purchase_unit_qty`) 정합성도 같이 본다(검토 D).
+4. ~~smallbiz: `sync/engine.py`의 PH- pull/push, purchase_link dedup, `_history_match_index` 제거/대체, PR- pull 단일 소스화~~ — 완료(배포 대기). PH-/SBZ- 동기화는 retired no-op으로 바꾸고, PR- 중복 방지는 smallbiz `purchase_record_exclusions` 정적 테이블로 대체했다. 운영 백필은 purchase_link 264건 + history 휴리스틱 추가 3건 = 267건이다.
+5. 커버리지 감사 — 1차 중복제거 감사는 완료(누락 3건을 exclusion에 백필). purchase_history ↔ purchase_link ↔ purchase_records의 정밀 커버리지/오매칭 목록과 단위 환산(`inventory_qty`, `purchase_unit_qty`) 정합성은 계속 확인한다(검토 D).
 6. 양쪽: purchase_history → purchase_history_archive rename 보관 (DROP 금지). purchase_link는 대체 장치 운영 확인 전까지 유지하고, 이후 rename/보관 여부를 결정한다.
 7. parsed_order_mails 보관기한 결정 — 원본 메일이 아니라 처리 ledger라는 점을 전제로, 보관 필요성과 기간을 정한다.
 8. 미결: purchase_records에 발주내역(본사)·지점간이동 포함 여부 — 유비플러스 CSV 내보내기 메뉴 범위 사용자 확인 필요.
