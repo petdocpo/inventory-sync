@@ -5892,7 +5892,7 @@ async def stock_closing_page(
             "</div>"
         )
     _out_qty_label = f"{sel_date.month}/{sel_date.day} 출고 수량"
-    _ups_label = "판매등록 후 재고 수량"
+    _ups_label = "판매등록 후 재고 수량(유비플러스)"
     # 상단 메타 정보 — 필터 행 오른쪽에 줄글 한 단락으로 표시
     meta_lines = [
         f"{sel_date_str} (00시~24시) QR 스캔 기준",
