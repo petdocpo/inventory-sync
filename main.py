@@ -31159,6 +31159,38 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
     return HTMLResponse(content=render_page(body, user, "closing"))
 
 
+
+def _ensure_closing_change_records(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS closing_change_records ("
+        " branch_key TEXT NOT NULL, pay_date TEXT NOT NULL, save_id INTEGER,"
+        " live_fp TEXT, has_deviation INTEGER DEFAULT 0, diff_json TEXT,"
+        " trigger_src TEXT, captured_by TEXT, captured_at TEXT,"
+        " PRIMARY KEY (branch_key, pay_date))")
+
+
+def _capture_closing_change_record(conn, branch_key, pay_date, save_id, base_rows, cur_rows, trigger_src, captured_by):
+    """마감 후 변동 상태를 건당 1행으로 덮어쓰기 기록.
+    비교 기준이 항상 '마감 저장 시점'으로 고정이므로 중간 이력 없이 최신 1건만 있으면 된다.
+    변동 없어도 '확인했다'는 사실 자체를 남긴다."""
+    import hashlib as _hl
+    from datetime import datetime as _dt2, timedelta as _td2
+    _ensure_closing_change_records(conn)
+    try:
+        txn_diffs = _closing_payment_diff_rows(base_rows or [], cur_rows or [])
+    except Exception:
+        txn_diffs = []
+    fp_src = json.dumps(cur_rows or [], ensure_ascii=False, sort_keys=True, default=str)
+    fp = _hl.sha256(fp_src.encode("utf-8")).hexdigest()
+    now_iso = (_dt2.utcnow() + _td2(hours=9)).strftime("%Y-%m-%dT%H:%M:%S")
+    diff_json = json.dumps(txn_diffs, ensure_ascii=False, default=str)
+    conn.execute("DELETE FROM closing_change_records WHERE branch_key=? AND pay_date=?", (branch_key, pay_date))
+    conn.execute(
+        "INSERT INTO closing_change_records (branch_key, pay_date, save_id, live_fp, has_deviation, diff_json, trigger_src, captured_by, captured_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (branch_key, pay_date, save_id, fp, 1 if txn_diffs else 0, diff_json, trigger_src, captured_by or "", now_iso))
+    conn.commit()
+
 @app.get("/closing/changes", response_class=HTMLResponse)
 async def closing_changes_page(session_token: str = Cookie(default=None), date: str = "", branch: str = "", slot: str = ""):
     """마감 후 결제내역 정정 반영 확인 — 마감 스냅샷은 바꾸지 않고 읽기 전용으로 비교한다."""
@@ -31245,6 +31277,10 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
             snap_has_payment = any(int(sr.get("pay_cnt") or 0) != 0 or int(sr.get("pay_amt") or 0) != 0 for sr in snap_rows)
             baseline_missing = bool((not has_embedded_rows) and base_slot and snap_has_payment and not base_detail_rows)
             txn_diffs = [] if baseline_missing else _closing_payment_diff_rows(base_detail_rows, cur_detail_rows)
+            try:
+                _capture_closing_change_record(conn, sv["branch_key"], sel_date, sv["id"], base_detail_rows, cur_detail_rows, "manual", user["login_id"] if user else "")
+            except Exception:
+                pass
             txn_stat = {"added": 0, "removed": 0, "changed": 0}
             for d in txn_diffs:
                 txn_stat[d["kind"]] = txn_stat.get(d["kind"], 0) + 1
@@ -34547,6 +34583,39 @@ async def closing_reminder_test(request: Request, session_token: str = Cookie(de
         text = ("테스트 발송 " + ("성공" if result["test_sent"] else "실패") + " / 메일 " + mail_txt
                 + ": 미제출 " + str(len(result["missing"])) + "곳, 불일치 " + str(len(result["mismatch"])) + "곳 — 테스트 채널·테스트 메일로만 발송됨")
     return JSONResponse({"ok": True, "message": text})
+
+
+@app.get("/api/cron/closing-changes-capture")
+async def cron_closing_changes_capture(request: Request):
+    """매일 01:00(KST) 실행 — 최근 8일 이내 마감 건의 '마감 후 변동' 상태를 자동 기록.
+    결제일+8일이면 PC 재업로드가 끝나 라이브가 더 변하지 않으므로, 이 크론의 마지막 기록이 사실상 최종 확정이다."""
+    from datetime import datetime as _dt3, timedelta as _td3
+    cron_key = os.environ.get("CRON_SECRET", "")
+    auth = request.headers.get("Authorization", "")
+    if cron_key and auth != f"Bearer {cron_key}":
+        raise HTTPException(status_code=401, detail="unauthorized")
+    conn = get_conn()
+    try:
+        cutoff = (_dt3.utcnow() + _td3(hours=9) - _td3(days=8)).strftime("%Y-%m-%d")
+        saves = conn.execute(
+            "SELECT id, branch_key, pay_date, payment_slot, snapshot_json FROM closing_saves WHERE pay_date >= ?",
+            (cutoff,)).fetchall()
+        done, skipped = 0, 0
+        for sv in saves:
+            try:
+                snap = json.loads(sv["snapshot_json"] or "{}")
+            except Exception:
+                snap = {}
+            base_rows = snap.get("payment_rows") or []
+            if not base_rows:
+                skipped += 1
+                continue
+            cur_rows = _closing_payment_detail_rows(conn, sv["pay_date"], sv["payment_slot"], sv["branch_key"], live_only=True)
+            _capture_closing_change_record(conn, sv["branch_key"], sv["pay_date"], sv["id"], base_rows, cur_rows, "auto", "cron-01h")
+            done += 1
+        return {"ok": True, "captured": done, "skipped_no_baseline": skipped, "targets": len(saves)}
+    finally:
+        conn.close()
 
 
 @app.get("/api/cron/closing-reminder")
