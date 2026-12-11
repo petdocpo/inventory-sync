@@ -3077,6 +3077,17 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_closing_cash_lines_bp ON closing_cash_lines(branch_key, pay_date)")
 
+    # 매출 마감 비교표 행 순서 — 지점별(순서만 바꾸기, 추가/삭제/이름변경 없음). 다른 지점 설정과 완전 분리
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS closing_row_orders (
+            {pk},
+            branch_key TEXT NOT NULL UNIQUE,
+            order_json TEXT NOT NULL,
+            updated_by TEXT,
+            updated_at TEXT
+        )
+    """)
+
     # 문의 접수 (헤더 '문의' 버튼 — 이름/연락처/이메일/내용/사진, 마스터가 /master/inquiries에서 확인)
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS inquiries (
@@ -29741,9 +29752,43 @@ def _closing_load_all(conn, pay_date: str) -> dict:
     return out
 
 
-def _closing_compare(pay_groups: dict, rc_groups: dict) -> list:
-    """묶음별 비교 행: [(구분, 결제 건수, 결제 금액, 영수증 건수, 영수증 금액)]"""
-    labels = list(CLOSING_COMPARE_ROWS) + sorted((set(pay_groups) | set(rc_groups)) - set(CLOSING_COMPARE_ROWS))
+def _closing_row_order_valid(order) -> bool:
+    """저장된 행 순서가 CLOSING_COMPARE_ROWS의 순열(같은 구성, 중복 없음)인지 검증.
+    순서 변경만 허용하고 행 추가/삭제/이름변경은 절대 반영하지 않는다."""
+    return (isinstance(order, list) and len(order) == len(CLOSING_COMPARE_ROWS)
+            and all(isinstance(x, str) for x in order)
+            and sorted(order) == sorted(CLOSING_COMPARE_ROWS))
+
+
+def _closing_row_order(conn, branch_key: str) -> list:
+    """지점별 비교표 행 순서. 저장값이 없거나 유효하지 않으면 기본 순서.
+    branch_key가 비어 있으면(전지점 집계 화면) 항상 기본 순서."""
+    default = list(CLOSING_COMPARE_ROWS)
+    if not branch_key:
+        return default
+    try:
+        row = conn.execute(
+            "SELECT order_json FROM closing_row_orders WHERE branch_key=?", (branch_key,)
+        ).fetchone()
+    except Exception:
+        return default
+    if not row:
+        return default
+    try:
+        import json as _json
+        order = _json.loads(row["order_json"] or "")
+    except Exception:
+        return default
+    if not _closing_row_order_valid(order):
+        return default
+    return order
+
+
+def _closing_compare(pay_groups: dict, rc_groups: dict, row_order=None) -> list:
+    """묶음별 비교 행: [(구분, 결제 건수, 결제 금액, 영수증 건수, 영수증 금액)]
+    row_order를 주면 고정 구분의 표시 순서를 그에 따른다(구성은 동일, 순서만 변경)."""
+    base = list(row_order) if row_order and len(row_order) == len(CLOSING_COMPARE_ROWS) else list(CLOSING_COMPARE_ROWS)
+    labels = base + sorted((set(pay_groups) | set(rc_groups)) - set(CLOSING_COMPARE_ROWS))
     rows = []
     for lb in labels:
         pc, pa = pay_groups.get(lb, (0, 0))
@@ -30523,6 +30568,66 @@ def _closing_save_receipt_groups(conn, branch_key: str, branch_name: str, pay_da
     return saved
 
 
+def _closing_row_order_panel_html(conn, view_key: str, date: str, branch_param: str) -> str:
+    """지점별 비교표 행 순서 설정 패널(▲▼ 한 칸 이동 + 기본 순서 복원).
+    순서 바꾸기만 가능(추가/삭제/이름변경 없음). 지점이 정해진 마감 전 화면에서만 표시."""
+    from html import escape as _esc
+    import json as _json
+    if not view_key:
+        return ""
+    order = _closing_row_order(conn, view_key)
+    cfg = _json.dumps({"date": date, "branch": branch_param}, ensure_ascii=False)
+    items = []
+    for idx, lb in enumerate(order):
+        btns = ('<button type="button" class="ro-move" data-idx="' + str(idx) + '" data-dir="-1" '
+                'style="padding:1px 7px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;"'
+                + (' disabled' if idx == 0 else '') + '>▲</button>'
+                '<button type="button" class="ro-move" data-idx="' + str(idx) + '" data-dir="1" '
+                'style="padding:1px 7px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;"'
+                + (' disabled' if idx == len(order) - 1 else '') + '>▼</button>')
+        items.append('<div style="display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px dashed #EEE;">'
+                     '<span style="flex:1;font-size:13px;">' + _esc(lb) + '</span>' + btns + '</div>')
+    js = """
+<script>(function(){
+var CFG=%s;
+var ORDER=%s;
+var box=document.getElementById('closing-row-order-box');
+if(!box)return;
+var st=document.getElementById('ro-status');
+function post(order,reset){
+ if(st)st.textContent='저장 중…';
+ var fd=new FormData();
+ fd.append('date',CFG.date);fd.append('branch',CFG.branch);
+ fd.append('order',JSON.stringify(order));
+ if(reset)fd.append('reset','1');
+ fetch('/closing/row-order',{method:'POST',body:fd}).then(function(r){return r.json().catch(function(){return{};});}).then(function(d){
+  if(d&&d.ok){location.reload();}
+  else if(st){st.textContent='저장 실패: '+((d&&d.detail)||'오류');st.style.color='#991B1B';}
+ }).catch(function(){if(st){st.textContent='저장 실패: 네트워크 오류';st.style.color='#991B1B';}});
+}
+box.querySelectorAll('.ro-move').forEach(function(b){
+ b.addEventListener('click',function(){
+  var i=parseInt(b.getAttribute('data-idx'),10),d=parseInt(b.getAttribute('data-dir'),10);
+  var j=i+d;if(j<0||j>=ORDER.length)return;
+  var t=ORDER[i];ORDER[i]=ORDER[j];ORDER[j]=t;
+  post(ORDER,false);
+ });
+});
+var rb=document.getElementById('ro-reset');
+if(rb)rb.addEventListener('click',function(){
+ if(confirm('기본 순서로 되돌릴까요? 이 지점의 순서 설정만 초기화됩니다.'))post(ORDER,true);
+});
+})();</script>""" % (cfg, _json.dumps(order, ensure_ascii=False))
+    return ('<details class="card" style="padding:10px 14px;margin-bottom:10px;" id="closing-row-order-box">'
+            '<summary style="font-size:13px;cursor:pointer;color:#334155;">↕️ 카드사 행 순서 설정 '
+            '<span style="font-size:11px;color:#888;">— 이 지점 화면에만 적용됩니다(다른 지점·계정에는 영향 없음). 영수증 인쇄 순서에 맞춰 조정하세요.</span></summary>'
+            '<div style="margin-top:8px;max-width:420px;">' + "".join(items) + '</div>'
+            '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;">'
+            '<button type="button" id="ro-reset" style="padding:3px 10px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;">기본 순서로 되돌리기</button>'
+            '<span id="ro-status" style="font-size:12px;color:#888;"></span></div>'
+            '</details>' + js)
+
+
 def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, memos=None,
                                 receipt_edit: bool = False) -> str:
     """구분별 표: 결제내역(건수/금액) | 영수증 입력 값(건수/금액) | 차이(결제내역−영수증) | (메모)
@@ -31123,6 +31228,7 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 # 💵 현금시재 — 영수증 사진 올리기 아래
                 _cash_view_name = ((pay or {}).get("name") or (rc or {}).get("name") or "")
                 parts.append(_closing_cash_html(view_key, _cash_view_name, date, slot, conn, user, branch_param))
+                parts.append(_closing_row_order_panel_html(conn, view_key, date, branch_param))
 
                 if not pay and rc is None:
                     parts.append('<div class="card">해당 일자의 결제내역이 없습니다.</div>')
@@ -31133,14 +31239,14 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
-                        '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg), False, None, None, True)
+                        '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg, _closing_row_order(conn, view_key)), False, None, None, True)
                         + '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;"><button class="btn" type="submit">영수증 저장</button>'
                         + '<span id="closing-draft-status" style="font-size:12px;color:#888;">입력하면 자동 저장됩니다</span></div>'
                         + '<div id="closing-live-warning" class="card" style="display:none;background:#FFFBEB;border-left:4px solid #F59E0B;margin-top:10px;"></div>'
                         + '</div></form>' + _closing_draft_watch_js(date, branch_param)
                     )
                 else:
-                    cmp_rows = _closing_compare(pg, rg)
+                    cmp_rows = _closing_compare(pg, rg, _closing_row_order(conn, view_key))
                     memos = _closing_get_memos(conn, view_key, date)
                     need_closer = user["role"] != "master"
                     closer_check_js = ("var _c=document.getElementById('closingCloser');"
@@ -31663,6 +31769,57 @@ async def closing_draft_save(request: Request, session_token: str = Cookie(defau
             "slot_label": CLOSING_SLOT_LABELS.get(data.get("slot") or "", data.get("slot") or ""),
             "received_at": data.get("received_at") or "", "fingerprint": fp,
         })
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"ok": False, "detail": str(e)[:200]})
+    finally:
+        conn.close()
+
+
+@app.post("/closing/row-order")
+async def closing_row_order_save(request: Request, session_token: str = Cookie(default=None)):
+    """지점별 비교표 행 순서 저장(JSON). 지점 계정은 자기 지점만 변경 가능(_closing_resolve_branch가 강제).
+    순서 바꾸기만 허용 — CLOSING_COMPARE_ROWS의 순열이 아니면 거부하고, reset이면 지점 설정만 삭제."""
+    import json as _json
+
+    user = get_session(session_token)
+    if not user:
+        return JSONResponse(status_code=401, content={"ok": False, "detail": "login required"})
+    is_all = user["role"] == "master" or user.get("branch_type") == "hq"
+    if is_all and not has_menu_permission(user["login_id"], "closing"):
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "permission denied"})
+
+    form = await request.form()
+    branch_param = str(form.get("branch") or "").strip()
+    reset = str(form.get("reset") or "").strip() == "1"
+    try:
+        order = _json.loads(str(form.get("order") or ""))
+    except Exception:
+        order = None
+
+    conn = get_conn()
+    try:
+        resolved = _closing_resolve_branch(conn, user, is_all, branch_param)
+        if not resolved:
+            return JSONResponse(status_code=403, content={"ok": False, "detail": "branch not found"})
+        key, _name = resolved
+
+        if reset:
+            conn.execute("DELETE FROM closing_row_orders WHERE branch_key=?", (key,))
+            conn.commit()
+            return JSONResponse(content={"ok": True, "reset": True})
+
+        if not _closing_row_order_valid(order):
+            return JSONResponse(status_code=400, content={
+                "ok": False, "detail": "순서만 바꿀 수 있습니다. 행 추가·삭제·이름변경은 저장되지 않습니다."})
+
+        now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute("DELETE FROM closing_row_orders WHERE branch_key=?", (key,))
+        conn.execute(
+            "INSERT INTO closing_row_orders (branch_key, order_json, updated_by, updated_at) VALUES (?, ?, ?, ?)",
+            (key, _json.dumps(order, ensure_ascii=False), user["login_id"], now_iso)
+        )
+        conn.commit()
+        return JSONResponse(content={"ok": True})
     except Exception as e:
         return JSONResponse(status_code=500, content={"ok": False, "detail": str(e)[:200]})
     finally:

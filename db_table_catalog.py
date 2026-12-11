@@ -138,6 +138,8 @@ TABLE_ANNOTATIONS = {
         '지점 사용자 입력', '매일', '없음', ''),
     'public.closing_cash_lines': ('시재 상세 행',
         '지점 사용자 입력', '매일', '없음', ''),
+    'public.closing_row_orders': ('매출 마감 비교표 행 순서 지점별 설정(순서만 변경 가능)',
+        '지점 사용자 설정', '설정 시에만', '없음', ''),
     'public.receipt_entries': ('영수증 그룹(사진 묶음)',
         '지점 사용자 입력', '수시', '없음', ''),
     'public.receipt_entry_lines': ('영수증 품목 행',
