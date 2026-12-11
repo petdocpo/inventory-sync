@@ -231,15 +231,48 @@ def delete_branch(branch_code: str) -> Optional[str]:
     return None
 
 
-def authenticate(login_id: str, password: str) -> Optional[Dict]:
+def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[Dict]:
     conn = get_conn()
+    # ── 무차별 대응: 같은 계정+IP에서 5회 연속 실패 시 15분 잠금.
+    # 계정+IP 조합이라 공격자가 잠궈도 다른 네트워크의 정상 사용자는 로그인 가능.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS login_security ("
+        " login_id TEXT NOT NULL, client_ip TEXT NOT NULL, fail_count INTEGER DEFAULT 0,"
+        " locked_until TEXT, updated_at TEXT, PRIMARY KEY (login_id, client_ip))")
+    conn.commit()
+    now_s = datetime.now().isoformat()
+    ipk = client_ip or "-"
+    sec = conn.execute(
+        "SELECT fail_count, locked_until FROM login_security WHERE login_id=? AND client_ip=?",
+        (login_id, ipk)).fetchone()
+    if sec and sec["locked_until"] and str(sec["locked_until"]) > now_s:
+        conn.close()
+        return None
     row = conn.execute(
         "SELECT * FROM accounts WHERE login_id=?",
         (login_id,)
     ).fetchone()
     if not row or not _verify_password(row["password"], password):
+        try:
+            fc = (sec["fail_count"] if sec else 0) + 1
+            locked = (datetime.now() + timedelta(minutes=15)).isoformat() if fc >= 5 else None
+            if locked:
+                fc = 0
+            conn.execute("DELETE FROM login_security WHERE login_id=? AND client_ip=?", (login_id, ipk))
+            conn.execute(
+                "INSERT INTO login_security (login_id, client_ip, fail_count, locked_until, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (login_id, ipk, fc, locked, now_s))
+            conn.commit()
+        except Exception:
+            pass
         conn.close()
         return None
+    # 성공 — 실패 카운트 초기화
+    try:
+        conn.execute("DELETE FROM login_security WHERE login_id=? AND client_ip=?", (login_id, ipk))
+        conn.commit()
+    except Exception:
+        pass
     # 레거시 평문 저장분은 로그인 성공 시점에 해시로 자동 업그레이드
     if not (row["password"] or "").startswith("pbkdf2$"):
         try:

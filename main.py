@@ -4901,7 +4901,8 @@ async def login_page():
 
 @app.post("/login")
 async def login_submit(request: Request, login_id: str = Form(...), password: str = Form(...)):
-    account = authenticate(login_id, password)
+    client_ip = request.client.host if request.client else ""
+    account = authenticate(login_id, password, client_ip)
     if not account:
         return HTMLResponse(content="""
         <html><head><meta charset="utf-8"></head>
@@ -4910,7 +4911,6 @@ async def login_submit(request: Request, login_id: str = Form(...), password: st
           <a href="/login">다시 시도</a>
         </body></html>""", status_code=401)
     device_info = request.headers.get("user-agent", "")[:255]
-    client_ip = request.client.host if request.client else ""
     token = create_session(account["login_id"], account["role"], account["branch_code"], device_info, client_ip, account.get("branch_type"))
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
