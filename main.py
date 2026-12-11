@@ -1104,6 +1104,16 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
             results[table] = {"deleted_count": 0, "status": "error", "detail": err_msg}
             report_cron_failure("cleanup-old-data", err_msg)
 
+    # fallback_payloads — 소비 즉시 삭제가 기본이라 남는 것은 미소비 대기/고아뿐. 1일 지난 행은 고아로 삭제.
+    try:
+        fb_deleted = _fallback_sweep_stale(_retention_days("public.fallback_payloads", 1))
+        results["fallback_payloads"] = {"deleted_count": fb_deleted, "status": "ok"}
+    except Exception as e:
+        had_error = True
+        err_msg = f"fallback_payloads 삭제 실패: {str(e)[:300]}"
+        results["fallback_payloads"] = {"deleted_count": 0, "status": "error", "detail": err_msg}
+        report_cron_failure("cleanup-old-data", err_msg)
+
     return JSONResponse(content={
         "status": "partial_error" if had_error else "ok",
         "results": results
@@ -2780,6 +2790,7 @@ def init_db():
                 pass
 
     # 외부 연동 실패 시 PC fallback 수집기가 올리는 CSV 페이로드 — sync 크론이 다음 실행 때 S3 대신 소비
+    # 1회성 전송 수단 — 소비 즉시 삭제, 미소비는 1일 경과 시 cleanup이 삭제(2026-12-11)
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS fallback_payloads (
             {pk},
@@ -26663,7 +26674,8 @@ def _fallback_put(job: str, target_key: str, text: str):
 
 
 def _fallback_take(job: str, target_key: str):
-    """미소비 fallback 페이로드 1건을 꺼내 consumed 처리 후 반환. 없으면 None."""
+    """미소비 fallback 페이로드 1건을 꺼내 삭제한 뒤 반환. 없으면 None.
+    페이로드는 1회성 전송 수단 — 소비 즉시 삭제한다(2026-12-11)."""
     conn = get_conn()
     try:
         row = conn.execute(
@@ -26673,9 +26685,7 @@ def _fallback_take(job: str, target_key: str):
             (job, target_key)).fetchone()
         if not row:
             return None
-        conn.execute(
-            "UPDATE fallback_payloads SET consumed_at=? WHERE id=?",
-            (_kst_now().strftime("%Y-%m-%d %H:%M:%S"), row["id"]))
+        conn.execute("DELETE FROM fallback_payloads WHERE id=?", (row["id"],))
         conn.commit()
         return row["payload"]
     finally:
@@ -26705,11 +26715,26 @@ def _fallback_discard(job: str, target_key: str) -> bool:
     conn = get_conn()
     try:
         conn.execute(
-            "UPDATE fallback_payloads SET consumed_at=? "
+            "DELETE FROM fallback_payloads "
             "WHERE job=? AND target_key=? AND consumed_at IS NULL",
-            (_kst_now().strftime("%Y-%m-%d %H:%M:%S"), job, target_key))
+            (job, target_key))
         conn.commit()
         return True
+    finally:
+        conn.close()
+
+
+def _fallback_sweep_stale(days: int = 1) -> int:
+    """created_at 기준 N일 지난 fallback 페이로드를 전부 삭제하고 건수를 반환한다.
+    살아있는 대기 페이로드는 15분~매일 주기로 교체 갱신되므로 오래된 행은 소비되지 않는 고아다."""
+    from datetime import timedelta
+    cutoff = (_kst_now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM fallback_payloads WHERE created_at < ?", (cutoff,))
+        deleted = cur.rowcount if hasattr(cur, "rowcount") else 0
+        conn.commit()
+        return deleted
     finally:
         conn.close()
 
@@ -35446,9 +35471,10 @@ async def cron_fallback_status(authorization: str = Header(default="")):
         pending = conn.execute(
             "SELECT job, target_key, created_at FROM fallback_payloads "
             "WHERE consumed_at IS NULL ORDER BY id DESC LIMIT 20").fetchall()
+        # 페이로드는 소비 즉시 삭제되므로(2026-12-11) 적재 로그의 fallback 소스 성공 건수로 대체
         consumed_24h = conn.execute(
-            "SELECT COUNT(*) AS c FROM fallback_payloads "
-            "WHERE consumed_at IS NOT NULL AND consumed_at >= ?",
+            "SELECT COUNT(*) AS c FROM payment_sync_log "
+            "WHERE status='success' AND source IN ('pc-local','pc-fallback','fallback') AND run_at >= ?",
             ((_kst_now() - _td(days=1)).strftime("%Y-%m-%d %H:%M:%S"),)
         ).fetchone()
         # 로컬 PC 라이브 결제수신 상태. 새 구조에서는 PC 15분 수집이 메인이고,
