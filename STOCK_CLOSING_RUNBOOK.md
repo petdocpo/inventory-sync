@@ -46,7 +46,6 @@
 | `GET /api/cron/sync-payment-records?slot=21|22|24` | 슬롯별(21/22/24시대, 실제 스케줄은 외부 스케줄러 — **미확인**) | 결제내역 CSV 수신 + **재고 스냅샷 저장**(date 미지정 시에만) + 100일 보관 삭제 | `Authorization: Bearer $CRON_SECRET` |
 | `GET /api/cron/stock-closing-reminder` | 매일 10:00(주석 기준, 실제 스케줄러 설정 **미확인**) | 전일 미제출 지점 자동 알림 | 동일 |
 | `GET /api/cron/cleanup-old-data` | 미확인 | 100일 지난 scan_log 등 삭제 | 동일 |
-| `GET /api/cron/cleanup-purchase-history` | 미확인 | 21일 지난 발주내역 삭제(Supabase) | 동일 |
 
 - `CRON_SECRET` 환경변수가 **설정된 경우에만** Bearer 검사를 합니다. 미설정이면 인증 없이 호출 가능합니다(알려진 위험).
 - 재고 스냅샷은 `sync-payment-records`가 `date` 파라미터 없이(자동 크론) 호출될 때만 실행됩니다. 수동 재수신(`?date=YYYYMMDD`)에서는 스냅샷이 돌지 않습니다(의도된 동작).
