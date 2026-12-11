@@ -35066,7 +35066,7 @@ async def _fetch_and_process_purchase_records_csv():
                 WHERE csv_absent_since IS NOT NULL AND csv_absent_since <= ?
             """, (del_cutoff,)).fetchall()
             for dr in del_rows:
-                conn.execute("DELETE FROM purchase_link WHERE record_id=?", (dr["id"],))
+                # purchase_link는 마이그레이션 감사 증거이므로 record 삭제 시에도 보존한다.
                 conn.execute("DELETE FROM purchase_records WHERE id=?", (dr["id"],))
                 deleted_count += 1
             conn.commit()
@@ -35074,11 +35074,7 @@ async def _fetch_and_process_purchase_records_csv():
         # 원본 purchase_records는 365일까지만 보관한다. 월별 영구 집계는 rollup 테이블이 담당한다.
         try:
             purchase_cutoff = (now_dt - timedelta(days=365)).strftime("%Y-%m-%d")
-            conn.execute(
-                "DELETE FROM purchase_link WHERE record_id IN "
-                "(SELECT id FROM purchase_records WHERE purchase_datetime < ?)",
-                (purchase_cutoff,)
-            )
+            # purchase_link는 purchase_records retention과 분리해 보존한다.
             cur = conn.execute(
                 "DELETE FROM purchase_records WHERE purchase_datetime < ?",
                 (purchase_cutoff,)
