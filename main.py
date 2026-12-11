@@ -30255,19 +30255,25 @@ def _closing_cash_html(view_key: str, branch_name: str, pay_date: str, slot: str
         prev_html = ""
 
     result_html = ""
-    if cash["saved"]:
-        diff = (actual or 0) - expected
+    if cash["saved"] and actual is not None:
+        diff = int(actual) - expected
         if diff == 0:
             result_html = ('<div style="margin-top:10px;padding:10px 12px;background:#F0FDF4;border:1px solid #BBF7D0;'
                            'border-radius:8px;font-size:14px;"><b style="color:#166534;">✅ 일치</b> '
                            f'— 예상 {_money(expected)}원 / 실제 {_money(actual or 0)}원 / 오차 0원</div>')
         else:
             result_html = ('<div style="margin-top:10px;padding:10px 12px;background:#FEF2F2;border:1px solid #FECACA;'
-                           'border-radius:8px;font-size:14px;"><b style="color:#991B1B;">⚠️ 오차 {diff:+,}원</b> '
+                           'border-radius:8px;font-size:14px;"><b style="color:#991B1B;">⚠️ 오차 '
+                           f'{diff:+,}원</b> '
                            f'(예상(정답) {_money(expected)}원 / 실제 시재 {_money(actual or 0)}원)</div>')
         result_html += (f'<div style="font-size:11px;color:#888;margin-top:4px;">'
                         f'마지막 저장: {cash["updated_by"] or "-"} · {_esc(cash["updated_at"] or "")} · '
                         '입력하면 자동 저장되고, 값을 바꾼 뒤 다시 저장하면 갱신됩니다.</div>')
+    elif cash["saved"]:
+        result_html = ('<div style="margin-top:10px;padding:10px 12px;background:#FFFBEB;border:1px solid #FDE68A;'
+                       'border-radius:8px;font-size:13px;color:#92400E;">'
+                       '수기 내역은 저장됐습니다. <b>실제 현금시재</b>를 입력하면 예상 현금(정답)과 오차가 표시됩니다.'
+                       f'<span style="font-size:11px;color:#888;"> 예상 현금은 현재 {_money(expected)}원입니다.</span></div>')
     else:
         result_html = ('<div style="margin-top:10px;font-size:12px;color:#888;">'
                        '실제 현금시재를 입력하면 자동으로 저장되고, 예상 현금(정답)과 오차가 표시됩니다.</div>')
