@@ -34596,10 +34596,10 @@ async def cron_closing_changes_capture(request: Request):
         raise HTTPException(status_code=401, detail="unauthorized")
     conn = get_conn()
     try:
-        cutoff = (_dt3.utcnow() + _td3(hours=9) - _td3(days=8)).strftime("%Y-%m-%d")
+        target_date = (_dt3.utcnow() + _td3(hours=9) - _td3(days=1)).strftime("%Y-%m-%d")
         saves = conn.execute(
-            "SELECT id, branch_key, pay_date, payment_slot, snapshot_json FROM closing_saves WHERE pay_date >= ?",
-            (cutoff,)).fetchall()
+            "SELECT id, branch_key, pay_date, payment_slot, snapshot_json FROM closing_saves WHERE pay_date = ?",
+            (target_date,)).fetchall()
         done, skipped = 0, 0
         for sv in saves:
             try:
