@@ -5054,10 +5054,14 @@ def send_teams_notification(branch_code: str, title: str, message: str, link_url
 
 # ── RAW 목 데이터 (추후 MSSQL 교체) ─────────────────────
 
-def fetch_raw_inventory() -> List[Dict[str, Any]]:
-    """RAW 재고 — master 소스 우선, 없으면 branch 소스 사용"""
+def fetch_raw_inventory(branch_code: str = "") -> List[Dict[str, Any]]:
+    """RAW 재고 — master 소스 우선, 없으면 branch 소스 사용.
+    branch_code를 주면 그 지점만 읽는다 — 지점 화면에서 전지점 풀스캔을 피해 egress를 줄이기 위함."""
     conn = get_conn()
-    rows = conn.execute("SELECT * FROM raw_inventory ORDER BY source DESC").fetchall()
+    if branch_code:
+        rows = conn.execute("SELECT * FROM raw_inventory WHERE branch_code=? ORDER BY source DESC", (branch_code,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM raw_inventory ORDER BY source DESC").fetchall()
     conn.close()
     rows = [r for r in rows if not _is_inventory_excluded_branch(r["branch_code"], r["branch_name"])]
     merged = {}
@@ -5125,7 +5129,7 @@ def _stock_closing_live_items(target_branch: str, sel_date, mismatch_only: bool 
         f"{r['branch_code']}|{r['item_code']}": {"name": r["item_name"], "qty": r["quantity"]}
         for r in inv_rows
     }
-    raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in fetch_raw_inventory()}
+    raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in fetch_raw_inventory(target_branch or "")}
 
     # 지점별로 해당 날짜에서 우선순위가 가장 높은 슬롯의 스냅샷만 사용
     # M(마감 입력 시점 캡처)이 최우선 — 실제 마감에 사용된 기준. 24는 00:06 자동 fallback, 21/22는 구형 잔재
@@ -6599,7 +6603,7 @@ def _daily_stocktake_items(branch_code: str):
     finally:
         conn.close()
     pm = _daily_stocktake_pm_map()
-    raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in fetch_raw_inventory()}
+    raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in fetch_raw_inventory(branch_code)}
     valid_codes = {str(b["branch_code"]) for b in get_branches(branch_type=None)}
     branch_valid = str(branch_code) in valid_codes
     items = []
@@ -25715,7 +25719,7 @@ async def purchase_tracking_status_page(
             continue
         hist = conn.execute("""
             SELECT purchase_datetime, quantity FROM purchase_records
-            WHERE branch_name=? AND item_name=?
+            WHERE branch_name=? AND item_name=? AND status='입고'
             ORDER BY purchase_datetime DESC LIMIT 2
         """, (r["branch_name"], r["item_name"])).fetchall()
         prev_purchase_map[key] = hist
@@ -26020,7 +26024,7 @@ async def purchase_tracking_status_export(
             continue
         hist = conn.execute("""
             SELECT purchase_datetime, quantity FROM purchase_records
-            WHERE branch_name=? AND item_name=?
+            WHERE branch_name=? AND item_name=? AND status='입고'
             ORDER BY purchase_datetime DESC LIMIT 2
         """, (r["branch_name"], r["item_name"])).fetchall()
         prev_purchase_map[key] = hist
@@ -34811,6 +34815,7 @@ async def _compute_purchase_tracking_snapshot():
 
         combos = conn.execute("""
             SELECT DISTINCT branch_name, item_name FROM purchase_records
+            WHERE status='입고'
         """).fetchall()
 
         now = datetime.now()
@@ -34831,7 +34836,7 @@ async def _compute_purchase_tracking_snapshot():
 
             history = conn.execute("""
                 SELECT purchase_datetime, quantity FROM purchase_records
-                WHERE branch_name = ? AND item_name = ?
+                WHERE branch_name = ? AND item_name = ? AND status='입고'
                 ORDER BY purchase_datetime DESC
                 LIMIT 2
             """, (branch_name, item_name)).fetchall()
@@ -39838,10 +39843,10 @@ def _stmt_match_item(raw_name: str, vendor: str, products: list, aliases: list):
 
 
 def _stmt_fetch_orders(month: str, vendor: str):
-    """거래명세서 대조용 purchase_records 조회 — 승인/입고만 발주 확정으로 본다."""
+    """거래명세서 대조용 purchase_records 조회 — 입고(도착/최종값)만 실제 매입으로 본다."""
     conn = None
     try:
-        clauses = ["status IN ('승인','입고')"]
+        clauses = ["status='입고'"]
         params = []
         if month:
             clauses.append("substr(purchase_datetime, 1, 7)=?")
@@ -40051,7 +40056,7 @@ async def _stmt_detail_html(upload_id: int, user) -> str:
         caveat = f'<div class="card" style="border-left:4px solid #B91C1C;"><b>발주내역 조회 실패:</b> {_stmt_esc(oerr)}</div>'
     elif vendor_fallback:
         caveat = '<div class="card" style="border-left:4px solid #B45309;">⚠️ 거래처명으로 발주내역을 필터링했으나 일치하는 행이 없어 <b>해당 월 전체 발주내역</b>과 비교했습니다.</div>'
-    caveat += '<div class="card" style="font-size:12px;color:#888;">참고: 발주 수량은 유비플러스 purchase_records의 승인/입고 건 기준입니다. 접수/반려는 제외되며 정정은 유비플러스에서 해야 반영됩니다.</div>'
+    caveat += '<div class="card" style="font-size:12px;color:#888;">참고: 발주 수량은 유비플러스 purchase_records의 입고 건 기준입니다. 접수/승인/반려는 최종 매입이 아니므로 제외되며 정정은 유비플러스에서 해야 반영됩니다.</div>'
 
     # ── 명세서 행 테이블 (편집 가능) ──
     prod_opts = _stmt_product_options(products)
