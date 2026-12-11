@@ -173,6 +173,7 @@ def _apply_hq_targets(hq_rows, now) -> dict:
 
 
 _PRODUCT_CONSUMABLE_CACHE = {"ts": 0.0, "map": {}}
+_KNOWN_ITEMS_CACHE = {"map": {}, "ts": {}}
 
 
 def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
@@ -192,14 +193,27 @@ def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
             pass
     if _PRODUCT_CONSUMABLE_CACHE["map"].get(item_code):
         return True
+    # items 폴백 조회도 캐시 — 동일 품목이 동기화마다 반복 조회되는 것을 막는다.
+    # 부정 결과도 함께 캐시하되 1시간 TTL로 갱신되므로 신규 등록/변경도 자동 회복된다.
+    ikey = str(branch_code) + "|" + str(item_code)
+    imap = _PRODUCT_CONSUMABLE_CACHE.setdefault("items", {})
+    its = _PRODUCT_CONSUMABLE_CACHE.setdefault("items_ts", {})
+    if ikey in imap and now_ts - its.get(ikey, 0) < 3600:
+        return imap[ikey]
     try:
         row = conn.execute(
             "SELECT is_consumable FROM items WHERE branch_code=? AND item_code=?",
             (branch_code, item_code)
         ).fetchone()
-        return bool(row["is_consumable"]) if row else False
+        res = bool(row["is_consumable"]) if row else False
     except Exception:
-        return False
+        res = False
+    imap[ikey] = res
+    its[ikey] = now_ts
+    # 캐시 팽창 방지
+    if len(imap) > 20000:
+        imap.clear(); its.clear()
+    return res
 
 SERVER_PORT = int(os.getenv("SERVER_PORT", "28000"))
 QR_DIR = "./qr_codes"
@@ -26640,10 +26654,22 @@ async def _fetch_and_process_s3_csv():
                     except Exception:
                         pass
 
-                existing_item = conn.execute(
-                    "SELECT id FROM items WHERE branch_code=? AND item_code=?",
-                    (branch_code, item_code)
-                ).fetchone()
+                _ik2 = str(branch_code) + "|" + str(item_code)
+                import time as _t2
+                _now2 = _t2.time()
+                if _ik2 in _KNOWN_ITEMS_CACHE["map"] and _now2 - _KNOWN_ITEMS_CACHE["ts"].get(_ik2, 0) < 3600:
+                    existing_item = _KNOWN_ITEMS_CACHE["map"][_ik2]
+                else:
+                    existing_item = conn.execute(
+                        "SELECT id FROM items WHERE branch_code=? AND item_code=?",
+                        (branch_code, item_code)
+                    ).fetchone()
+                    # 양성(존재)만 캐시 — 부정을 캐시하면 생성 후에도 upsert가 계속 firing해 수동 이름변경을 덮어쓸 수 있음
+                    if existing_item:
+                        _KNOWN_ITEMS_CACHE["map"][_ik2] = existing_item
+                        _KNOWN_ITEMS_CACHE["ts"][_ik2] = _now2
+                        if len(_KNOWN_ITEMS_CACHE["map"]) > 20000:
+                            _KNOWN_ITEMS_CACHE["map"].clear(); _KNOWN_ITEMS_CACHE["ts"].clear()
                 if not existing_item and not inventory_excluded:
                     conn.execute("""
                         INSERT INTO items (branch_code, branch_name, item_name, item_code, created_at)
