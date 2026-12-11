@@ -29363,6 +29363,50 @@ CLOSING_RECEIPT_JS = """<script>
 })();
 </script>"""
 
+# 비교표 행 드래그 순서 변경 스크립트(f-string 아님)
+CLOSING_ROW_DRAG_JS = """<script>
+(function(){
+var tb=document.querySelector('table[data-rcdrag]');
+if(!tb)return;
+var cfg=JSON.parse(tb.getAttribute('data-cfg'));
+var st=document.getElementById('rcdrag-status');
+var dragging=null;
+function rows(){return tb.querySelectorAll('tbody tr[data-lb]');}
+rows().forEach(function(tr){
+ tr.addEventListener('dragstart',function(e){dragging=tr;tr.style.opacity='.45';e.dataTransfer.effectAllowed='move';try{e.dataTransfer.setData('text/plain','');}catch(_x){}});
+ tr.addEventListener('dragend',function(){tr.style.opacity='';dragging=null;save();});
+ tr.addEventListener('dragover',function(e){
+  if(!dragging||dragging===tr)return;
+  e.preventDefault();
+  var r=tr.getBoundingClientRect();
+  var after=(e.clientY-r.top)>r.height/2;
+  tr.parentNode.insertBefore(dragging,after?tr.nextSibling:tr);
+ });
+});
+tb.addEventListener('dragover',function(e){if(dragging)e.preventDefault();});
+function save(){
+ var order=[];
+ rows().forEach(function(tr){order.push(tr.getAttribute('data-lb'));});
+ if(st){st.textContent='행 순서 저장 중…';st.style.color='#888';}
+ var fd=new FormData();
+ fd.append('date',cfg.date);fd.append('branch',cfg.branch);
+ fd.append('order',JSON.stringify(order));
+ fetch('/closing/row-order',{method:'POST',body:fd}).then(function(r){return r.json().catch(function(){return{};});}).then(function(d){
+  if(d&&d.ok){if(st){st.textContent='✓ 행 순서 저장됨 — 이 지점에만 적용';st.style.color='#166534';}}
+  else if(st){st.textContent='순서 저장 실패: '+((d&&d.detail)||'오류');st.style.color='#991B1B';}
+ }).catch(function(){if(st){st.textContent='순서 저장 실패: 네트워크 오류';st.style.color='#991B1B';}});
+}
+var rb=document.getElementById('rcdrag-reset');
+if(rb)rb.addEventListener('click',function(){
+ if(!confirm('기본 순서로 되돌릴까요? 이 지점의 순서 설정만 초기화됩니다.'))return;
+ var fd=new FormData();
+ fd.append('date',cfg.date);fd.append('branch',cfg.branch);fd.append('order','[]');fd.append('reset','1');
+ fetch('/closing/row-order',{method:'POST',body:fd}).then(function(){location.reload();});
+});
+})();
+</script>"""
+
+
 
 def _closing_excluded_sql():
     """제외 지점 SQL 조각과 파라미터(공백 제거 기준 비교)"""
@@ -30568,68 +30612,8 @@ def _closing_save_receipt_groups(conn, branch_key: str, branch_name: str, pay_da
     return saved
 
 
-def _closing_row_order_panel_html(conn, view_key: str, date: str, branch_param: str) -> str:
-    """지점별 비교표 행 순서 설정 패널(▲▼ 한 칸 이동 + 기본 순서 복원).
-    순서 바꾸기만 가능(추가/삭제/이름변경 없음). 지점이 정해진 마감 전 화면에서만 표시."""
-    from html import escape as _esc
-    import json as _json
-    if not view_key:
-        return ""
-    order = _closing_row_order(conn, view_key)
-    cfg = _json.dumps({"date": date, "branch": branch_param}, ensure_ascii=False)
-    items = []
-    for idx, lb in enumerate(order):
-        btns = ('<button type="button" class="ro-move" data-idx="' + str(idx) + '" data-dir="-1" '
-                'style="padding:1px 7px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;"'
-                + (' disabled' if idx == 0 else '') + '>▲</button>'
-                '<button type="button" class="ro-move" data-idx="' + str(idx) + '" data-dir="1" '
-                'style="padding:1px 7px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;"'
-                + (' disabled' if idx == len(order) - 1 else '') + '>▼</button>')
-        items.append('<div style="display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px dashed #EEE;">'
-                     '<span style="flex:1;font-size:13px;">' + _esc(lb) + '</span>' + btns + '</div>')
-    js = """
-<script>(function(){
-var CFG=%s;
-var ORDER=%s;
-var box=document.getElementById('closing-row-order-box');
-if(!box)return;
-var st=document.getElementById('ro-status');
-function post(order,reset){
- if(st)st.textContent='저장 중…';
- var fd=new FormData();
- fd.append('date',CFG.date);fd.append('branch',CFG.branch);
- fd.append('order',JSON.stringify(order));
- if(reset)fd.append('reset','1');
- fetch('/closing/row-order',{method:'POST',body:fd}).then(function(r){return r.json().catch(function(){return{};});}).then(function(d){
-  if(d&&d.ok){location.reload();}
-  else if(st){st.textContent='저장 실패: '+((d&&d.detail)||'오류');st.style.color='#991B1B';}
- }).catch(function(){if(st){st.textContent='저장 실패: 네트워크 오류';st.style.color='#991B1B';}});
-}
-box.querySelectorAll('.ro-move').forEach(function(b){
- b.addEventListener('click',function(){
-  var i=parseInt(b.getAttribute('data-idx'),10),d=parseInt(b.getAttribute('data-dir'),10);
-  var j=i+d;if(j<0||j>=ORDER.length)return;
-  var t=ORDER[i];ORDER[i]=ORDER[j];ORDER[j]=t;
-  post(ORDER,false);
- });
-});
-var rb=document.getElementById('ro-reset');
-if(rb)rb.addEventListener('click',function(){
- if(confirm('기본 순서로 되돌릴까요? 이 지점의 순서 설정만 초기화됩니다.'))post(ORDER,true);
-});
-})();</script>""" % (cfg, _json.dumps(order, ensure_ascii=False))
-    return ('<details class="card" style="padding:10px 14px;margin-bottom:10px;" id="closing-row-order-box">'
-            '<summary style="font-size:13px;cursor:pointer;color:#334155;">↕️ 카드사 행 순서 설정 '
-            '<span style="font-size:11px;color:#888;">— 이 지점 화면에만 적용됩니다(다른 지점·계정에는 영향 없음). 영수증 인쇄 순서에 맞춰 조정하세요.</span></summary>'
-            '<div style="margin-top:8px;max-width:420px;">' + "".join(items) + '</div>'
-            '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;">'
-            '<button type="button" id="ro-reset" style="padding:3px 10px;font-size:12px;border:1px solid #CBD5E1;border-radius:5px;background:#fff;cursor:pointer;">기본 순서로 되돌리기</button>'
-            '<span id="ro-status" style="font-size:12px;color:#888;"></span></div>'
-            '</details>' + js)
-
-
 def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, memos=None,
-                                receipt_edit: bool = False) -> str:
+                                receipt_edit: bool = False, drag_cfg=None) -> str:
     """구분별 표: 결제내역(건수/금액) | 영수증 입력 값(건수/금액) | 차이(결제내역−영수증) | (메모)
     memo_mode: None(메모 칸 없음) / "edit"(불일치 행에 입력 칸) / "view"(저장된 메모 표시)
     receipt_edit: True이면 영수증 건수/금액 칸을 입력칸(rgc_/rga_)으로 표시한다.
@@ -30642,7 +30626,11 @@ def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, m
 
     _cmp_cols = ['150px'] + ['75px', '115px'] * 3 + (['200px'] if memo_mode else [])
     _cmp_cg = ''.join('<col style="width:%s">' % w for w in _cmp_cols)
-    h = ['<div class="table-scroll-wrap"><table data-colw data-colver="2026-11-19" style="table-layout:fixed;min-width:' + ('1020' if memo_mode else '660') + 'px;"><colgroup>' + _cmp_cg + '</colgroup>']
+    drag_attrs = ""
+    if drag_cfg:
+        import json as _json
+        drag_attrs = ' data-rcdrag="1" data-cfg="' + _esc(_json.dumps(drag_cfg, ensure_ascii=False)) + '"'
+    h = ['<div class="table-scroll-wrap"><table' + drag_attrs + ' data-colw data-colver="2026-11-19" style="table-layout:fixed;min-width:' + ('1020' if memo_mode else '660') + 'px;"><colgroup>' + _cmp_cg + '</colgroup>']
     h.append(
         '<thead><tr><th rowspan="2" style="min-width:130px;">구분</th>'
         '<th colspan="2" style="text-align:center;">결제내역(유비플러스)</th>'
@@ -30662,7 +30650,17 @@ def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, m
         tra += ra
         dc, da = pc - rc, pa - ra
         bad = has_receipt and (dc != 0 or da != 0)
-        h.append('<tr' + (' style="background:#FEF2F2;"' if bad else '') + '><td>' + _esc(label) + '</td>'
+        can_drag = bool(drag_cfg) and label in CLOSING_COMPARE_ROWS
+        tr_open = ('<tr draggable="true" data-lb="' + _esc(label) + '"' if can_drag else '<tr')
+        if can_drag and bad:
+            tr_open += ' style="background:#FEF2F2;"'
+        elif can_drag:
+            tr_open += ''
+        else:
+            tr_open = '<tr' + (' style="background:#FEF2F2;"' if bad else '')
+        handle = ('<span style="cursor:grab;color:#94A3B8;margin-right:5px;font-size:13px;" '
+                  'title="드래그해서 행 순서 변경(이 지점에만 적용)">⋮⋮</span>') if can_drag else ''
+        h.append(tr_open + '><td>' + handle + _esc(label) + '</td>'
                  '<td ' + num + '>' + f"{pc:,}" + '</td><td ' + num + '>' + f"{pa:,}" + '</td>')
         if has_receipt or receipt_edit:
             if receipt_edit:
@@ -30698,6 +30696,13 @@ def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, m
     else:
         h.append(dash * 4)
     h.append(('<td></td>' if memo_mode else '') + '</tr></tbody></table></div>')
+    if drag_cfg:
+        h.append(
+            '<div style="display:flex;gap:10px;align-items:center;margin-top:4px;">'
+            '<span style="font-size:11px;color:#94A3B8;">⋮⋮ 구분 칸을 드래그하면 행 순서가 이 지점에만 저장됩니다</span>'
+            '<button type="button" id="rcdrag-reset" style="padding:1px 8px;font-size:11px;border:1px solid #E2E8F0;border-radius:5px;background:#fff;color:#64748B;cursor:pointer;">기본 순서</button>'
+            '<span id="rcdrag-status" style="font-size:11px;color:#888;"></span></div>'
+            + CLOSING_ROW_DRAG_JS)
     return "".join(h)
 
 
@@ -31228,7 +31233,6 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 # 💵 현금시재 — 영수증 사진 올리기 아래
                 _cash_view_name = ((pay or {}).get("name") or (rc or {}).get("name") or "")
                 parts.append(_closing_cash_html(view_key, _cash_view_name, date, slot, conn, user, branch_param))
-                parts.append(_closing_row_order_panel_html(conn, view_key, date, branch_param))
 
                 if not pay and rc is None:
                     parts.append('<div class="card">해당 일자의 결제내역이 없습니다.</div>')
@@ -31239,7 +31243,8 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
-                        '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg, _closing_row_order(conn, view_key)), False, None, None, True)
+                        '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg, _closing_row_order(conn, view_key)), False, None, None, True,
+                                               {"date": date, "branch": branch_param})
                         + '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;"><button class="btn" type="submit">영수증 저장</button>'
                         + '<span id="closing-draft-status" style="font-size:12px;color:#888;">입력하면 자동 저장됩니다</span></div>'
                         + '<div id="closing-live-warning" class="card" style="display:none;background:#FFFBEB;border-left:4px solid #F59E0B;margin-top:10px;"></div>'
@@ -31268,7 +31273,8 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
-                        '<div class="card">' + _closing_compare_table_html(cmp_rows, True, "edit", memos, True)
+                        '<div class="card">' + _closing_compare_table_html(cmp_rows, True, "edit", memos, True,
+                                               {"date": date, "branch": branch_param})
                         + '<div id="closing-actions" style="margin-top:12px;">' + bottom_box
                         + ('<div style="margin-bottom:10px;max-width:420px;font-size:12px;color:#666;">'
                            '마감 담당자는 위쪽 [마감 담당자] 칸에 입력합니다. 마감 저장 시 반드시 필요합니다.</div>' if need_closer else '')
