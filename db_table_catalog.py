@@ -376,6 +376,7 @@ RETENTION_OVERRIDES = {
     'public.sales_excluded_summary': {'label': '365일', 'days': 365, 'date_column': 'sale_date'},
     'public.stock_closing_saves': {'label': '100일', 'days': 100, 'date_column': 'close_date'},
     'public.closing_change_records': {'label': '1년', 'days': 365, 'date_column': 'captured_at'},
+    'public.stock_reflect_records': {'label': '1년', 'days': 365, 'date_column': 'captured_at'},
     'public.stock_closing_lines': {'label': '부모 마감 100일에 연동 삭제', 'days': 100, 'date_column': 'close_date'},
     'public.eod_alert_log': {'label': '30일', 'days': 30, 'date_column': 'alerted_at'},
     'public.sales_records': {'label': '365일', 'days': 365, 'date_column': 'sale_date'},

@@ -34585,6 +34585,45 @@ async def closing_reminder_test(request: Request, session_token: str = Cookie(de
     return JSONResponse({"ok": True, "message": text})
 
 
+
+def _capture_stock_reflect_record(conn, branch_code, close_date, save_id, trigger_src, captured_by):
+    """재고 마감 실사수량의 사후 반영 상태를 건당 1행으로 덮어쓰기 기록.
+    반영 여부 = 현재 raw 재고(UPS 병합본) 수량이 실사수량과 일치하는가. 일치 후엔 흔들리지 않으므로 최신 1건이면 완결."""
+    from datetime import datetime as _dt4, timedelta as _td4
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS stock_reflect_records ("
+        " branch_code TEXT NOT NULL, close_date TEXT NOT NULL, save_id INTEGER,"
+        " reflected_cnt INTEGER DEFAULT 0, pending_cnt INTEGER DEFAULT 0, detail_json TEXT,"
+        " trigger_src TEXT, captured_by TEXT, captured_at TEXT,"
+        " PRIMARY KEY (branch_code, close_date))")
+    lines = conn.execute(
+        "SELECT item_code, item_name, counted_qty, ups_qty, qr_qty FROM stock_closing_lines WHERE save_id=?",
+        (save_id,)).fetchall()
+    raw_map = {}
+    try:
+        for r in fetch_raw_inventory(branch_code):
+            raw_map[str(r["item_code"])] = r.get("quantity")
+    except Exception:
+        pass
+    detail, reflected, pending = [], 0, 0
+    for ln in lines:
+        cq = ln["counted_qty"]
+        if cq is None:
+            continue
+        cur = raw_map.get(str(ln["item_code"]))
+        ok = (cur is not None and cur == cq)
+        reflected += 1 if ok else 0
+        pending += 0 if ok else 1
+        detail.append({"item_code": ln["item_code"], "item_name": ln["item_name"], "counted": cq, "current": cur, "reflected": bool(ok)})
+    now_iso = (_dt4.utcnow() + _td4(hours=9)).strftime("%Y-%m-%dT%H:%M:%S")
+    conn.execute("DELETE FROM stock_reflect_records WHERE branch_code=? AND close_date=?", (branch_code, close_date))
+    conn.execute(
+        "INSERT INTO stock_reflect_records (branch_code, close_date, save_id, reflected_cnt, pending_cnt, detail_json, trigger_src, captured_by, captured_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (branch_code, close_date, save_id, reflected, pending, json.dumps(detail, ensure_ascii=False, default=str), trigger_src, captured_by or "", now_iso))
+    conn.commit()
+    return reflected, pending
+
 @app.get("/api/cron/closing-changes-capture")
 async def cron_closing_changes_capture(request: Request):
     """매일 01:00(KST) 실행 — 최근 8일 이내 마감 건의 '마감 후 변동' 상태를 자동 기록.
@@ -34613,7 +34652,21 @@ async def cron_closing_changes_capture(request: Request):
             cur_rows = _closing_payment_detail_rows(conn, sv["pay_date"], sv["payment_slot"], sv["branch_key"], live_only=True)
             _capture_closing_change_record(conn, sv["branch_key"], sv["pay_date"], sv["id"], base_rows, cur_rows, "auto", "cron-01h")
             done += 1
-        return {"ok": True, "captured": done, "skipped_no_baseline": skipped, "targets": len(saves)}
+        # 재고 마감 반영 상태도 같은 주기로 기록 — 같은 날 마감된 재고 건
+        stock_done = 0
+        try:
+            ssaves = conn.execute(
+                "SELECT id, branch_code, close_date FROM stock_closing_saves WHERE close_date = ? AND status='closed'",
+                (target_date,)).fetchall()
+            for ss in ssaves:
+                try:
+                    _capture_stock_reflect_record(conn, ss["branch_code"], ss["close_date"], ss["id"], "auto", "cron-01h")
+                    stock_done += 1
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return {"ok": True, "captured": done, "skipped_no_baseline": skipped, "targets": len(saves), "stock_captured": stock_done}
     finally:
         conn.close()
 
