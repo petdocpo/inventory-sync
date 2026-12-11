@@ -760,6 +760,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
         ("inventory_orphan_cleanup_log", "run_at", _retention_days("public.inventory_orphan_cleanup_log", 7), True),
+        ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), False),
     ]
 
     results = {}
@@ -2622,6 +2623,19 @@ def init_db():
             source_slot TEXT,
             updated_at TEXT,
             UNIQUE(branch_key, pay_date)
+        )
+    """)
+
+    # 슬롯별 결제 내용 지문 — 재업로드된 슬롯이 바뀌었는지 판별해 불필요한 교체 저장을 생략한다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS payment_slot_state (
+            {pk},
+            pay_date TEXT NOT NULL,
+            snapshot_slot TEXT NOT NULL,
+            payload_hash TEXT,
+            rows_count INTEGER DEFAULT 0,
+            applied_at TEXT,
+            UNIQUE(pay_date, snapshot_slot)
         )
     """)
 
@@ -28374,10 +28388,32 @@ def _parse_payment_csv(raw: bytes, target_date: str):
     return rows, skipped, unknown_cards
 
 
-def _save_payment_rows(rows: list, target_date: str, slot: str, now_iso: str) -> None:
-    """payment_records에 (pay_date, snapshot_slot) 단위로 교체 저장한다(같은 슬롯 재실행해도 중복 없음)."""
+def _payment_rows_fingerprint(rows: list) -> str:
+    """파싱된 결제 행들의 내용 지문. 파서는 결정적이라 같은 CSV는 항상 같은 지문이고,
+    유비플러스에서 취소/수정/삭제가 생기면 행이 달라져 지문이 바뀐다."""
+    import hashlib
+    canon = sorted("|".join(str(c) for c in r) for r in rows)
+    return hashlib.sha256(chr(10).join(canon).encode("utf-8")).hexdigest()
+
+
+def _save_payment_rows(rows: list, target_date: str, slot: str, now_iso: str):
+    """payment_records에 (pay_date, snapshot_slot) 단위로 교체 저장한다(같은 슬롯 재실행해도 중복 없음).
+
+    내용 지문이 직전 적용과 같으면 교체해도 결과가 동일하므로 DELETE+INSERT를 생략한다.
+    PC가 과거 7일치 슬롯을 15분마다 재업로드하는데(늦은 취소/정정 전파용 보험),
+    바뀐 슬롯만 실제로 재처리하기 위함이다. 반환: 'applied' | 'unchanged'."""
     conn = get_conn()
     try:
+        fp = _payment_rows_fingerprint(rows)
+        try:
+            st = conn.execute(
+                "SELECT payload_hash FROM payment_slot_state WHERE pay_date=? AND snapshot_slot=?",
+                (target_date, slot)
+            ).fetchone()
+        except Exception:
+            st = None
+        if st and (st["payload_hash"] or "") == fp:
+            return "unchanged"
         conn.execute(
             "DELETE FROM payment_records WHERE pay_date=? AND snapshot_slot=?",
             (target_date, slot)
@@ -28396,7 +28432,17 @@ def _save_payment_rows(rows: list, target_date: str, slot: str, now_iso: str) ->
                 "VALUES " + placeholders,
                 tuple(params)
             )
+        conn.execute(
+            "DELETE FROM payment_slot_state WHERE pay_date=? AND snapshot_slot=?",
+            (target_date, slot)
+        )
+        conn.execute(
+            "INSERT INTO payment_slot_state (pay_date, snapshot_slot, payload_hash, rows_count, applied_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (target_date, slot, fp, len(rows), now_iso)
+        )
         conn.commit()
+        return "applied"
     finally:
         conn.close()
 
