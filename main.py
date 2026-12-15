@@ -10949,6 +10949,45 @@ async def data_page_redirect():
     return RedirectResponse(url="/master/data", status_code=303)
 
 
+# ── QR URL 서명 (HMAC) ─────────────────────────────────────
+# 목적: 품번 열거/QR 사진만으로 재고를 조작하는 것을 방지.
+# 정책(단계적):
+#   - 잘못된 서명(sig 위조/변형)은 항상 거부
+#   - 서명 없음(기존 인쇄 QR)은 QR_REQUIRE_SIGNATURE=1 전까지 허용하되 로그로 관측
+#   - POST /scan(레거시, 미사용 확인됨)은 서명 필수
+# 키: QR_SIGNING_SECRET 환경변수 우선, 없으면 CRON_SECRET 재사용(도메인 분리 접두사 적용).
+def _qr_signing_secret() -> str:
+    return os.getenv("QR_SIGNING_SECRET", "").strip() or os.getenv("CRON_SECRET", "").strip()
+
+
+def _qr_signature(branch_code: str, item_code: str, scan_type: str) -> str:
+    import hmac as _hm
+    secret = _qr_signing_secret()
+    if not secret:
+        return ""
+    msg = "qr-v1|" + str(branch_code) + "|" + str(item_code) + "|" + scan_type
+    return _hm.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def _qr_sig_check(branch_code: str, item_code: str, scan_type: str, sig) -> str:
+    """서명 상태 판정: signed / unsigned / bad_sig"""
+    import hmac as _hm
+    sig_s = str(sig or "").strip()
+    expected = _qr_signature(branch_code, item_code, scan_type)
+    if not expected:
+        # 서명 키 자체가 없는 환경이면 검증 불가 — 기존 동작 유지
+        return "unsigned"
+    if not sig_s:
+        return "unsigned"
+    if _hm.compare_digest(expected, sig_s):
+        return "signed"
+    return "bad_sig"
+
+
+def _qr_require_signature() -> bool:
+    return os.getenv("QR_REQUIRE_SIGNATURE", "").strip() in ("1", "true", "yes")
+
+
 # ── QR 생성 ─────────────────────────────────────────────
 
 def generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name="") -> bytes:
@@ -10957,11 +10996,13 @@ def generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name="
     import io
     from PIL import Image, ImageDraw, ImageFont
 
+    sig = _qr_signature(branch_code, item_code, scan_type)
     url = (f"{server_url}/scan"
            f"?branch_code={branch_code}"
            f"&item_code={item_code}"
            f"&scan_type={scan_type}"
-           f"&sv={SCAN_SERVICE_MARKER}")
+           f"&sv={SCAN_SERVICE_MARKER}"
+           + (f"&sig={sig}" if sig else ""))
     qr = qrcode.QRCode(version=1, box_size=8, border=4)
     qr.add_data(url)
     qr.make(fit=True)
@@ -11539,16 +11580,16 @@ LEGACY_POST_SCAN_ENABLED = True
 
 
 @app.get("/scan", response_class=HTMLResponse)
-async def scan_get(request: Request, branch_code: str, item_code: str, scan_type: str):
+async def scan_get(request: Request, branch_code: str, item_code: str, scan_type: str, sig: str = ""):
     import uuid
     request_id = uuid.uuid4().hex
     scan_cid, is_new_cid = _scan_get_or_make_cid(request)
-    resp = _scan_get_core(request, request_id, scan_cid, branch_code, item_code, scan_type)
+    resp = _scan_get_core(request, request_id, scan_cid, branch_code, item_code, scan_type, sig)
     return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
 
 def _scan_get_core(request: Request, request_id: str, scan_cid: str,
-                   branch_code: str, item_code: str, scan_type: str):
+                   branch_code: str, item_code: str, scan_type: str, sig: str = ""):
     import uuid
     user_agent = request.headers.get("user-agent", "")
 
@@ -11564,6 +11605,23 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
             "QR 인식 오류",
             "QR 정보가 올바르게 인식되지 않았습니다.<br>휴대폰 기본 카메라로 다시 스캔해주세요.<br>계속 안 되면 관리자에게 문의해주세요."
         )
+
+    # 2-1) QR 서명 검사 — 위조 서명은 항상 거부, 무서명(기존 인쇄 QR)은 강제 플래그 전까지 허용+관측
+    sig_state = _qr_sig_check(branch_code, item_code, scan_type, sig)
+    if sig_state == "bad_sig":
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "REJECT_BAD_SIG", scan_cid)
+        return _scan_reject_page(
+            "QR 인식 오류",
+            "QR 정보가 올바르게 인식되지 않았습니다.<br>휴대폰 기본 카메라로 다시 스캔해주세요.<br>계속 안 되면 관리자에게 문의해주세요."
+        )
+    if sig_state == "unsigned":
+        if _qr_require_signature():
+            _scan_log_view(request, request_id, branch_code, item_code, scan_type, "REJECT_UNSIGNED", scan_cid)
+            return _scan_reject_page(
+                "구형 QR",
+                "이 QR은 구형식이라 사용할 수 없습니다.<br>관리자에게 새 QR 출력을 요청해주세요."
+            )
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "LEGACY_UNSIGNED_SCAN", scan_cid)
 
     if _is_inventory_excluded_branch(branch_code=branch_code):
         _scan_log_view(request, request_id, branch_code, item_code, scan_type, "REJECT_EXCLUDED_BRANCH", scan_cid)
@@ -12054,6 +12112,11 @@ async def scan_post(request: Request, data: Dict[str, str]):
                    str(data.get("branch_code", "")), str(data.get("item_code", "")),
                    str(data.get("scan_type", "")), outcome, scan_cid)
     if not LEGACY_POST_SCAN_ENABLED:
+        return JSONResponse({"detail": "Gone"}, status_code=410)
+    # 레거시 POST는 확인 토큰 없이 즉시 재고를 바꾸므로 서명 필수.
+    # 최근 30일 실사용 0건 확인(2026-12-15) — 정상 클라이언트 영향 없음.
+    if _qr_sig_check(str(data.get("branch_code", "")), str(data.get("item_code", "")),
+                     str(data.get("scan_type", "")), data.get("sig")) != "signed":
         return JSONResponse({"detail": "Gone"}, status_code=410)
     if _is_inventory_excluded_branch(branch_code=str(data.get("branch_code", ""))):
         return JSONResponse({"detail": "본사는 QR 재고관리 대상이 아닙니다."}, status_code=400)
@@ -29973,7 +30036,7 @@ def _closing_guess_guardians(conn, pay_date: str, slot: str, branch_key: str, la
             continue
         appr = (r["approval_no"] or "").strip()
         cnt = int(r["c"] or 0)
-        label = nm + (" (승인 " + appr + ")" if appr else "")
+        label = ("승인 " + appr) if appr else "승인번호 없음"
         names.append(label + (" · 같은 금액 " + str(cnt) + "회" if cnt >= 2 else ""))
     return ", ".join(names)
 
@@ -29993,7 +30056,7 @@ def _closing_mismatch_lines(conn, pay_date: str, slot: str, branch_key: str,
         cnt_txt = (str(abs(dc)) + "건 차이") if dc != 0 else "건수 동일"
         if da > 0:
             who = _closing_guess_guardians(conn, pay_date, slot, branch_key, lb, da)
-            guess = (" · 보호자 추정: " + who) if who else " · 보호자 추정 불가"
+            guess = (" · 해당 결제 추정: " + who) if who else " · 해당 결제 추정 불가"
             lines.append(short + " " + f"{da:,}" + "원 불일치 — 유비플러스 결제내역이 더 많음(" + cnt_txt + ")"
                          + guess + ". 결제 중복 의심, 확인 필요")
         else:
@@ -31509,7 +31572,7 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
             h.append('<div class="card" style="margin-bottom:8px;"><div style="font-weight:bold;font-size:13px;margin-bottom:8px;">달라진 결제만 보기</div>'
                      '<div class="table-scroll-wrap"><table data-colw data-colver="2026-12-08-simple" style="table-layout:fixed;min-width:720px;font-size:12px;"><colgroup>'
                      '<col style="width:85px"><col style="width:150px"><col style="width:100px"><col style="width:105px"><col style="width:280px"></colgroup>'
-                     '<thead><tr><th>시간</th><th>고객</th><th>수단</th><th style="text-align:right;">금액</th><th>변경 내용</th></tr></thead><tbody>')
+                     '<thead><tr><th>시간</th><th>승인/영수증</th><th>수단</th><th style="text-align:right;">금액</th><th>변경 내용</th></tr></thead><tbody>')
             for d in txn_diffs:
                 r0 = d.get("after") or d.get("before") or {}
                 receipt = str(r0.get("receipt_no") or "").strip()
@@ -31517,13 +31580,11 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
                 meta_bits = []
                 if receipt:
                     meta_bits.append('영수증 ' + receipt)
-                if appr:
-                    meta_bits.append('승인 ' + appr)
                 sub = '<div style="font-size:10px;color:#888;margin-top:2px;">' + _esc(' · '.join(meta_bits)) + '</div>' if meta_bits else ''
                 method = str(r0.get("card_company") or r0.get("pay_type") or "-")
                 color = '#166534' if d["kind"] == 'added' else ('#DC2626' if d["kind"] == 'removed' else '#B45309')
                 h.append('<tr><td>' + _esc(str(r0.get("pay_datetime") or "")[-5:]) + '</td>'
-                         '<td>' + _esc(str(r0.get("customer_name") or "-")) + sub + '</td>'
+                         '<td>' + _esc(appr or "-") + sub + '</td>'
                          '<td>' + _esc(method) + '</td>'
                          '<td style="text-align:right;">' + _money(r0.get("approve_amount")) + '</td>'
                          '<td style="color:' + color + ';">' + _esc(_diff_desc(d)) + '</td></tr>')
@@ -33693,7 +33754,7 @@ async def closing_payments_page(session_token: str = Cookie(default=None), branc
         h.append('<div class="card"><div class="table-scroll-wrap"><table data-colw data-colver="2026-11-20" style="table-layout:fixed;min-width:'
                  + ('960' if all_branches else '860') + 'px;"><colgroup>' + _pay_cg + '</colgroup><thead><tr>'
                  + ('<th>지점</th>' if all_branches else '')
-                 + '<th>시각</th><th>보호자</th><th>결제구분</th><th>구분</th><th style="text-align:right;">금액</th><th>상태</th><th>비고</th>'
+                 + '<th>시각</th><th>승인번호</th><th>결제구분</th><th>구분</th><th style="text-align:right;">금액</th><th>상태</th><th>비고</th>'
                  '</tr></thead><tbody>')
         for r, g in items:
             cancel = r["pay_status"] == "취소"
@@ -33703,10 +33764,10 @@ async def closing_payments_page(session_token: str = Cookie(default=None), branc
             cust = (r["customer_name"] or "").strip()
             note = ""
             if not cancel and dup.get((cust, amt, g), 0) >= 2:
-                note = "동일 보호자·동일 금액 " + str(dup[(cust, amt, g)]) + "회"
+                note = "동일 승인 패턴·동일 금액 " + str(dup[(cust, amt, g)]) + "회"
             color = ' style="color:#DC2626;"' if cancel else ''
             h.append('<tr' + color + '>' + ('<td>' + _esc(r["branch_name"] or "") + '</td>' if all_branches else '')
-                     + '<td>' + _esc((r["pay_datetime"] or "")[-5:]) + '</td><td>' + _esc(cust) + '</td><td>'
+                     + '<td>' + _esc((r["pay_datetime"] or "")[-5:]) + '</td><td>' + _esc(str(r["approval_no"] or "").strip() or "-") + '</td><td>'
                      + _esc(r["pay_type"] or "") + '</td><td>' + _esc(g) + '</td><td style="text-align:right;">'
                      + (("-" if cancel else "") + f"{amt:,}") + '</td><td>' + _esc(r["pay_status"] or "") + '</td><td style="color:#B45309;">'
                      + _esc(note) + '</td></tr>')
