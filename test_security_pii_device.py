@@ -166,9 +166,26 @@ class DeviceAuthTest(unittest.TestCase):
                 pending = create_pending_login("admin_hq", "master", "", "", "127.0.0.1", "test-agent")
 
                 client = TestClient(main.app, base_url="https://testserver")
+                page = client.get("/device-verify", params={"pending": pending})
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("지점 선택", page.text)
+                self.assertIn("개인/공용 선택", page.text)
+                self.assertIn("기기 사용자명", page.text)
+
+                missing_name = client.post("/device-verify", data={
+                    "pending": pending,
+                    "code": code,
+                    "device_branch_code": "HQ",
+                    "device_kind": "personal",
+                    "device_user_name": "",
+                }, follow_redirects=False)
+                self.assertEqual(missing_name.status_code, 400)
+
                 resp = client.post("/device-verify", data={
                     "pending": pending,
                     "code": code,
+                    "device_branch_code": "HQ",
+                    "device_kind": "personal",
                     "device_user_name": "김철수 아이폰",
                 }, follow_redirects=False)
                 self.assertEqual(resp.status_code, 303)
@@ -188,11 +205,38 @@ class DeviceAuthTest(unittest.TestCase):
                 device = conn.execute("SELECT * FROM trusted_devices ORDER BY id DESC LIMIT 1").fetchone()
                 conn.close()
                 self.assertEqual(device["device_user_name"], "김철수 아이폰")
+                self.assertEqual(device["device_branch_code"], "HQ")
+                self.assertEqual(device["device_branch_name"], "본사/본부")
+                self.assertEqual(device["device_kind"], "personal")
                 self.assertEqual(hist["auth_method"], "device-auto")
                 self.assertEqual(hist["device_user_name"], "김철수 아이폰")
+                self.assertEqual(hist["device_branch_name"], "본사/본부")
+                self.assertEqual(hist["device_kind"], "personal")
+
+                shared_code = create_registration_code("admin_hq", "tester")
+                shared_pending = create_pending_login("admin_hq", "master", "", "", "127.0.0.1", "test-agent")
+                shared_resp = client.post("/device-verify", data={
+                    "pending": shared_pending,
+                    "code": shared_code,
+                    "device_branch_code": "HQ",
+                    "device_kind": "shared",
+                    "device_user_name": "",
+                }, follow_redirects=False)
+                self.assertEqual(shared_resp.status_code, 303)
+                conn = sqlite3.connect(db_path)
+                conn.row_factory = sqlite3.Row
+                shared_device = conn.execute("SELECT * FROM trusted_devices ORDER BY id DESC LIMIT 1").fetchone()
+                conn.close()
+                self.assertEqual(shared_device["device_kind"], "shared")
+                self.assertEqual(shared_device["device_user_name"], "")
+                self.assertEqual(main._device_actor_label(shared_device["device_user_name"], shared_device["device_kind"], shared_device["device_branch_name"]), "[공용] 본사/본부")
+                client.close()
+                client2.close()
         finally:
             db.USE_POSTGRES = old_pg
             db.DATABASE_URL = old_url
+            import gc
+            gc.collect()
             os.unlink(db_path)
 
 

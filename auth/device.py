@@ -61,6 +61,9 @@ def init_device_auth_db():
             login_id TEXT NOT NULL,
             role TEXT,
             branch_code TEXT,
+            device_branch_code TEXT,
+            device_branch_name TEXT,
+            device_kind TEXT,
             device_name TEXT,
             user_agent TEXT,
             created_at TEXT,
@@ -103,7 +106,13 @@ def init_device_auth_db():
         ("login_history", "device_id", "INTEGER"),
         ("login_history", "auth_method", "TEXT"),
         ("trusted_devices", "device_user_name", "TEXT"),
+        ("trusted_devices", "device_branch_code", "TEXT"),
+        ("trusted_devices", "device_branch_name", "TEXT"),
+        ("trusted_devices", "device_kind", "TEXT"),
         ("login_history", "device_user_name", "TEXT"),
+        ("login_history", "device_branch_code", "TEXT"),
+        ("login_history", "device_branch_name", "TEXT"),
+        ("login_history", "device_kind", "TEXT"),
     ):
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {ddl}")
@@ -176,17 +185,21 @@ def verify_registration_code(login_id: str, code: str, used_ip: str = "") -> boo
 
 def create_trusted_device(login_id: str, role: str = "", branch_code: str = "",
                           device_name: str = "", user_agent: str = "", client_ip: str = "",
-                          device_user_name: str = "") -> tuple:
+                          device_user_name: str = "", device_branch_code: str = "",
+                          device_branch_name: str = "", device_kind: str = "personal") -> tuple:
     """(평문 기기토큰, device_id) 반환. 평문은 쿠키에만 저장한다."""
     token = secrets.token_urlsafe(42)
     now = _now()
     expires = now + timedelta(days=DEVICE_TOKEN_DAYS)
+    kind = "shared" if str(device_kind or "").strip().lower() == "shared" else "personal"
     conn = get_conn()
     conn.execute(
-        "INSERT INTO trusted_devices (device_hash, login_id, role, branch_code, device_name, device_user_name, user_agent, "
-        "created_at, last_used_at, last_ip, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-        (device_token_hash(token), login_id, role or "", branch_code or "", (device_name or "")[:120],
-         (device_user_name or "")[:80], (user_agent or "")[:500], _iso(now), _iso(now), client_ip or "", _iso(expires))
+        "INSERT INTO trusted_devices (device_hash, login_id, role, branch_code, device_branch_code, device_branch_name, device_kind, "
+        "device_name, device_user_name, user_agent, created_at, last_used_at, last_ip, expires_at, revoked_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (device_token_hash(token), login_id, role or "", branch_code or "", (device_branch_code or "")[:80],
+         (device_branch_name or "")[:120], kind, (device_name or "")[:120], (device_user_name or "")[:80],
+         (user_agent or "")[:500], _iso(now), _iso(now), client_ip or "", _iso(expires))
     )
     conn.commit()
     row = conn.execute("SELECT id FROM trusted_devices WHERE device_hash=?", (device_token_hash(token),)).fetchone()

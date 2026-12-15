@@ -33,17 +33,18 @@
 
 **완료됨**: DB 비밀번호 교체(풀러 경유 SQL ALTER 불가 — 반드시 Supabase 대시보드 리셋 경로), RLS 20개 테이블, QR HMAC 서명, 마감 개인정보 마스킹, 마감 메뉴 숨김(복구: main.py `closing-group` 필터 한 줄 제거), 지점 IP 로그인 제한(auth/login.py BRANCH_IP_ALLOWLIST).
 
-**고객명 해시 마이그레이션(전환 단계 적용됨)**:
+**고객명 해시 마이그레이션(완료됨)**:
 - `PII_HMAC_KEY`는 로컬 `.env`와 Vercel Production에 등록됨. 값은 출력/커밋하지 않는다.
-- `payment_records.customer_name_hash`, `sales_records.customer_name_hash`, `closing_cash_lines.customer_hash`를 추가하고 운영 기존 행을 HMAC-SHA256으로 백필했다(`migrate_pii_hash.py backfill`). 구형 운영 코드가 계속 평문만 쓰는 배포 전 간극이 있으면 backfill을 한 번 더 실행한다.
+- `payment_records.customer_name_hash`, `sales_records.customer_name_hash`, `closing_cash_lines.customer_hash`를 추가하고 운영 기존 행을 HMAC-SHA256으로 백필했다(`migrate_pii_hash.py backfill`).
 - 신규 쓰기 경로는 평문 컬럼을 비우고 해시만 저장한다. 마감 비교/중복결제/지문/롤업은 `pii.py`의 정규화 키 또는 hash 컬럼을 사용한다. 신규 JSON 스냅샷과 change diff에는 고객명 평문을 저장하지 않는다.
-- **평문 원문은 아직 삭제하지 않음.** 기존 `customer_name`/`customer` 값과 기존 JSON 스냅샷 속 평문이 남아 있다. 며칠 검증 후 CSV 백업 여부를 사용자에게 확인하고, 승인되면 `migrate_pii_hash.py sanitize-json --yes`와 `scrub-plaintext --yes`를 실행한다. 둘 다 복구 불가.
+- **평문 원문 삭제 완료(2026-12-15, 사용자가 백업 없이 삭제 승인).** `payment_records`/`sales_records`/`closing_cash_lines`의 고객명 평문은 0건이고, 기존 결제/마감 JSON 스냅샷의 고객명도 해시로 치환했다. `closing_saves`에는 수정 금지 트리거가 있어 `migrate_pii_hash.py sanitize-json`이 해당 트리거를 일시 비활성화한 뒤 즉시 재활성화한다.
+- 결제/판매 고객 데이터에는 고객 연락처 컬럼이 없다. 문의/설문 연락처도 비어 있었다. 거래처 담당자 연락처(`vendor_master`)는 고객 개인정보가 아니므로 사용자 결정에 따라 유지한다.
 - `/master/security`에서 백필/평문 잔존/JSON 스냅샷 잔존 수치를 확인할 수 있다.
 
 **기기 인증/2단계 인증(적용됨)**:
 - `DEVICE_AUTH_SECRET`은 로컬 `.env`와 Vercel Production에 등록됨. 값은 출력/커밋하지 않는다.
-- 마스터/본사 계정은 최초 비밀번호 + 신뢰기기 2단계 인증이 강제된다. 6자리 1회용 코드는 `/master/security`에서 발급하고, 사용자는 `/device-verify` 또는 `/my-security`에서 코드와 기기 접속자명을 입력해 등록한다. 기기 토큰/등록코드는 DB에 HMAC 해시만 저장한다.
-- 등록된 브라우저는 이후 `/login`에서 신뢰기기 쿠키만으로 자동 접속한다. 자동 접속은 `auth_method='device-auto'`로 `login_history`에 남고, 계정과 기기 접속자명이 함께 저장된다. 접속 로그는 90일 보관 후 cleanup 대상이다. 로그아웃은 `/login?manual=1`로 보내 즉시 자동 재로그인되는 것을 막는다.
+- 마스터/본사 계정은 최초 비밀번호 + 신뢰기기 2단계 인증이 강제된다. 6자리 1회용 코드는 `/master/security`에서 발급하고, 사용자는 `/device-verify` 또는 `/my-security`에서 코드와 함께 A. 기기 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만 필수)을 등록한다. 기기 토큰/등록코드는 DB에 HMAC 해시만 저장한다.
+- 등록된 브라우저는 이후 `/login`에서 신뢰기기 쿠키만으로 자동 접속한다. 자동 접속은 `auth_method='device-auto'`로 `login_history`에 남고, 계정·기기 지점·개인/공용 구분·기기 사용자명이 함께 저장된다. 공용 기기는 개인 사용자명을 비우고 `[공용] 지점명`으로 표시한다. 접속 로그는 90일 보관 후 cleanup 대상이다. 로그아웃은 `/login?manual=1`로 보내 즉시 자동 재로그인되는 것을 막는다.
 - 일반 지점도 `/my-security`에서 기기를 등록할 수 있으며, 등록 기기가 있으면 지점 IP 제한을 우회할 수 있다. 기기 폐기 시 해당 기기 세션도 종료된다. 기기 인증 관련 시각은 UTC naive로 통일한다(로컬 PC KST와 Vercel UTC 혼용 방지).
 - 마스터/본사 하단 메뉴에는 `보안` 그룹이 있고 `등록코드 발급`(`/master/security`), `접속 기록`(`/master/login-history`), `내 기기`(`/my-security`)로 연결된다.
 - 마스터 복구용 코드는 필요할 때 CLI로 `auth.device.create_registration_code('admin_hq', 'cli-recovery')`를 실행해 `Downloads\inventory-sync_master_device_code.txt`에만 기록한다(커밋/대화 출력 금지). 등록코드는 24시간, 로그인 후 기기인증 대기 화면은 15분 유효하다.

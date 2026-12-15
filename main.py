@@ -4925,6 +4925,101 @@ def _normalized_device_user_name(value) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:80]
 
 
+def _normalized_device_kind(value) -> str:
+    kind = str(value or "").strip().lower()
+    return kind if kind in ("personal", "shared") else ""
+
+
+def _device_branch_choices(account: dict) -> list:
+    """기기가 실제 놓인 지점 선택지. 일반 지점 계정은 자기 지점만 고를 수 있다."""
+    account = account or {}
+    privileged = account.get("role") == "master" or account.get("branch_type") == "hq"
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT branch_code, branch_name FROM accounts "
+            "WHERE role='branch' AND branch_type='branch' AND branch_code IS NOT NULL AND branch_code<>'' "
+            "ORDER BY branch_name"
+        ).fetchall()
+    except Exception:
+        rows = []
+    finally:
+        conn.close()
+    choices = [{"code": str(r["branch_code"] or ""), "name": str(r["branch_name"] or r["branch_code"] or "")}
+               for r in rows if str(r["branch_code"] or "").strip()]
+    if privileged:
+        choices.insert(0, {"code": "HQ", "name": "본사/본부"})
+    else:
+        own_code = str(account.get("branch_code") or "").strip()
+        own_name = str(account.get("branch_name") or own_code).strip()
+        if own_code and own_code not in {c["code"] for c in choices}:
+            choices.insert(0, {"code": own_code, "name": own_name or own_code})
+        choices = [c for c in choices if c["code"] == own_code] or ([{"code": own_code, "name": own_name or own_code}] if own_code else [])
+    return choices
+
+
+def _validate_device_profile(account: dict, branch_code: str, device_kind: str, device_user_name: str):
+    choices = _device_branch_choices(account)
+    branch_code = str(branch_code or "").strip()
+    kind = _normalized_device_kind(device_kind)
+    device_user = _normalized_device_user_name(device_user_name)
+    choice_map = {c["code"]: c for c in choices}
+    if not branch_code or branch_code not in choice_map:
+        return None, "기기가 사용될 지점을 선택해 주세요."
+    if not kind:
+        return None, "기기 구분(개인/공용)을 선택해 주세요."
+    if kind == "personal" and not device_user:
+        return None, "개인 기기는 기기 사용자명을 입력해 주세요."
+    if kind == "shared":
+        device_user = ""
+    branch = choice_map[branch_code]
+    return {
+        "device_branch_code": branch["code"],
+        "device_branch_name": branch["name"],
+        "device_kind": kind,
+        "device_user_name": device_user,
+    }, ""
+
+
+def _device_actor_label(device_user_name: str = "", device_kind: str = "", device_branch_name: str = "") -> str:
+    user_name = _normalized_device_user_name(device_user_name)
+    if user_name:
+        return user_name
+    if str(device_kind or "") == "shared":
+        return "[공용] " + (str(device_branch_name or "").strip() or "지점미지정")
+    return "-"
+
+
+def _device_profile_form_fields(account: dict) -> str:
+    from html import escape as esc
+    choices = _device_branch_choices(account)
+    own_code = str((account or {}).get("branch_code") or "")
+    privileged = (account or {}).get("role") == "master" or (account or {}).get("branch_type") == "hq"
+    opts = ['<option value="">지점 선택</option>']
+    for c in choices:
+        selected = ' selected' if (not privileged and c["code"] == own_code) else ''
+        opts.append('<option value="' + esc(c["code"]) + '"' + selected + '>' + esc(c["name"]) + '</option>')
+    return (
+        '<div style="text-align:left;margin-bottom:12px;">'
+        '<label style="font-size:12px;color:#666;">A. 지점 선택 *</label>'
+        '<select name="device_branch_code" required style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-top:5px;">'
+        + "".join(opts) +
+        '</select></div>'
+        '<div style="text-align:left;margin-bottom:12px;">'
+        '<label style="font-size:12px;color:#666;display:block;margin-bottom:6px;">B. 개인/공용 선택 *</label>'
+        '<label style="font-size:14px;margin-right:16px;"><input type="radio" name="device_kind" value="personal" checked required '
+        'onclick="document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;block&quot;;document.getElementById(&quot;device-user-name&quot;).required=true;"> 개인</label>'
+        '<label style="font-size:14px;"><input type="radio" name="device_kind" value="shared" required '
+        'onclick="document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;none&quot;;document.getElementById(&quot;device-user-name&quot;).required=false;"> 공용</label>'
+        '</div>'
+        '<div id="device-user-wrap" style="text-align:left;margin-bottom:12px;">'
+        '<label style="font-size:12px;color:#666;">C. 기기 사용자명(개인 선택 시 필수)</label>'
+        '<input id="device-user-name" name="device_user_name" maxlength="80" placeholder="예: 김철수 아이폰" required '
+        'style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:15px;margin-top:5px;">'
+        '</div>'
+    )
+
+
 def _create_device_auto_session(dev: dict, client_ip: str = "", user_agent: str = "") -> str:
     """신뢰기기 쿠키만으로 세션을 만들고 접속 이력을 남긴다."""
     if not dev:
@@ -4943,7 +5038,9 @@ def _create_device_auto_session(dev: dict, client_ip: str = "", user_agent: str 
     return create_session(
         account["login_id"], account["role"], account.get("branch_code"), (user_agent or "")[:255],
         client_ip, account.get("branch_type"), device_id, "device-auto",
-        _normalized_device_user_name(dev.get("device_user_name"))
+        _normalized_device_user_name(dev.get("device_user_name")),
+        str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
+        str(dev.get("device_kind") or "")
     )
 
 
@@ -5058,12 +5155,16 @@ async def login_submit(request: Request, login_id: str = Form(...), password: st
         touch_device(int(dev["id"]), client_ip)
         token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
                                client_ip, account.get("branch_type"), int(dev["id"]), "password+device",
-                               _normalized_device_user_name(dev.get("device_user_name")))
+                               _normalized_device_user_name(dev.get("device_user_name")),
+                               str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
+                               str(dev.get("device_kind") or ""))
     elif dev:
         touch_device(int(dev["id"]), client_ip)
         token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
                                client_ip, account.get("branch_type"), int(dev["id"]), "password+device",
-                               _normalized_device_user_name(dev.get("device_user_name")))
+                               _normalized_device_user_name(dev.get("device_user_name")),
+                               str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
+                               str(dev.get("device_kind") or ""))
     else:
         token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
                                client_ip, account.get("branch_type"), None, "password")
@@ -5081,22 +5182,23 @@ async def logout(session_token: str = Cookie(default=None)):
     return resp
 
 
-def _device_verify_html(message: str = "", pending: str = "", error: bool = False) -> str:
+def _device_verify_html(message: str = "", pending: str = "", error: bool = False, account: Optional[dict] = None) -> str:
+    from html import escape as esc
     color = "#B91C1C" if error else "#166534"
-    msg_html = f'<div style="color:{color};font-size:13px;margin-bottom:12px;">{message}</div>' if message else ""
+    msg_html = f'<div style="color:{color};font-size:13px;margin-bottom:12px;">{esc(message)}</div>' if message else ""
+    profile_fields = _device_profile_form_fields(account or {}) if account else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>기기 인증</title>
-<style>body{{font-family:-apple-system,sans-serif;background:#f5f7fa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#fff;padding:30px;border-radius:16px;box-shadow:0 2px 12px rgba(0,0,0,.1);width:340px}}input{{width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd;border-radius:8px;font-size:20px;text-align:center;letter-spacing:8px;margin:8px 0 14px}}.btn{{width:100%;background:#1E2761;color:#fff;padding:13px;border:0;border-radius:8px;font-size:15px;cursor:pointer}}</style></head>
+<style>body{{font-family:-apple-system,sans-serif;background:#f5f7fa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#fff;padding:30px;border-radius:16px;box-shadow:0 2px 12px rgba(0,0,0,.1);width:380px}}input[name=code]{{width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd;border-radius:8px;font-size:20px;text-align:center;letter-spacing:8px;margin:8px 0 14px}}.btn{{width:100%;background:#1E2761;color:#fff;padding:13px;border:0;border-radius:8px;font-size:15px;cursor:pointer}}</style></head>
 <body><div class="card"><h2 style="color:#1E2761;text-align:center;margin-top:0;">🔐 기기 인증</h2>
-<p style="font-size:13px;color:#555;line-height:1.5;">비밀번호 확인은 완료됐습니다. 관리자에게 받은 <b>6자리 등록코드</b>와 이 기기를 사용하는 <b>접속자명</b>을 입력하면 이 브라우저가 신뢰 기기로 등록됩니다.</p>
+<p style="font-size:13px;color:#555;line-height:1.5;">비밀번호 확인은 완료됐습니다. 관리자에게 받은 <b>6자리 등록코드</b>를 입력하고, 이 기기의 <b>지점/개인·공용/사용자명</b>을 설정하면 이 브라우저가 신뢰 기기로 등록됩니다.</p>
 {msg_html}
-<form method="post" action="/device-verify"><input type="hidden" name="pending" value="{pending}">
+<form method="post" action="/device-verify"><input type="hidden" name="pending" value="{esc(pending)}">
 <label style="font-size:12px;color:#666;">등록코드</label>
 <input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" placeholder="000000" required>
-<label style="font-size:12px;color:#666;">기기 접속자명</label>
-<input name="device_user_name" maxlength="80" placeholder="예: 김철수 아이폰" required style="font-size:15px;text-align:left;letter-spacing:0;">
+{profile_fields}
 <button class="btn" type="submit">이 기기 등록하고 로그인</button></form>
-<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 입력한 접속자명이 함께 남습니다. 코드는 1회용이며 24시간 동안만 유효하지만, 이 인증 화면은 로그인 후 15분만 유효합니다. 시간이 지나면 다시 로그인해 새 인증 화면을 열어주세요. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
+<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 지점·기기구분·사용자명이 함께 남습니다. 공용 기기는 개인 사용자명을 입력하지 않습니다. 코드는 1회용이며 24시간 동안만 유효하지만, 이 인증 화면은 로그인 후 15분만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
 </div></body></html>"""
 
 
@@ -5105,31 +5207,36 @@ async def device_verify_page(pending: str = ""):
     pd = get_pending_login(pending)
     if not pd:
         return HTMLResponse(_device_verify_html("인증 화면의 유효시간(15분)이 지났습니다. 등록코드는 그대로 두고, 다시 로그인한 뒤 새 인증 화면에서 입력해 주세요.", "", True), status_code=400)
-    return HTMLResponse(_device_verify_html("", pending))
+    return HTMLResponse(_device_verify_html("", pending, account=pd))
 
 
 @app.post("/device-verify", response_class=HTMLResponse)
 async def device_verify_submit(request: Request, pending: str = Form(...), code: str = Form(...),
-                               device_user_name: str = Form(...)):
+                               device_branch_code: str = Form(...), device_kind: str = Form(...),
+                               device_user_name: str = Form("")):
     pd = get_pending_login(pending)
     if not pd:
         return HTMLResponse(_device_verify_html("인증 화면의 유효시간(15분)이 지났습니다. 등록코드는 그대로 두고, 다시 로그인한 뒤 새 인증 화면에서 입력해 주세요.", "", True), status_code=400)
     if int(pd.get("attempts") or 0) >= 6:
         consume_pending_login(pending)
         return HTMLResponse(_device_verify_html("코드 입력 시도가 너무 많습니다. 다시 로그인해 주세요.", "", True), status_code=429)
-    device_user = _normalized_device_user_name(device_user_name)
-    if not device_user:
-        return HTMLResponse(_device_verify_html("기기 접속자명을 입력해 주세요.", pending, True), status_code=400)
+    profile, profile_error = _validate_device_profile(pd, device_branch_code, device_kind, device_user_name)
+    if profile_error:
+        return HTMLResponse(_device_verify_html(profile_error, pending, True, account=pd), status_code=400)
+    device_user = profile["device_user_name"]
     client_ip = request.client.host if request.client else pd.get("client_ip", "")
     if not verify_registration_code(pd["login_id"], code, client_ip):
         increment_pending_attempt(pending)
-        return HTMLResponse(_device_verify_html("등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", pending, True), status_code=401)
+        return HTMLResponse(_device_verify_html("등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", pending, True, account=pd), status_code=401)
     ua = request.headers.get("user-agent", "")[:500]
     device_token, device_id = create_trusted_device(pd["login_id"], pd.get("role") or "", pd.get("branch_code") or "",
-                                                    "등록 브라우저", ua, client_ip, device_user)
+                                                    "등록 브라우저", ua, client_ip, device_user,
+                                                    profile["device_branch_code"], profile["device_branch_name"],
+                                                    profile["device_kind"])
     consume_pending_login(pending)
     token = create_session(pd["login_id"], pd.get("role") or "", pd.get("branch_code"), ua[:255], client_ip,
-                           pd.get("branch_type"), device_id, "password+device-enroll", device_user)
+                           pd.get("branch_type"), device_id, "password+device-enroll", device_user,
+                           profile["device_branch_code"], profile["device_branch_name"], profile["device_kind"])
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     resp.set_cookie(key=DEVICE_COOKIE_NAME, value=device_token, max_age=DEVICE_TOKEN_DAYS * 24 * 3600,
@@ -5151,25 +5258,28 @@ def _my_security_page(user: dict, session_token: str, message: str = "", error: 
         h.append('<div class="card" style="color:' + color + ';font-weight:bold;">' + esc(message) + '</div>')
     active_count = active_device_count(user["login_id"])
     h.append('<div class="card" style="font-size:13px;line-height:1.6;">'
-             '신뢰 기기로 등록하면 다음 접속부터 해당 브라우저에서 자동 로그인되며, 접속기록에 입력한 접속자명이 남습니다. '
+             '신뢰 기기로 등록하면 다음 접속부터 해당 브라우저에서 자동 로그인되며, 접속기록에 지점·개인/공용 구분·사용자명이 남습니다. '
              '현재 이 계정의 사용 중인 기기는 <b>' + str(active_count) + '대</b>입니다. '
              '기기 등록에는 본사/마스터가 발급한 6자리 1회용 코드가 필요합니다. 고객 QR 스캔은 이 로그인과 무관하게 계속 동작합니다.</div>')
     h.append('<div class="card"><h3 style="margin-top:0;">이 브라우저 등록</h3>'
-             '<form method="post" action="/my-security/enroll" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
-             '<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6자리 코드" required style="width:150px;text-align:center;font-size:18px;letter-spacing:4px;">'
-             '<input name="device_user_name" maxlength="80" placeholder="기기 접속자명(예: 김철수 아이폰)" required style="width:260px;">'
+             '<form method="post" action="/my-security/enroll" style="max-width:430px;">'
+             '<label style="font-size:12px;color:#666;">6자리 등록코드</label>'
+             '<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6자리 코드" required style="width:150px;text-align:center;font-size:18px;letter-spacing:4px;display:block;margin:5px 0 12px;">'
+             + _device_profile_form_fields(user) +
              '<button class="btn" type="submit">기기 등록</button></form></div>')
     h.append('<div class="card"><h3 style="margin-top:0;">내 등록 기기</h3>')
     if not rows:
         h.append('<div style="font-size:13px;color:#666;">등록된 기기가 없습니다.</div>')
     else:
-        h.append('<table style="font-size:12px;"><thead><tr><th>접속자명</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
+        h.append('<table style="font-size:12px;"><thead><tr><th>지점</th><th>구분</th><th>사용자명</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
         for d in rows:
             dd = dict(d)
             revoked = bool(dd.get("revoked_at"))
+            kind = '공용' if dd.get("device_kind") == 'shared' else ('개인' if dd.get("device_kind") == 'personal' else '-')
+            actor = _device_actor_label(dd.get("device_user_name"), dd.get("device_kind"), dd.get("device_branch_name"))
             btn = '' if revoked else ('<form method="post" action="/my-security/revoke-device"><input type="hidden" name="device_id" value="'
                                       + str(int(dd.get("id") or 0)) + '"><button class="btn" style="background:#B91C1C;padding:4px 8px;font-size:11px;" type="submit">폐기</button></form>')
-            h.append('<tr><td>' + esc(str(dd.get("device_user_name") or '-')) + '</td><td>' + esc(str(dd.get("created_at") or "")[:16]) + '</td><td>' + esc(str(dd.get("last_used_at") or "")[:16])
+            h.append('<tr><td>' + esc(str(dd.get("device_branch_name") or '-')) + '</td><td>' + kind + '</td><td>' + esc(actor) + '</td><td>' + esc(str(dd.get("created_at") or "")[:16]) + '</td><td>' + esc(str(dd.get("last_used_at") or "")[:16])
                      + '</td><td>' + esc(str(dd.get("last_ip") or "")) + '</td><td>' + ('폐기됨' if revoked else '사용중') + '</td><td>' + btn + '</td></tr>')
         h.append('</tbody></table>')
     h.append('</div>')
@@ -5186,19 +5296,23 @@ async def my_security_page(session_token: str = Cookie(default=None)):
 
 @app.post("/my-security/enroll", response_class=HTMLResponse)
 async def my_security_enroll(request: Request, session_token: str = Cookie(default=None), code: str = Form(...),
-                             device_user_name: str = Form(...)):
+                             device_branch_code: str = Form(...), device_kind: str = Form(...),
+                             device_user_name: str = Form("")):
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-    device_user = _normalized_device_user_name(device_user_name)
-    if not device_user:
-        return _my_security_page(user, session_token or "", "기기 접속자명을 입력해 주세요.", True)
+    profile, profile_error = _validate_device_profile(user, device_branch_code, device_kind, device_user_name)
+    if profile_error:
+        return _my_security_page(user, session_token or "", profile_error, True)
+    device_user = profile["device_user_name"]
     client_ip = request.client.host if request.client else ""
     if not verify_registration_code(user["login_id"], code, client_ip):
         return _my_security_page(user, session_token or "", "등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", True)
     ua = request.headers.get("user-agent", "")[:500]
     device_token, device_id = create_trusted_device(user["login_id"], user.get("role") or "", user.get("branch_code") or "",
-                                                    "사용자 등록 브라우저", ua, client_ip, device_user)
+                                                    "사용자 등록 브라우저", ua, client_ip, device_user,
+                                                    profile["device_branch_code"], profile["device_branch_name"],
+                                                    profile["device_kind"])
     conn = get_conn()
     conn.execute("UPDATE sessions SET device_id=? WHERE session_token=?", (device_id, session_token))
     conn.commit()
@@ -17367,8 +17481,9 @@ async def master_login_history_page(
         query += " AND login_id=?"
         params.append(filter_login_id)
     if filter_device_user:
-        query += " AND device_user_name LIKE ?"
-        params.append(f"%{filter_device_user.strip()}%")
+        query += " AND (device_user_name LIKE ? OR device_branch_name LIKE ?)"
+        like_device_user = f"%{filter_device_user.strip()}%"
+        params.extend([like_device_user, like_device_user])
     if date_filter:
         query += " AND logged_in_at LIKE ?"
         params.append(f"{date_filter}%")
@@ -17398,7 +17513,7 @@ async def master_login_history_page(
     from html import escape as esc
     rows_html = ""
     if not logs:
-        rows_html = '<tr><td colspan="8" style="text-align:center;padding:20px;color:#888;">접속 이력 없음</td></tr>'
+        rows_html = '<tr><td colspan="9" style="text-align:center;padding:20px;color:#888;">접속 이력 없음</td></tr>'
     else:
         auth_labels = {
             "device-auto": "기기 자동접속",
@@ -17414,12 +17529,15 @@ async def master_login_history_page(
             trusted = ("#" + str(did)) if did else "-"
             auth_method = lgd.get("auth_method") or "password"
             auth_label = auth_labels.get(auth_method, auth_method)
-            device_user = esc(str(lgd.get("device_user_name") or "-"))
+            device_user = esc(_device_actor_label(lgd.get("device_user_name"), lgd.get("device_kind"), lgd.get("device_branch_name")))
+            device_branch = esc(str(lgd.get("device_branch_name") or "-"))
+            device_kind = "공용" if lgd.get("device_kind") == "shared" else ("개인" if lgd.get("device_kind") == "personal" else "-")
             rows_html += f"""
             <tr>
               <td style="font-size:12px;">{to_kst_str(lg['logged_in_at'])}</td>
               <td>{esc(str(lg['login_id']))}</td>
               <td>{device_user}</td>
+              <td style="font-size:11px;">{device_branch}<div style="font-size:10px;color:#888;">{device_kind}</div></td>
               <td>{esc(str(lg['role'] or '-'))}</td>
               <td style="font-size:11px;color:#888;" title="{esc(device_raw)}">{esc(device_short)}</td>
               <td style="font-size:12px;">{esc(str(lg['client_ip'] or '-'))}</td>
@@ -17444,8 +17562,8 @@ async def master_login_history_page(
           <select name="filter_login_id" style="margin-top:4px;">{login_id_options}</select>
         </div>
         <div style="flex:1;min-width:140px;">
-          <label style="font-size:12px;color:#888;">접속자명</label>
-          <input name="filter_device_user" value="{esc(filter_device_user)}" placeholder="기기 접속자명" style="margin-top:4px;">
+          <label style="font-size:12px;color:#888;">사용자명/기기지점</label>
+          <input name="filter_device_user" value="{esc(filter_device_user)}" placeholder="사용자명 또는 지점" style="margin-top:4px;">
         </div>
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">날짜</label>
@@ -17460,7 +17578,7 @@ async def master_login_history_page(
       <p style="font-size:13px;color:#888;margin-bottom:12px;">{len(logs)}건 (최근 300건까지 표시)</p>
       <table>
         <thead><tr>
-          <th>접속시각</th><th>계정</th><th>접속자명</th><th>역할</th><th>기기정보</th><th>IP</th><th>신뢰기기</th><th>인증방식</th>
+          <th>접속시각</th><th>계정</th><th>사용자명</th><th>기기지점/구분</th><th>역할</th><th>기기정보</th><th>IP</th><th>신뢰기기</th><th>인증방식</th>
         </tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
@@ -21148,7 +21266,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
     h.append('<div class="card" style="border-left:4px solid #1E2761;font-size:13px;line-height:1.65;">'
              '<b>현재 적용 상태</b><br>'
              '✅ DB 비밀번호 교체 · Supabase RLS 활성화 · QR HMAC 서명 검증 · 마감 화면 고객명 마스킹 · 지점 IP 로그인 제한<br>'
-             '✅ 고객명 해시 컬럼 백필 완료, 신규 저장은 해시 우선 · ⏳ 기존 평문 원문 삭제는 CSV 백업 승인 후 실행<br>'
+             '✅ 고객명 평문 원문 삭제 완료 · 해시만 보관<br>'
              '✅ 마스터/본사 계정은 비밀번호 + 신뢰 기기 2단계 인증 · ✅ 고객 QR 스캔은 로그인 없이 계속 동작'
              '</div>')
 
@@ -21170,7 +21288,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
                  '<td style="color:' + color + ';font-weight:bold;">' + state + '</td></tr>')
     h.append('</tbody></table></div>'
              '<div style="font-size:12px;color:#666;margin-top:8px;">JSON 스냅샷 잔여: 결제 스냅샷 ' + str(snap_cnt) + '개 · 마감 저장본 ' + str(closing_snap_cnt) + '개. '
-             '평문 값이 남은 스냅샷만 계산한 수치입니다. 이 파일들도 평문 삭제 단계에서 함께 해시로 치환해야 합니다. 신규 스냅샷은 평문 없이 저장됩니다.</div></div>')
+             '평문 값이 남은 스냅샷만 계산한 수치입니다. 기존 스냅샷의 고객명도 해시로 치환했으며, 신규 스냅샷은 평문 없이 저장됩니다.</div></div>')
 
     if issued_code:
         h.append('<div class="card" style="background:#FFFBEB;border:1px solid #F59E0B;">'
@@ -21186,7 +21304,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
         label = lid + ' (' + str(a.get("role") or '') + (', 본사' if a.get("branch_type") == 'hq' else '') + ')'
         h.append('<option value="' + esc(lid) + '">' + esc(label) + '</option>')
     h.append('</select></div><button class="btn" type="submit">1회용 코드 발급</button></form>'
-             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드와 기기 접속자명을 입력하면 그 브라우저에 180일 기기 토큰이 저장되고, 이후 해당 브라우저는 자동 접속됩니다. 접속기록에는 계정과 입력한 접속자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 마스터/본사 계정만 최초 등록 시 2단계 인증이 강제됩니다.</div></div>')
+             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 마스터/본사 계정만 최초 등록 시 2단계 인증이 강제됩니다.</div></div>')
 
     h.append('<div class="card"><h3 style="margin-top:0;">3. 등록 기기 관리</h3>')
     h.append('<div style="font-size:13px;margin-bottom:10px;">전체 등록기기 <b>' + str(total_devices) + '대</b> · 사용중 <b style="color:#166534;">' + str(total_active_devices) + '대</b></div>')
@@ -21203,13 +21321,15 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
     else:
         from datetime import timezone as _tz
         now_iso = datetime.now(_tz.utc).replace(tzinfo=None).isoformat()
-        h.append('<div class="table-scroll-wrap"><table style="font-size:12px;min-width:1000px;"><thead><tr><th>계정</th><th>접속자명</th><th>기기</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
+        h.append('<div class="table-scroll-wrap"><table style="font-size:12px;min-width:1120px;"><thead><tr><th>계정</th><th>지점</th><th>구분</th><th>사용자명</th><th>기기</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
         for d in devices[:100]:
             revoked = bool(d.get("revoked_at"))
             expired = (not revoked) and str(d.get("expires_at") or "") < now_iso
             ua = str(d.get("user_agent") or "")
             device_label = str(d.get("device_name") or "등록 브라우저")
-            device_user = str(d.get("device_user_name") or "-")
+            device_user = _device_actor_label(d.get("device_user_name"), d.get("device_kind"), d.get("device_branch_name"))
+            device_branch = str(d.get("device_branch_name") or "-")
+            device_kind = "공용" if d.get("device_kind") == "shared" else ("개인" if d.get("device_kind") == "personal" else "-")
             revoke_btn = ''
             if not revoked:
                 revoke_btn = ('<form method="post" action="/master/security/revoke-device" onsubmit="return confirm(&quot;이 기기를 폐기할까요? 해당 기기의 로그인 세션도 함께 종료됩니다.&quot;);">'
@@ -21222,6 +21342,8 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
             else:
                 status_text, status_color = '사용중', '#166534'
             h.append('<tr><td>' + esc(str(d.get("login_id") or "")) + '</td>'
+                     '<td>' + esc(device_branch) + '</td>'
+                     '<td>' + device_kind + '</td>'
                      '<td>' + esc(device_user) + '</td>'
                      '<td>' + esc(device_label) + '<div style="font-size:10px;color:#888;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(ua[:110]) + '</div></td>'
                      '<td>' + esc(str(d.get("created_at") or "")[:16]) + '</td>'
@@ -21234,7 +21356,6 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
 
     h.append('<div class="card"><h3 style="margin-top:0;">4. 남은 작업</h3><ol style="font-size:13px;line-height:1.7;margin-bottom:0;">'
              '<li>배포 후 며칠간 마감/중복결제/결제 수정 반영이 정상인지 확인합니다.</li>'
-             '<li>확인 후 고객명 CSV 백업 여부를 결정하고, 승인되면 평문 원문과 기존 JSON 스냅샷을 해시로 치환합니다.</li>'
              '<li>인쇄된 구형 QR 교체가 끝나면 QR_REQUIRE_SIGNATURE=1을 설정해 무서명 QR을 차단합니다.</li>'
              '</ol></div>')
     return "".join(h)
