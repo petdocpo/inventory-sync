@@ -1,7 +1,8 @@
 """등록 기기 기반 2단계 인증(비밀번호 + 신뢰 기기).
 
 - 마스터가 계정별 6자리 1회용 등록코드를 발급한다.
-- 사용자는 비밀번호 확인 후 코드를 입력해 현재 브라우저를 등록한다.
+- 사용자는 비밀번호 확인 후 코드와 기기 접속자명을 입력해 현재 브라우저를 등록한다.
+- 등록된 브라우저는 이후 기기 토큰으로 자동 접속하고, 접속 이력에는 계정과 접속자명이 함께 남는다.
 - 기기 토큰은 쿠키에만 저장하고 DB에는 HMAC 해시만 저장한다.
 - QR 스캔 경로는 애초에 로그인 대상이 아니며 이 모듈과 무관하게 계속 무로그인으로 동작한다.
 """
@@ -22,7 +23,9 @@ MAX_CODE_ATTEMPTS = 8
 
 
 def _now() -> datetime:
-    return datetime.now()
+    # 서버리스/로컬 PC의 시스템 시간대가 달라도 비교가 어긋나지 않도록 UTC naive로 통일한다.
+    from datetime import timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _iso(dt: datetime) -> str:
@@ -99,6 +102,8 @@ def init_device_auth_db():
         ("sessions", "device_id", "INTEGER"),
         ("login_history", "device_id", "INTEGER"),
         ("login_history", "auth_method", "TEXT"),
+        ("trusted_devices", "device_user_name", "TEXT"),
+        ("login_history", "device_user_name", "TEXT"),
     ):
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {ddl}")
@@ -170,17 +175,18 @@ def verify_registration_code(login_id: str, code: str, used_ip: str = "") -> boo
 
 
 def create_trusted_device(login_id: str, role: str = "", branch_code: str = "",
-                          device_name: str = "", user_agent: str = "", client_ip: str = "") -> tuple:
+                          device_name: str = "", user_agent: str = "", client_ip: str = "",
+                          device_user_name: str = "") -> tuple:
     """(평문 기기토큰, device_id) 반환. 평문은 쿠키에만 저장한다."""
     token = secrets.token_urlsafe(42)
     now = _now()
     expires = now + timedelta(days=DEVICE_TOKEN_DAYS)
     conn = get_conn()
     conn.execute(
-        "INSERT INTO trusted_devices (device_hash, login_id, role, branch_code, device_name, user_agent, "
-        "created_at, last_used_at, last_ip, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        "INSERT INTO trusted_devices (device_hash, login_id, role, branch_code, device_name, device_user_name, user_agent, "
+        "created_at, last_used_at, last_ip, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         (device_token_hash(token), login_id, role or "", branch_code or "", (device_name or "")[:120],
-         (user_agent or "")[:500], _iso(now), _iso(now), client_ip or "", _iso(expires))
+         (device_user_name or "")[:80], (user_agent or "")[:500], _iso(now), _iso(now), client_ip or "", _iso(expires))
     )
     conn.commit()
     row = conn.execute("SELECT id FROM trusted_devices WHERE device_hash=?", (device_token_hash(token),)).fetchone()
@@ -225,6 +231,27 @@ def active_device_count(login_id: str) -> int:
     ).fetchone()
     conn.close()
     return int((row["c"] if row else 0) or 0)
+
+
+def device_counts_by_login() -> Dict[str, Dict[str, int]]:
+    """계정별 등록기기 수를 정확히 계산한다. active는 미폐기·미만료 기준."""
+    now_s = _iso(_now())
+    conn = get_conn()
+    rows = conn.execute("SELECT login_id, revoked_at, expires_at FROM trusted_devices").fetchall()
+    conn.close()
+    counts: Dict[str, Dict[str, int]] = {}
+    for row in rows:
+        d = dict(row)
+        login_id = str(d.get("login_id") or "")
+        item = counts.setdefault(login_id, {"total": 0, "active": 0, "revoked": 0, "expired": 0})
+        item["total"] += 1
+        if d.get("revoked_at"):
+            item["revoked"] += 1
+        elif str(d.get("expires_at") or "") >= now_s:
+            item["active"] += 1
+        else:
+            item["expired"] += 1
+    return counts
 
 
 def list_devices() -> List[Dict]:

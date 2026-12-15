@@ -323,7 +323,7 @@ def authenticate(login_id: str, password: str, client_ip: str = "", allow_ip_byp
     return dict(row)
 
 
-def create_session(login_id: str, role: str, branch_code: Optional[str], device_info: str = "", client_ip: str = "", branch_type: Optional[str] = None, device_id: Optional[int] = None, auth_method: str = "password") -> str:
+def create_session(login_id: str, role: str, branch_code: Optional[str], device_info: str = "", client_ip: str = "", branch_type: Optional[str] = None, device_id: Optional[int] = None, auth_method: str = "password", device_user_name: str = "") -> str:
     token = secrets.token_urlsafe(32)
     expires = (datetime.now() + timedelta(days=7)).isoformat()
     conn = get_conn()
@@ -332,8 +332,8 @@ def create_session(login_id: str, role: str, branch_code: Optional[str], device_
         (token, login_id, role, branch_code, expires, branch_type, device_id)
     )
     conn.execute(
-        "INSERT INTO login_history (login_id, role, branch_code, device_info, client_ip, logged_in_at, device_id, auth_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (login_id, role, branch_code, device_info, client_ip, datetime.now().isoformat(), device_id, auth_method or "password")
+        "INSERT INTO login_history (login_id, role, branch_code, device_info, client_ip, logged_in_at, device_id, auth_method, device_user_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (login_id, role, branch_code, device_info, client_ip, datetime.now().isoformat(), device_id, auth_method or "password", (device_user_name or "")[:80])
     )
     conn.commit()
     conn.close()

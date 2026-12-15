@@ -91,6 +91,110 @@ class DeviceAuthTest(unittest.TestCase):
             db.DATABASE_URL = old_url
             os.unlink(db_path)
 
+    def test_device_user_name_counts_and_auto_login_history(self):
+        import db
+        from auth.device import (init_device_auth_db, create_trusted_device, get_device_by_token,
+                                 device_counts_by_login)
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        old_pg = db.USE_POSTGRES
+        old_url = db.DATABASE_URL
+        try:
+            db.USE_POSTGRES = False
+            db.DATABASE_URL = None
+            with mock.patch.dict(os.environ, {"QR_DB_PATH": db_path}, clear=False):
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT UNIQUE, password TEXT, role TEXT, branch_code TEXT, branch_name TEXT, branch_type TEXT)")
+                conn.execute("INSERT INTO accounts (login_id, password, role, branch_code, branch_name, branch_type) VALUES ('admin_hq', 'x', 'master', NULL, NULL, NULL)")
+                conn.execute("CREATE TABLE sessions (session_token TEXT PRIMARY KEY, login_id TEXT, role TEXT, branch_code TEXT, expires_at TEXT, branch_type TEXT)")
+                conn.execute("CREATE TABLE login_history (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT, role TEXT, branch_code TEXT, device_info TEXT, client_ip TEXT, logged_in_at TEXT)")
+                conn.commit()
+                conn.close()
+
+                init_device_auth_db()
+                token, device_id = create_trusted_device(
+                    "admin_hq", "master", "", "테스트 기기", "ua", "127.0.0.1", "김철수 아이폰"
+                )
+                dev = get_device_by_token(token)
+                self.assertEqual(dev["device_user_name"], "김철수 아이폰")
+                counts = device_counts_by_login()
+                self.assertEqual(counts["admin_hq"]["active"], 1)
+                self.assertEqual(counts["admin_hq"]["total"], 1)
+
+                auto_token = main._create_device_auto_session(dev, "127.0.0.1", "auto-test-agent")
+                self.assertTrue(auto_token)
+
+                conn = sqlite3.connect(db_path)
+                conn.row_factory = sqlite3.Row
+                hist = conn.execute("SELECT * FROM login_history ORDER BY id DESC LIMIT 1").fetchone()
+                sess = conn.execute("SELECT * FROM sessions WHERE session_token=?", (auto_token,)).fetchone()
+                conn.close()
+                self.assertEqual(hist["auth_method"], "device-auto")
+                self.assertEqual(hist["device_user_name"], "김철수 아이폰")
+                self.assertEqual(hist["device_id"], device_id)
+                self.assertIsNotNone(sess)
+        finally:
+            db.USE_POSTGRES = old_pg
+            db.DATABASE_URL = old_url
+            os.unlink(db_path)
+
+    def test_device_verify_then_trusted_device_auto_login_flow(self):
+        import db
+        from fastapi.testclient import TestClient
+        from auth.device import (init_device_auth_db, create_registration_code, create_pending_login,
+                                 DEVICE_COOKIE_NAME)
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        old_pg = db.USE_POSTGRES
+        old_url = db.DATABASE_URL
+        try:
+            db.USE_POSTGRES = False
+            db.DATABASE_URL = None
+            with mock.patch.dict(os.environ, {"QR_DB_PATH": db_path}, clear=False):
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT UNIQUE, password TEXT, role TEXT, branch_code TEXT, branch_name TEXT, branch_type TEXT)")
+                conn.execute("INSERT INTO accounts (login_id, password, role, branch_code, branch_name, branch_type) VALUES ('admin_hq', 'x', 'master', NULL, NULL, NULL)")
+                conn.execute("CREATE TABLE sessions (session_token TEXT PRIMARY KEY, login_id TEXT, role TEXT, branch_code TEXT, expires_at TEXT, branch_type TEXT)")
+                conn.execute("CREATE TABLE login_history (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT, role TEXT, branch_code TEXT, device_info TEXT, client_ip TEXT, logged_in_at TEXT)")
+                conn.commit()
+                conn.close()
+
+                init_device_auth_db()
+                code = create_registration_code("admin_hq", "tester")
+                pending = create_pending_login("admin_hq", "master", "", "", "127.0.0.1", "test-agent")
+
+                client = TestClient(main.app, base_url="https://testserver")
+                resp = client.post("/device-verify", data={
+                    "pending": pending,
+                    "code": code,
+                    "device_user_name": "김철수 아이폰",
+                }, follow_redirects=False)
+                self.assertEqual(resp.status_code, 303)
+                device_cookie = resp.cookies.get(DEVICE_COOKIE_NAME)
+                self.assertTrue(device_cookie)
+
+                client2 = TestClient(main.app, base_url="https://testserver")
+                client2.cookies.set(DEVICE_COOKIE_NAME, device_cookie)
+                resp2 = client2.get("/login", follow_redirects=False)
+                self.assertEqual(resp2.status_code, 303)
+                self.assertEqual(resp2.headers.get("location"), "/")
+                self.assertTrue(resp2.cookies.get("session_token"))
+
+                conn = sqlite3.connect(db_path)
+                conn.row_factory = sqlite3.Row
+                hist = conn.execute("SELECT * FROM login_history ORDER BY id DESC LIMIT 1").fetchone()
+                device = conn.execute("SELECT * FROM trusted_devices ORDER BY id DESC LIMIT 1").fetchone()
+                conn.close()
+                self.assertEqual(device["device_user_name"], "김철수 아이폰")
+                self.assertEqual(hist["auth_method"], "device-auto")
+                self.assertEqual(hist["device_user_name"], "김철수 아이폰")
+        finally:
+            db.USE_POSTGRES = old_pg
+            db.DATABASE_URL = old_url
+            os.unlink(db_path)
+
 
 class QrSigningTest(unittest.TestCase):
     def test_signature_check_generates_and_accepts_signature(self):

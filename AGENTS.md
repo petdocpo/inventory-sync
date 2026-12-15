@@ -42,9 +42,11 @@
 
 **기기 인증/2단계 인증(적용됨)**:
 - `DEVICE_AUTH_SECRET`은 로컬 `.env`와 Vercel Production에 등록됨. 값은 출력/커밋하지 않는다.
-- 마스터/본사 계정은 비밀번호 + 신뢰기기 2단계 인증이 강제된다. 6자리 1회용 코드는 `/master/security`에서 발급하고, 사용자는 `/device-verify` 또는 `/my-security`에서 등록한다. 기기 토큰/등록코드는 DB에 HMAC 해시만 저장한다.
-- 일반 지점도 `/my-security`에서 기기를 등록할 수 있으며, 등록 기기가 있으면 지점 IP 제한을 우회할 수 있다(비밀번호는 여전히 필요). 기기 폐기 시 해당 기기 세션도 종료된다.
-- 초기 부트스트랩 코드는 `C:\Users\PETDOC\Downloads\inventory-sync_device_bootstrap_codes.txt`에만 기록했다(커밋 금지, 사용 후 삭제). 24시간 후 만료되면 master 계정 로그인 복구를 위해 새 코드를 CLI로 발급해야 한다.
+- 마스터/본사 계정은 최초 비밀번호 + 신뢰기기 2단계 인증이 강제된다. 6자리 1회용 코드는 `/master/security`에서 발급하고, 사용자는 `/device-verify` 또는 `/my-security`에서 코드와 기기 접속자명을 입력해 등록한다. 기기 토큰/등록코드는 DB에 HMAC 해시만 저장한다.
+- 등록된 브라우저는 이후 `/login`에서 신뢰기기 쿠키만으로 자동 접속한다. 자동 접속은 `auth_method='device-auto'`로 `login_history`에 남고, 계정과 기기 접속자명이 함께 저장된다. 접속 로그는 90일 보관 후 cleanup 대상이다. 로그아웃은 `/login?manual=1`로 보내 즉시 자동 재로그인되는 것을 막는다.
+- 일반 지점도 `/my-security`에서 기기를 등록할 수 있으며, 등록 기기가 있으면 지점 IP 제한을 우회할 수 있다. 기기 폐기 시 해당 기기 세션도 종료된다. 기기 인증 관련 시각은 UTC naive로 통일한다(로컬 PC KST와 Vercel UTC 혼용 방지).
+- 마스터/본사 하단 메뉴에는 `보안` 그룹이 있고 `등록코드 발급`(`/master/security`), `접속 기록`(`/master/login-history`), `내 기기`(`/my-security`)로 연결된다.
+- 마스터 복구용 코드는 필요할 때 CLI로 `auth.device.create_registration_code('admin_hq', 'cli-recovery')`를 실행해 `Downloads\inventory-sync_master_device_code.txt`에만 기록한다(커밋/대화 출력 금지). 등록코드는 24시간, 로그인 후 기기인증 대기 화면은 15분 유효하다.
 - 고객 QR `/scan` 흐름은 로그인/기기 인증 대상이 아니며 계속 무로그인으로 동작한다.
 
 **잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log 보관 7일 → 30일+ 권장. QR_REQUIRE_SIGNATURE=1은 인쇄 QR 교체 후 설정.
