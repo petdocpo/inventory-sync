@@ -231,6 +231,34 @@ def delete_branch(branch_code: str) -> Optional[str]:
     return None
 
 
+# ── 지점 계정 IP 접속 제한 (2026-12-15 사용자 제공 목록) ──
+# role='branch' 계정 중 아래 등록된 지점은 해당 매장 IP에서만 로그인 가능.
+# 미등록 지점/운영 계정(admin_op*, 테스트용지점)과 master/hq 역할은 제한 없음.
+# 주의: 매장 IP가 유동IP로 바뀌면 해당 지점 로그인이 막히므로 사용자 확인 후 갱신한다.
+BRANCH_IP_ALLOWLIST = {
+    "경기 김포점": {"220.126.6.62", "121.143.161.104"},
+    "경기 광주점": {"221.153.233.90"},
+    "경기 화성1호점": {"220.78.2.169"},
+    "경기 화성2호점": {"220.88.91.163", "59.13.52.56"},
+    "경기 양주점": {"119.193.178.101"},
+    "경기 용인점": {"211.54.84.67"},
+    "경기 일산점": {"218.148.173.53", "218.148.255.224"},
+    "세종점": {"118.42.86.185", "59.27.65.249"},
+    "김해점": {"222.97.62.118"},
+    "부산점": {"14.42.133.235"},
+}
+
+
+def branch_ip_blocked(role, branch_name, client_ip) -> bool:
+    """지점 계정의 IP 차단 여부 — 제한 대상이 아니면 False."""
+    if role != "branch":
+        return False
+    allowed = BRANCH_IP_ALLOWLIST.get((branch_name or "").strip())
+    if not allowed:
+        return False
+    return (client_ip or "") not in allowed
+
+
 def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[Dict]:
     conn = get_conn()
     # ── 무차별 대응: 같은 계정+IP에서 5회 연속 실패 시 15분 잠금.
@@ -273,6 +301,17 @@ def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[
         conn.commit()
     except Exception:
         pass
+    # 비밀번호는 맞지만 등록된 매장 IP가 아니면 차단 (센티넬 — login_submit에서 별도 안내)
+    if branch_ip_blocked(row.get("role"), row.get("branch_name"), client_ip):
+        try:
+            conn.execute(
+                "INSERT INTO login_security (login_id, client_ip, fail_count, locked_until, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (login_id, ipk, 0, None, now_s))
+            conn.commit()
+        except Exception:
+            pass
+        conn.close()
+        return {"_ip_blocked": True, "branch_name": row.get("branch_name")}
     # 레거시 평문 저장분은 로그인 성공 시점에 해시로 자동 업그레이드
     if not (row["password"] or "").startswith("pbkdf2$"):
         try:

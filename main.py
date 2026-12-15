@@ -4316,6 +4316,8 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             ("거래처 평가", vendor_eval_href),
         ]),
     ]
+    # 마감 메뉴 그룹 일시 숨김 (2026-12-15 사용자 긴급 지시) — URL 직접 접근은 가능, 복구 시 아래 한 줄 제거
+    menus = [m for m in menus if m[0] != "closing-group"]
     if is_master:
         menus.append(("teams-webhook", "/master/teams-webhook", "🔔", "팀즈웹훅", None))
         menus.append(("master", "/master", "⚙️", "마스터", None))
@@ -4945,6 +4947,14 @@ async def login_page():
 async def login_submit(request: Request, login_id: str = Form(...), password: str = Form(...)):
     client_ip = request.client.host if request.client else ""
     account = authenticate(login_id, password, client_ip)
+    if account and account.get("_ip_blocked"):
+        return HTMLResponse(content="""
+        <html><head><meta charset="utf-8"></head>
+        <body style="font-family:sans-serif;text-align:center;padding-top:80px;">
+          <h3>🚫 등록된 매장 네트워크에서만 로그인할 수 있습니다.</h3>
+          <p style="color:#666;">매장 와이파이에 연결돼 있는지 확인하시고,<br>매장에서 접속 중인데도 이 메시지가 나오면 본사에 문의하세요.</p>
+          <a href="/login">다시 시도</a>
+        </body></html>""", status_code=403)
     if not account:
         return HTMLResponse(content="""
         <html><head><meta charset="utf-8"></head>
