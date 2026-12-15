@@ -2481,6 +2481,48 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_fallback_payloads ON fallback_payloads(job, target_key, consumed_at)")
 
+    # 유비플러스 구매 승인 이벤트 — PC exporter가 Tb_PurchaseHistory(type_idx=10 승인)에서 당겨온 행.
+    # hist_idx는 유비플러스 Tb_PurchaseHistory.idx — 이벤트는 불변이므로 자연키 upsert.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS purchase_approvals (
+            {pk},
+            hist_idx INTEGER NOT NULL,
+            purchase_idx INTEGER,
+            approved_at TEXT,
+            purchase_date TEXT,
+            purchase_time TEXT,
+            vendor TEXT,
+            branch TEXT,
+            worker TEXT,
+            item_name TEXT,
+            item_code TEXT,
+            qty REAL,
+            unit_price REAL,
+            total_price REAL,
+            tax_price REAL,
+            memo TEXT,
+            pulled_at TEXT,
+            UNIQUE(hist_idx)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_purchase_approvals_date ON purchase_approvals(approved_at)")
+
+    # 온디맨드 수집 요청 큐 — 앱에서 "지금 갱신" 시 pending을 만들고,
+    # PC 워처(pull_watcher.py)가 pending을 폴링해 수집 후 complete.
+    # 유비플러스 DB는 요청이 있을 때만 조회한다(발자국 최소화 — 1회당 SELECT 1건).
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS pull_requests (
+            {pk},
+            job TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT,
+            done_at TEXT,
+            result TEXT,
+            error TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pull_requests ON pull_requests(job, status, created_at)")
+
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS qr_init_log (
             {pk},
@@ -35393,6 +35435,219 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
     return {"status": "ok", "job": job, "target": target_key, "bytes": len(raw)}
 
 
+# ────────────────────────────────────────────────────────────────
+# 온디맨드 수집 (pull) — 유비플러스 구매 승인내역 실시간 당기기
+#
+# 흐름: 앱 버튼(/master/pull-request/run 또는 /api/cron/pull-request)
+#   → pull_requests에 pending 생성
+#   → PC 워처(pull_watcher.py, 1분 스케줄)가 /api/cron/pull-request/pending 폴링
+#   → PC가 유비플러스 DB를 SELECT 1회 조회해 /api/cron/upload-purchase-approvals 로 POST
+#   → /api/cron/pull-request/complete 로 완료 보고
+# 유비플러스 쪽 발자국은 요청 1건당 SELECT 1회뿐이다.
+# ────────────────────────────────────────────────────────────────
+
+PULL_REQUEST_JOBS = ("purchase-approvals-today",)
+PULL_REQUEST_COOLDOWN_SECONDS = 60
+
+
+def _cron_authorized(request: Request) -> bool:
+    auth_header = request.headers.get("authorization", "")
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    return bool(cron_secret) and auth_header == f"Bearer {cron_secret}"
+
+
+def _create_pull_request(job: str):
+    """pull_requests에 pending 생성. 중복/쿨다운 시 기존 건 또는 cooldown 정보를 반환.
+    반환: (rowdict, note) — note는 created|dedupe|cooldown."""
+    now = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, created_at FROM pull_requests WHERE job=? AND status='pending' ORDER BY id DESC LIMIT 1",
+            (job,)).fetchone()
+        if row:
+            return {"id": row["id"], "job": job, "status": "pending", "created_at": row["created_at"]}, "dedupe"
+        row = conn.execute(
+            "SELECT id, done_at FROM pull_requests WHERE job=? AND status IN ('done','error') "
+            "ORDER BY id DESC LIMIT 1", (job,)).fetchone()
+        if row and row["done_at"]:
+            try:
+                done_dt = datetime.strptime(str(row["done_at"])[:19], "%Y-%m-%d %H:%M:%S")
+                elapsed = (_kst_now().replace(tzinfo=None) - done_dt).total_seconds()
+                if elapsed < PULL_REQUEST_COOLDOWN_SECONDS:
+                    return {"id": row["id"], "job": job, "status": "cooldown",
+                            "retry_after": int(PULL_REQUEST_COOLDOWN_SECONDS - elapsed)}, "cooldown"
+            except Exception:
+                pass
+        conn.execute(
+            "INSERT INTO pull_requests (job, status, created_at) VALUES (?, 'pending', ?)", (job, now))
+        conn.commit()
+        # psycopg2의 lastrowid는 INSERT 후 신뢰할 수 없으므로 방금 넣은 pending 행을 다시 조회한다.
+        # 같은 job의 pending은 dedupe로 1건만 존재하므로 최신 1건이 방금 넣은 행이다.
+        r2 = conn.execute("SELECT id FROM pull_requests WHERE job=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                          (job,)).fetchone()
+        new_id = r2["id"] if r2 else None
+        return {"id": new_id, "job": job, "status": "pending", "created_at": now}, "created"
+    finally:
+        conn.close()
+
+
+@app.post("/api/cron/pull-request")
+async def cron_pull_request(request: Request):
+    """온디맨드 수집 요청 생성 (Bearer CRON_SECRET). body: {"job": "purchase-approvals-today"}"""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    job = (data.get("job") or "").strip()
+    if job not in PULL_REQUEST_JOBS:
+        return JSONResponse(status_code=400, content={"detail": f"job은 {list(PULL_REQUEST_JOBS)} 중 하나여야 합니다."})
+    row, note = _create_pull_request(job)
+    return JSONResponse(content={"status": note, "request": row})
+
+
+@app.get("/api/cron/pull-request/pending")
+async def cron_pull_request_pending(request: Request):
+    """PC 워처 폴링용 — 가장 오래된 pending 1건 반환. 없으면 found=false."""
+    from datetime import timedelta
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT id, job, created_at FROM pull_requests WHERE status='pending' ORDER BY id ASC LIMIT 1"
+        ).fetchone()
+        # 30분 넘게 pending인 건은 PC가 꺼져 있는 것 — abandoned 처리해 큐 정체 방지
+        stale = conn.execute(
+            "SELECT id FROM pull_requests WHERE status='pending' AND created_at < ?",
+            ((_kst_now() - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"),)).fetchall()
+        if stale:
+            conn.execute(
+                "UPDATE pull_requests SET status='error', error='PC 워처 미동작(30분 초과)', done_at=? "
+                "WHERE status='pending' AND created_at < ?",
+                (_kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+                 (_kst_now() - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")))
+            conn.commit()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse(content={"found": False})
+    if any(s["id"] == row["id"] for s in (stale or [])):
+        return JSONResponse(content={"found": False})
+    return JSONResponse(content={"found": True, "id": row["id"], "job": row["job"], "created_at": row["created_at"]})
+
+
+@app.post("/api/cron/pull-request/complete")
+async def cron_pull_request_complete(request: Request):
+    """PC 워처 완료 보고. body: {"id": N, "status": "done"|"error", "result": "...", "error": "..."}"""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    try:
+        data = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "JSON body가 필요합니다."})
+    rid = data.get("id")
+    status = (data.get("status") or "done").strip()
+    if status not in ("done", "error"):
+        status = "done"
+    if not rid:
+        return JSONResponse(status_code=400, content={"detail": "id가 필요합니다."})
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE pull_requests SET status=?, done_at=?, result=?, error=? WHERE id=? AND status='pending'",
+            (status, _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+             str(data.get("result") or "")[:500], str(data.get("error") or "")[:500], rid))
+        conn.commit()
+    finally:
+        conn.close()
+    return JSONResponse(content={"status": "ok"})
+
+
+@app.post("/api/cron/upload-purchase-approvals")
+async def cron_upload_purchase_approvals(request: Request):
+    """PC exporter가 보낸 구매 승인 이벤트 CSV를 purchase_approvals에 upsert.
+    헤더: hist_idx,purchase_idx,approved_at,purchase_date,purchase_time,vendor,branch,worker,
+          item_name,item_code,qty,unit_price,total_price,tax_price,memo"""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    import csv
+    import io as io_module
+    raw = await request.body()
+    text = _decode_csv_bytes(raw)
+    if text is None:
+        return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
+
+    def _f(v):
+        try:
+            s = str(v or "").strip()
+            return float(s) if s else None
+        except Exception:
+            return None
+
+    def _i(v):
+        try:
+            s = str(v or "").strip()
+            return int(float(s)) if s else None
+        except Exception:
+            return None
+
+    reader = csv.DictReader(io_module.StringIO(text))
+    now = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    success, skipped, errors = 0, 0, []
+    conn = get_conn()
+    try:
+        for idx, row in enumerate(reader, start=2):
+            try:
+                hist_idx = _i(row.get("hist_idx"))
+                if hist_idx is None:
+                    skipped += 1
+                    continue
+                conn.execute("""
+                    INSERT INTO purchase_approvals
+                        (hist_idx, purchase_idx, approved_at, purchase_date, purchase_time,
+                         vendor, branch, worker, item_name, item_code, qty, unit_price,
+                         total_price, tax_price, memo, pulled_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (hist_idx) DO UPDATE SET
+                        purchase_idx=excluded.purchase_idx,
+                        approved_at=excluded.approved_at,
+                        purchase_date=excluded.purchase_date,
+                        purchase_time=excluded.purchase_time,
+                        vendor=excluded.vendor,
+                        branch=excluded.branch,
+                        worker=excluded.worker,
+                        item_name=excluded.item_name,
+                        item_code=excluded.item_code,
+                        qty=excluded.qty,
+                        unit_price=excluded.unit_price,
+                        total_price=excluded.total_price,
+                        tax_price=excluded.tax_price,
+                        memo=excluded.memo,
+                        pulled_at=excluded.pulled_at
+                """, (hist_idx, _i(row.get("purchase_idx")), str(row.get("approved_at") or "").strip() or None,
+                      str(row.get("purchase_date") or "").strip() or None,
+                      str(row.get("purchase_time") or "").strip() or None,
+                      str(row.get("vendor") or "").strip() or None,
+                      str(row.get("branch") or "").strip() or None,
+                      str(row.get("worker") or "").strip() or None,
+                      str(row.get("item_name") or "").strip() or None,
+                      str(row.get("item_code") or "").strip() or None,
+                      _f(row.get("qty")), _f(row.get("unit_price")),
+                      _f(row.get("total_price")), _f(row.get("tax_price")),
+                      str(row.get("memo") or "").strip() or None, now))
+                success += 1
+            except Exception as e:
+                errors.append(f"행 {idx}: {str(e)[:80]}")
+                skipped += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return JSONResponse(content={"success": success, "skipped": skipped, "errors": errors[:20]})
+
+
 @app.get("/api/cron/fallback-status")
 async def cron_fallback_status(authorization: str = Header(default="")):
     """PC watchdog용 — job별 마지막 성공 시각 + 대기 중인 fallback 페이로드 목록."""
@@ -39441,6 +39696,78 @@ async def master_cron_manage_run(request: Request, session_token: str = Cookie(d
         err_msg = str(e)[:500]
         report_cron_failure(f"cron-manage:{job}", err_msg)
         return JSONResponse(status_code=500, content={"detail": err_msg})
+
+
+# ── 온디맨드 수집(pull) 마스터 세션용 엔드포인트 — UI 버튼이 붙을 자리 ──
+
+@app.post("/master/pull-request/run")
+async def master_pull_request_run(request: Request, session_token: str = Cookie(default=None)):
+    """"지금 갱신" 버튼용 — 유비플러스 온디맨드 수집 요청 생성 (마스터 세션).
+    body: {"job": "purchase-approvals-today"}
+    응답 status: created(새 요청) | dedupe(이미 대기 중) | cooldown(60초 내 완료 건 있음)"""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    job = (data.get("job") or "").strip() or "purchase-approvals-today"
+    if job not in PULL_REQUEST_JOBS:
+        return JSONResponse(status_code=400, content={"detail": f"job은 {list(PULL_REQUEST_JOBS)} 중 하나여야 합니다."})
+    row, note = _create_pull_request(job)
+    return JSONResponse(content={"status": note, "request": row})
+
+
+@app.get("/master/pull-request/status")
+async def master_pull_request_status(request: Request, session_token: str = Cookie(default=None)):
+    """요청 상태 폴링용 — ?id=N이면 그 건, 없으면 최근 1건.
+    status: pending(수집 중) | done(완료) | error | cooldown."""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    rid = request.query_params.get("id", "").strip()
+    conn = get_conn()
+    try:
+        if rid:
+            row = conn.execute(
+                "SELECT id, job, status, created_at, done_at, result, error FROM pull_requests WHERE id=?",
+                (rid,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id, job, status, created_at, done_at, result, error FROM pull_requests ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse(status_code=404, content={"detail": "요청이 없습니다."})
+    return JSONResponse(content={k: row[k] for k in row.keys()})
+
+
+@app.get("/master/purchase-approvals/data")
+async def master_purchase_approvals_data(request: Request, session_token: str = Cookie(default=None)):
+    """구매 승인 이벤트 조회 — ?date=YYYY-MM-DD(기본 오늘), ?days=N으로 범위 조회도 가능."""
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    date = request.query_params.get("date", "").strip() or _kst_now().strftime("%Y-%m-%d")
+    days = request.query_params.get("days", "").strip()
+    # approved_at은 'YYYY-MM-DD HH:MM:SS' TEXT — 날짜 계산은 Python에서 하고 문자열 비교로 범위를 잡는다
+    if days.isdigit() and int(days) > 1:
+        from datetime import timedelta
+        begin = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=int(days) - 1)).strftime("%Y-%m-%d")
+    else:
+        begin = date
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM purchase_approvals WHERE approved_at >= ? AND approved_at <= ? "
+            "ORDER BY approved_at DESC LIMIT 500",
+            (begin + " 00:00:00", date + " 23:59:59")).fetchall()
+    finally:
+        conn.close()
+    return JSONResponse(content={"date": date, "count": len(rows),
+                                 "rows": [{k: r[k] for k in r.keys()} for r in rows]})
 
 
 CRON_TOGGLEABLE_JOBS = tuple(j[0] for j in CRON_MANAGE_JOBS)
