@@ -13,7 +13,7 @@ class PaymentChangesLiveReadTest(unittest.TestCase):
         conn = sqlite3.connect(self.db_path)
         conn.execute(
             "CREATE TABLE payment_records (id INTEGER PRIMARY KEY AUTOINCREMENT, pay_date TEXT, snapshot_slot TEXT, "
-            "pay_datetime TEXT, branch_name TEXT, customer_name TEXT, pay_type TEXT, approve_amount INTEGER, "
+            "pay_datetime TEXT, branch_name TEXT, customer_name TEXT, customer_name_hash TEXT, pay_type TEXT, approve_amount INTEGER, "
             "card_company TEXT, approval_no TEXT, card_no_masked TEXT, pay_status TEXT, receipt_no TEXT)")
         conn.execute(
             "CREATE TABLE payment_day_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, branch_key TEXT, branch_name TEXT, "

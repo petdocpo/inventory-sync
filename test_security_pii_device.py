@@ -1,0 +1,96 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+os.environ.setdefault("PII_HMAC_KEY", "test-pii-key")
+os.environ.setdefault("DEVICE_AUTH_SECRET", "test-device-key")
+
+import main
+from pii import customer_hmac, payment_row_customer_key, sanitize_payment_row
+
+
+class PiiHashingTest(unittest.TestCase):
+    def test_payment_save_hashes_customer_name(self):
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        try:
+            setup = sqlite3.connect(db_path)
+            setup.execute(
+                "CREATE TABLE payment_records (id INTEGER PRIMARY KEY AUTOINCREMENT, pay_date TEXT, snapshot_slot TEXT, "
+                "pay_datetime TEXT, branch_name TEXT, customer_name TEXT, customer_name_hash TEXT, pay_type TEXT, "
+                "approve_amount INTEGER, card_company_raw TEXT, card_company TEXT, approval_no TEXT, card_no_masked TEXT, "
+                "pay_status TEXT, receipt_no TEXT, created_at TEXT)")
+            setup.execute(
+                "CREATE TABLE payment_slot_state (pay_date TEXT, snapshot_slot TEXT, payload_hash TEXT, rows_count INTEGER, applied_at TEXT)")
+            setup.commit()
+            setup.close()
+
+            def connect():
+                conn = sqlite3.connect(db_path)
+                conn.row_factory = sqlite3.Row
+                return conn
+
+            row = ("2026-12-15", "2026-12-15 12:00", "테스트지점", "김철수", "카드", 10000,
+                   "KB", "KB국민카드", "A1", "1234", "정상", "R1")
+            with mock.patch.object(main, "get_conn", side_effect=connect):
+                self.assertEqual(main._save_payment_rows([row], "2026-12-15", "L", "2026-12-15T13:00:00"), "applied")
+
+            conn = connect()
+            saved = conn.execute("SELECT customer_name, customer_name_hash FROM payment_records").fetchone()
+            conn.close()
+            self.assertEqual(saved["customer_name"], "")
+            self.assertEqual(saved["customer_name_hash"], customer_hmac("김철수"))
+        finally:
+            os.unlink(db_path)
+
+    def test_plaintext_and_hashed_rows_compare_equal(self):
+        before = {"pay_datetime": "2026-12-15 10:00", "customer_name": "김철수", "pay_type": "카드",
+                  "approve_amount": 10000, "card_company": "KB국민카드", "approval_no": "A1",
+                  "card_no_masked": "1234", "pay_status": "정상", "receipt_no": ""}
+        after = sanitize_payment_row(before)
+        self.assertEqual(after["customer_name"], "")
+        self.assertEqual(payment_row_customer_key(before), payment_row_customer_key(after))
+        self.assertEqual(main._closing_payment_diff_rows([before], [after]), [])
+
+
+class DeviceAuthTest(unittest.TestCase):
+    def test_registration_code_and_device_lifecycle(self):
+        import db
+        from auth.device import (init_device_auth_db, create_registration_code, verify_registration_code,
+                                 create_trusted_device, get_device_by_token, revoke_device)
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        old_pg = db.USE_POSTGRES
+        old_url = db.DATABASE_URL
+        try:
+            db.USE_POSTGRES = False
+            db.DATABASE_URL = None
+            with mock.patch.dict(os.environ, {"QR_DB_PATH": db_path}, clear=False):
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE sessions (session_token TEXT PRIMARY KEY, login_id TEXT, role TEXT, branch_code TEXT, expires_at TEXT, branch_type TEXT)")
+                conn.execute("CREATE TABLE login_history (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT, role TEXT, branch_code TEXT, device_info TEXT, client_ip TEXT, logged_in_at TEXT)")
+                conn.commit()
+                conn.close()
+
+                init_device_auth_db()
+                code = create_registration_code("admin_hq", "tester")
+                self.assertFalse(verify_registration_code("admin_hq", "000000", "127.0.0.1"))
+                self.assertTrue(verify_registration_code("admin_hq", code, "127.0.0.1"))
+                self.assertFalse(verify_registration_code("admin_hq", code, "127.0.0.1"))
+
+                token, device_id = create_trusted_device("admin_hq", "master", "", "테스트 기기", "ua", "127.0.0.1")
+                self.assertIsNotNone(get_device_by_token(token, "admin_hq"))
+                self.assertIsNone(get_device_by_token(token, "other"))
+                revoke_device(device_id, "tester")
+                self.assertIsNone(get_device_by_token(token, "admin_hq"))
+        finally:
+            db.USE_POSTGRES = old_pg
+            db.DATABASE_URL = old_url
+            os.unlink(db_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

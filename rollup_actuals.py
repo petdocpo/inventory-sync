@@ -188,10 +188,10 @@ def recompute_month(conn, ym):
               float(r["gross_qty"] or 0), float(r["negative_qty"] or 0), net_qty,
               unit_cost, net_qty * unit_cost, int(r["source_rows"] or 0), now))
 
-    # 장례 건수: 현재 화면과 동일한 proxy(날짜+고객명). 보정 규칙은 별도 버전으로 추가한다.
+    # 장례 건수: 현재 화면과 동일한 proxy(날짜+고객명 해시). 보정 규칙은 별도 버전으로 추가한다.
     case_rows = conn.execute("""
         SELECT substr(sale_date,1,7) ym, branch_name,
-               COUNT(DISTINCT sale_date || '|' || COALESCE(customer_name,'')) case_count
+               COUNT(DISTINCT sale_date || '|' || COALESCE(customer_name_hash,'')) case_count
         FROM sales_records
         WHERE substr(sale_date,1,7)=?
         GROUP BY 1,2

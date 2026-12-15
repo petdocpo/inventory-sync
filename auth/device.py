@@ -1,0 +1,291 @@
+"""등록 기기 기반 2단계 인증(비밀번호 + 신뢰 기기).
+
+- 마스터가 계정별 6자리 1회용 등록코드를 발급한다.
+- 사용자는 비밀번호 확인 후 코드를 입력해 현재 브라우저를 등록한다.
+- 기기 토큰은 쿠키에만 저장하고 DB에는 HMAC 해시만 저장한다.
+- QR 스캔 경로는 애초에 로그인 대상이 아니며 이 모듈과 무관하게 계속 무로그인으로 동작한다.
+"""
+import hashlib
+import hmac
+import os
+import secrets
+from datetime import datetime, timedelta
+from typing import Optional, Dict, List
+
+from db import get_conn, pk_column
+
+DEVICE_COOKIE_NAME = "device_token"
+DEVICE_TOKEN_DAYS = 180
+DEVICE_CODE_TTL_MINUTES = 24 * 60
+PENDING_TTL_MINUTES = 15
+MAX_CODE_ATTEMPTS = 8
+
+
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat()
+
+
+def _auth_secret() -> str:
+    return (os.getenv("DEVICE_AUTH_SECRET", "").strip()
+            or os.getenv("CRON_SECRET", "").strip()
+            or "local-device-auth-dev-only")
+
+
+def _hmac_text(kind: str, value: str) -> str:
+    msg = ("device-auth-v1|" + kind + "|" + str(value or "")).encode("utf-8")
+    return hmac.new(_auth_secret().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def device_token_hash(token: str) -> str:
+    return _hmac_text("device", token)
+
+
+def device_code_hash(code: str) -> str:
+    return _hmac_text("registration-code", str(code or "").strip())
+
+
+def init_device_auth_db():
+    conn = get_conn()
+    pk = pk_column()
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS trusted_devices (
+            {pk},
+            device_hash TEXT NOT NULL UNIQUE,
+            login_id TEXT NOT NULL,
+            role TEXT,
+            branch_code TEXT,
+            device_name TEXT,
+            user_agent TEXT,
+            created_at TEXT,
+            last_used_at TEXT,
+            last_ip TEXT,
+            expires_at TEXT,
+            revoked_at TEXT
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS device_registration_codes (
+            {pk},
+            login_id TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            created_by TEXT,
+            created_at TEXT,
+            expires_at TEXT,
+            used_at TEXT,
+            used_ip TEXT,
+            attempts INTEGER DEFAULT 0
+        )
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS device_auth_pending (
+            pending_token TEXT PRIMARY KEY,
+            login_id TEXT NOT NULL,
+            role TEXT,
+            branch_code TEXT,
+            branch_type TEXT,
+            client_ip TEXT,
+            user_agent TEXT,
+            created_at TEXT,
+            expires_at TEXT,
+            attempts INTEGER DEFAULT 0
+        )
+    """)
+    # sessions/login_history는 auth/login.py가 먼저 만든다. additive 컬럼만 보강한다.
+    for table, col, ddl in (
+        ("sessions", "device_id", "INTEGER"),
+        ("login_history", "device_id", "INTEGER"),
+        ("login_history", "auth_method", "TEXT"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {ddl}")
+        except Exception:
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_trusted_devices_login ON trusted_devices(login_id, revoked_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_device_reg_codes_login ON device_registration_codes(login_id, used_at, expires_at)")
+    conn.commit()
+    conn.close()
+
+
+def create_registration_code(login_id: str, created_by: str, ttl_minutes: int = DEVICE_CODE_TTL_MINUTES) -> str:
+    """계정별 6자리 1회용 등록코드 발급. 평문은 반환 시 한 번만 보여주고 DB에는 해시만 저장."""
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    now = _now()
+    conn = get_conn()
+    conn.execute(
+        "DELETE FROM device_registration_codes WHERE login_id=? AND used_at IS NULL",
+        (login_id,)
+    )
+    conn.execute(
+        "INSERT INTO device_registration_codes (login_id, code_hash, created_by, created_at, expires_at, attempts) "
+        "VALUES (?, ?, ?, ?, ?, 0)",
+        (login_id, device_code_hash(code), created_by or "", _iso(now), _iso(now + timedelta(minutes=ttl_minutes)))
+    )
+    conn.commit()
+    conn.close()
+    return code
+
+
+def verify_registration_code(login_id: str, code: str, used_ip: str = "") -> bool:
+    now_s = _iso(_now())
+    digest = device_code_hash(code)
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT id, attempts FROM device_registration_codes "
+        "WHERE login_id=? AND code_hash=? AND used_at IS NULL AND expires_at>=? "
+        "ORDER BY id DESC LIMIT 1",
+        (login_id, digest, now_s)
+    ).fetchone()
+    if not row:
+        # 해당 계정의 미사용 코드 시도 횟수를 올려 온라인 추측을 제한한다.
+        rows = conn.execute(
+            "SELECT id, attempts FROM device_registration_codes WHERE login_id=? AND used_at IS NULL AND expires_at>=?",
+            (login_id, now_s)
+        ).fetchall()
+        for r in rows:
+            if int(r["attempts"] or 0) < MAX_CODE_ATTEMPTS:
+                conn.execute("UPDATE device_registration_codes SET attempts=attempts+1 WHERE id=?", (r["id"],))
+        conn.commit()
+        conn.close()
+        return False
+    if int(row["attempts"] or 0) >= MAX_CODE_ATTEMPTS:
+        conn.close()
+        return False
+    conn.execute(
+        "UPDATE device_registration_codes SET used_at=?, used_ip=? WHERE id=?",
+        (now_s, used_ip or "", row["id"])
+    )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def create_trusted_device(login_id: str, role: str = "", branch_code: str = "",
+                          device_name: str = "", user_agent: str = "", client_ip: str = "") -> tuple:
+    """(평문 기기토큰, device_id) 반환. 평문은 쿠키에만 저장한다."""
+    token = secrets.token_urlsafe(42)
+    now = _now()
+    expires = now + timedelta(days=DEVICE_TOKEN_DAYS)
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO trusted_devices (device_hash, login_id, role, branch_code, device_name, user_agent, "
+        "created_at, last_used_at, last_ip, expires_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        (device_token_hash(token), login_id, role or "", branch_code or "", (device_name or "")[:120],
+         (user_agent or "")[:500], _iso(now), _iso(now), client_ip or "", _iso(expires))
+    )
+    conn.commit()
+    row = conn.execute("SELECT id FROM trusted_devices WHERE device_hash=?", (device_token_hash(token),)).fetchone()
+    conn.close()
+    return token, int(row["id"])
+
+
+def get_device_by_token(token: str, login_id: str = "") -> Optional[Dict]:
+    if not token or len(token) > 200:
+        return None
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM trusted_devices WHERE device_hash=? AND revoked_at IS NULL AND expires_at>=?",
+        (device_token_hash(token), _iso(_now()))
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    out = dict(row)
+    if login_id and out.get("login_id") != login_id:
+        return None
+    return out
+
+
+def touch_device(device_id: int, client_ip: str = ""):
+    if not device_id:
+        return
+    conn = get_conn()
+    conn.execute(
+        "UPDATE trusted_devices SET last_used_at=?, last_ip=? WHERE id=?",
+        (_iso(_now()), client_ip or "", int(device_id))
+    )
+    conn.commit()
+    conn.close()
+
+
+def active_device_count(login_id: str) -> int:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM trusted_devices WHERE login_id=? AND revoked_at IS NULL AND expires_at>=?",
+        (login_id, _iso(_now()))
+    ).fetchone()
+    conn.close()
+    return int((row["c"] if row else 0) or 0)
+
+
+def list_devices() -> List[Dict]:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM trusted_devices ORDER BY revoked_at IS NOT NULL, last_used_at DESC LIMIT 300"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def revoke_device(device_id: int, revoked_by: str = "") -> bool:
+    conn = get_conn()
+    now_s = _iso(_now())
+    conn.execute(
+        "UPDATE trusted_devices SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+        (now_s, int(device_id))
+    )
+    conn.execute("DELETE FROM sessions WHERE device_id=?", (int(device_id),))
+    conn.commit()
+    conn.close()
+    return True
+
+
+def create_pending_login(login_id: str, role: str, branch_code: str = "", branch_type: str = "",
+                         client_ip: str = "", user_agent: str = "") -> str:
+    token = secrets.token_urlsafe(32)
+    now = _now()
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO device_auth_pending (pending_token, login_id, role, branch_code, branch_type, client_ip, user_agent, created_at, expires_at, attempts) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        (token, login_id, role or "", branch_code or "", branch_type or "", client_ip or "", (user_agent or "")[:500],
+         _iso(now), _iso(now + timedelta(minutes=PENDING_TTL_MINUTES)))
+    )
+    conn.commit()
+    conn.close()
+    return token
+
+
+def get_pending_login(token: str) -> Optional[Dict]:
+    if not token or len(token) > 200:
+        return None
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM device_auth_pending WHERE pending_token=? AND expires_at>=?",
+        (token, _iso(_now()))
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def consume_pending_login(token: str):
+    conn = get_conn()
+    conn.execute("DELETE FROM device_auth_pending WHERE pending_token=?", (token or "",))
+    conn.commit()
+    conn.close()
+
+
+def increment_pending_attempt(token: str):
+    conn = get_conn()
+    conn.execute("UPDATE device_auth_pending SET attempts=attempts+1 WHERE pending_token=?", (token or "",))
+    conn.commit()
+    conn.close()

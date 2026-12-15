@@ -259,7 +259,7 @@ def branch_ip_blocked(role, branch_name, client_ip) -> bool:
     return (client_ip or "") not in allowed
 
 
-def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[Dict]:
+def authenticate(login_id: str, password: str, client_ip: str = "", allow_ip_bypass: bool = False) -> Optional[Dict]:
     conn = get_conn()
     # ── 무차별 대응: 같은 계정+IP에서 5회 연속 실패 시 15분 잠금.
     # 계정+IP 조합이라 공격자가 잠궈도 다른 네트워크의 정상 사용자는 로그인 가능.
@@ -302,7 +302,7 @@ def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[
     except Exception:
         pass
     # 비밀번호는 맞지만 등록된 매장 IP가 아니면 차단 (센티넬 — login_submit에서 별도 안내)
-    if branch_ip_blocked(row.get("role"), row.get("branch_name"), client_ip):
+    if branch_ip_blocked(row.get("role"), row.get("branch_name"), client_ip) and not allow_ip_bypass:
         try:
             conn.execute(
                 "INSERT INTO login_security (login_id, client_ip, fail_count, locked_until, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -323,17 +323,17 @@ def authenticate(login_id: str, password: str, client_ip: str = "") -> Optional[
     return dict(row)
 
 
-def create_session(login_id: str, role: str, branch_code: Optional[str], device_info: str = "", client_ip: str = "", branch_type: Optional[str] = None) -> str:
+def create_session(login_id: str, role: str, branch_code: Optional[str], device_info: str = "", client_ip: str = "", branch_type: Optional[str] = None, device_id: Optional[int] = None, auth_method: str = "password") -> str:
     token = secrets.token_urlsafe(32)
     expires = (datetime.now() + timedelta(days=7)).isoformat()
     conn = get_conn()
     conn.execute(
-        "INSERT INTO sessions (session_token, login_id, role, branch_code, expires_at, branch_type) VALUES (?, ?, ?, ?, ?, ?)",
-        (token, login_id, role, branch_code, expires, branch_type)
+        "INSERT INTO sessions (session_token, login_id, role, branch_code, expires_at, branch_type, device_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (token, login_id, role, branch_code, expires, branch_type, device_id)
     )
     conn.execute(
-        "INSERT INTO login_history (login_id, role, branch_code, device_info, client_ip, logged_in_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (login_id, role, branch_code, device_info, client_ip, datetime.now().isoformat())
+        "INSERT INTO login_history (login_id, role, branch_code, device_info, client_ip, logged_in_at, device_id, auth_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (login_id, role, branch_code, device_info, client_ip, datetime.now().isoformat(), device_id, auth_method or "password")
     )
     conn.commit()
     conn.close()
@@ -350,6 +350,23 @@ def get_session(token: str) -> Optional[Dict]:
         return None
     if datetime.fromisoformat(row["expires_at"]) < datetime.now():
         return None
+    # 기기 인증이 연결된 세션은 기기가 폐기되는 즉시 무효화한다.
+    try:
+        did = row["device_id"] if "device_id" in row.keys() else None
+    except Exception:
+        try:
+            did = row.get("device_id")
+        except Exception:
+            did = None
+    if did:
+        conn2 = get_conn()
+        dev = conn2.execute(
+            "SELECT id FROM trusted_devices WHERE id=? AND revoked_at IS NULL AND expires_at>=?",
+            (did, datetime.now().isoformat())
+        ).fetchone()
+        conn2.close()
+        if not dev:
+            return None
     user = dict(row)
     # 지점 화면 보기(view-as): 마스터/본사가 지점 계정 화면을 읽기 전용으로 조회.
     # role/branch_code/login_id를 해당 지점 계정으로 바꿔 모든 페이지가 지점 화면처럼 동작하게 한다.

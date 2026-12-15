@@ -26,6 +26,8 @@ app = FastAPI()
 from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES  # noqa: E402
 from order_policy import effective_order_cycle, resolve_order_cycle, match_vendor_rule  # noqa: E402
 import db_table_catalog as dbcat  # noqa: E402
+from pii import (customer_storage_values, effective_customer_key, payment_row_customer_key,
+                 sanitize_payment_rows, sanitize_customer_in_obj, pii_key_configured)  # noqa: E402
 
 INVENTORY_EXCLUDED_BRANCH_KEYS = {"본사"}
 
@@ -451,8 +453,14 @@ MENU_DEFINITIONS = {
     "notice-manage": "공지사항 관리",
     "qna-manage": "Q&A 게시판 관리",
     "closing": "매출 마감",
+    "security": "보안/기기 인증",
 }
 
+from auth.device import (init_device_auth_db, DEVICE_COOKIE_NAME, DEVICE_TOKEN_DAYS,
+                         get_device_by_token, touch_device, create_pending_login, get_pending_login,
+                         consume_pending_login, increment_pending_attempt, verify_registration_code,
+                         create_trusted_device, create_registration_code, list_devices, revoke_device,
+                         active_device_count)  # noqa: E402
 from auth.login import (  # noqa: E402
     init_auth_db, authenticate, create_session, get_session,
     delete_session, create_auto_login_token, get_auto_login_info,
@@ -3172,11 +3180,36 @@ def init_db():
         )
     """)
 
+    # 고객명 해시 컬럼 보강 (additive — 평문은 전환 검증 후 별도 승인 시 삭제)
+    _pii_hash_cols = (
+        ("payment_records", "customer_name_hash"),
+        ("sales_records", "customer_name_hash"),
+        ("closing_cash_lines", "customer_hash"),
+    )
+    for _tbl, _col in _pii_hash_cols:
+        try:
+            if USE_POSTGRES:
+                conn.execute(f"ALTER TABLE IF EXISTS {_tbl} ADD COLUMN IF NOT EXISTS {_col} TEXT")
+            else:
+                _exists = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (_tbl,)
+                ).fetchone()
+                if _exists:
+                    _cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_tbl})").fetchall()}
+                    if _col not in _cols:
+                        conn.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_col} TEXT")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
     conn.commit()
     conn.close()
 
 
 init_db()
+init_device_auth_db()
 
 
 # ── 공통 UI 컴포넌트 ────────────────────────────────────
@@ -4479,6 +4512,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         <div style="display:flex;align-items:center;">
           {inquiry_link}{guide_link}{ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
           {smallbiz_btn}{sbz_tmp_btn}
+          <a href="/my-security" style="color:#aaa;font-size:13px;text-decoration:none;margin-right:10px;">🔐 기기</a>
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
       </div>
@@ -4944,9 +4978,11 @@ async def login_page():
 
 
 @app.post("/login")
-async def login_submit(request: Request, login_id: str = Form(...), password: str = Form(...)):
+async def login_submit(request: Request, login_id: str = Form(...), password: str = Form(...),
+                       device_token: str = Cookie(default=None)):
     client_ip = request.client.host if request.client else ""
-    account = authenticate(login_id, password, client_ip)
+    pre_device = get_device_by_token(device_token or "", login_id)
+    account = authenticate(login_id, password, client_ip, allow_ip_bypass=bool(pre_device))
     if account and account.get("_ip_blocked"):
         return HTMLResponse(content="""
         <html><head><meta charset="utf-8"></head>
@@ -4963,7 +4999,23 @@ async def login_submit(request: Request, login_id: str = Form(...), password: st
           <a href="/login">다시 시도</a>
         </body></html>""", status_code=401)
     device_info = request.headers.get("user-agent", "")[:255]
-    token = create_session(account["login_id"], account["role"], account["branch_code"], device_info, client_ip, account.get("branch_type"))
+    privileged = account.get("role") == "master" or account.get("branch_type") == "hq"
+    dev = pre_device if pre_device and pre_device.get("login_id") == account.get("login_id") else None
+    if privileged:
+        if not dev:
+            pending = create_pending_login(account["login_id"], account["role"], account.get("branch_code") or "",
+                                           account.get("branch_type") or "", client_ip, device_info)
+            return RedirectResponse(url="/device-verify?pending=" + pending, status_code=303)
+        touch_device(int(dev["id"]), client_ip)
+        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
+                               client_ip, account.get("branch_type"), int(dev["id"]), "password+device")
+    elif dev:
+        touch_device(int(dev["id"]), client_ip)
+        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
+                               client_ip, account.get("branch_type"), int(dev["id"]), "password+device")
+    else:
+        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
+                               client_ip, account.get("branch_type"), None, "password")
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return resp
@@ -4976,6 +5028,133 @@ async def logout(session_token: str = Cookie(default=None)):
     resp = RedirectResponse(url="/login", status_code=303)
     resp.delete_cookie("session_token")
     return resp
+
+
+def _device_verify_html(message: str = "", pending: str = "", error: bool = False) -> str:
+    color = "#B91C1C" if error else "#166534"
+    msg_html = f'<div style="color:{color};font-size:13px;margin-bottom:12px;">{message}</div>' if message else ""
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>기기 인증</title>
+<style>body{{font-family:-apple-system,sans-serif;background:#f5f7fa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#fff;padding:30px;border-radius:16px;box-shadow:0 2px 12px rgba(0,0,0,.1);width:340px}}input{{width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd;border-radius:8px;font-size:20px;text-align:center;letter-spacing:8px;margin:8px 0 14px}}.btn{{width:100%;background:#1E2761;color:#fff;padding:13px;border:0;border-radius:8px;font-size:15px;cursor:pointer}}</style></head>
+<body><div class="card"><h2 style="color:#1E2761;text-align:center;margin-top:0;">🔐 기기 인증</h2>
+<p style="font-size:13px;color:#555;line-height:1.5;">비밀번호 확인은 완료됐습니다. 관리자에게 받은 <b>6자리 등록코드</b>를 입력하면 이 브라우저가 신뢰 기기로 등록됩니다.</p>
+{msg_html}
+<form method="post" action="/device-verify"><input type="hidden" name="pending" value="{pending}">
+<input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" placeholder="000000" required>
+<button class="btn" type="submit">이 기기 등록하고 로그인</button></form>
+<p style="font-size:12px;color:#888;line-height:1.5;">코드는 1회용이며 24시간 동안만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
+</div></body></html>"""
+
+
+@app.get("/device-verify", response_class=HTMLResponse)
+async def device_verify_page(pending: str = ""):
+    pd = get_pending_login(pending)
+    if not pd:
+        return HTMLResponse(_device_verify_html("인증 대기 시간이 지났습니다. 다시 로그인해 주세요.", "", True), status_code=400)
+    return HTMLResponse(_device_verify_html("", pending))
+
+
+@app.post("/device-verify", response_class=HTMLResponse)
+async def device_verify_submit(request: Request, pending: str = Form(...), code: str = Form(...)):
+    pd = get_pending_login(pending)
+    if not pd:
+        return HTMLResponse(_device_verify_html("인증 대기 시간이 지났습니다. 다시 로그인해 주세요.", "", True), status_code=400)
+    if int(pd.get("attempts") or 0) >= 6:
+        consume_pending_login(pending)
+        return HTMLResponse(_device_verify_html("코드 입력 시도가 너무 많습니다. 다시 로그인해 주세요.", "", True), status_code=429)
+    client_ip = request.client.host if request.client else pd.get("client_ip", "")
+    if not verify_registration_code(pd["login_id"], code, client_ip):
+        increment_pending_attempt(pending)
+        return HTMLResponse(_device_verify_html("등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", pending, True), status_code=401)
+    ua = request.headers.get("user-agent", "")[:500]
+    device_token, device_id = create_trusted_device(pd["login_id"], pd.get("role") or "", pd.get("branch_code") or "",
+                                                    "등록 브라우저", ua, client_ip)
+    consume_pending_login(pending)
+    token = create_session(pd["login_id"], pd.get("role") or "", pd.get("branch_code"), ua[:255], client_ip,
+                           pd.get("branch_type"), device_id, "password+device-enroll")
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
+    resp.set_cookie(key=DEVICE_COOKIE_NAME, value=device_token, max_age=DEVICE_TOKEN_DAYS * 24 * 3600,
+                    httponly=True, secure=True, samesite="lax")
+    return resp
+
+
+def _my_security_page(user: dict, session_token: str, message: str = "", error: bool = False) -> HTMLResponse:
+    from html import escape as esc
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM trusted_devices WHERE login_id=? ORDER BY revoked_at IS NOT NULL, last_used_at DESC LIMIT 50",
+        (user["login_id"],)
+    ).fetchall()
+    conn.close()
+    color = "#B91C1C" if error else "#166534"
+    h = ['<h2>🔐 내 기기 인증</h2>']
+    if message:
+        h.append('<div class="card" style="color:' + color + ';font-weight:bold;">' + esc(message) + '</div>')
+    h.append('<div class="card" style="font-size:13px;line-height:1.6;">'
+             '신뢰 기기로 등록하면 매장 IP가 바뀌어도 해당 브라우저에서는 로그인할 수 있습니다. '
+             '기기 등록에는 본사/마스터가 발급한 6자리 1회용 코드가 필요합니다. 고객 QR 스캔은 이 로그인과 무관하게 계속 동작합니다.</div>')
+    h.append('<div class="card"><h3 style="margin-top:0;">이 브라우저 등록</h3>'
+             '<form method="post" action="/my-security/enroll" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
+             '<input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6자리 코드" style="width:150px;text-align:center;font-size:18px;letter-spacing:4px;">'
+             '<button class="btn" type="submit">기기 등록</button></form></div>')
+    h.append('<div class="card"><h3 style="margin-top:0;">내 등록 기기</h3>')
+    if not rows:
+        h.append('<div style="font-size:13px;color:#666;">등록된 기기가 없습니다.</div>')
+    else:
+        h.append('<table style="font-size:12px;"><thead><tr><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
+        for d in rows:
+            dd = dict(d)
+            revoked = bool(dd.get("revoked_at"))
+            btn = '' if revoked else ('<form method="post" action="/my-security/revoke-device"><input type="hidden" name="device_id" value="'
+                                      + str(int(dd.get("id") or 0)) + '"><button class="btn" style="background:#B91C1C;padding:4px 8px;font-size:11px;" type="submit">폐기</button></form>')
+            h.append('<tr><td>' + esc(str(dd.get("created_at") or "")[:16]) + '</td><td>' + esc(str(dd.get("last_used_at") or "")[:16])
+                     + '</td><td>' + esc(str(dd.get("last_ip") or "")) + '</td><td>' + ('폐기됨' if revoked else '사용중') + '</td><td>' + btn + '</td></tr>')
+        h.append('</tbody></table>')
+    h.append('</div>')
+    return HTMLResponse(content=render_page("".join(h), user, "security"))
+
+
+@app.get("/my-security", response_class=HTMLResponse)
+async def my_security_page(session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    return _my_security_page(user, session_token or "")
+
+
+@app.post("/my-security/enroll", response_class=HTMLResponse)
+async def my_security_enroll(request: Request, session_token: str = Cookie(default=None), code: str = Form(...)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    client_ip = request.client.host if request.client else ""
+    if not verify_registration_code(user["login_id"], code, client_ip):
+        return _my_security_page(user, session_token or "", "등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", True)
+    ua = request.headers.get("user-agent", "")[:500]
+    device_token, device_id = create_trusted_device(user["login_id"], user.get("role") or "", user.get("branch_code") or "",
+                                                    "사용자 등록 브라우저", ua, client_ip)
+    conn = get_conn()
+    conn.execute("UPDATE sessions SET device_id=? WHERE session_token=?", (device_id, session_token))
+    conn.commit()
+    conn.close()
+    resp = RedirectResponse(url="/my-security", status_code=303)
+    resp.set_cookie(key=DEVICE_COOKIE_NAME, value=device_token, max_age=DEVICE_TOKEN_DAYS * 24 * 3600,
+                    httponly=True, secure=True, samesite="lax")
+    return resp
+
+
+@app.post("/my-security/revoke-device")
+async def my_security_revoke(session_token: str = Cookie(default=None), device_id: int = Form(...)):
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = get_conn()
+    row = conn.execute("SELECT login_id FROM trusted_devices WHERE id=?", (int(device_id),)).fetchone()
+    conn.close()
+    if row and row["login_id"] == user["login_id"]:
+        revoke_device(int(device_id), user["login_id"])
+    return RedirectResponse(url="/my-security", status_code=303)
 
 
 @app.get("/auto-login/{token}")
@@ -5334,7 +5513,7 @@ def _sc_day_flows(branch_code: str, sel_date, codes: list):
         for _ in range(min(qty, 50)):
             ups_by_code.setdefault(r["item_code"], []).append({
                 "t": t, "code": r["item_code"],
-                "customer": (r["customer_name"] or "").strip() or "고객",
+                "customer": "고객",
             })
     for r in qr_rows:
         try:
@@ -17149,11 +17328,15 @@ async def master_login_history_page(
 
     rows_html = ""
     if not logs:
-        rows_html = '<tr><td colspan="5" style="text-align:center;padding:20px;color:#888;">접속 이력 없음</td></tr>'
+        rows_html = '<tr><td colspan="7" style="text-align:center;padding:20px;color:#888;">접속 이력 없음</td></tr>'
     else:
         for lg in logs:
-            device_raw = lg["device_info"] or "-"
+            lgd = dict(lg)
+            device_raw = lgd.get("device_info") or "-"
             device_short = device_raw[:40] + ("..." if len(device_raw) > 40 else "")
+            did = lgd.get("device_id")
+            trusted = ("#" + str(did)) if did else "-"
+            auth_method = lgd.get("auth_method") or "password"
             rows_html += f"""
             <tr>
               <td style="font-size:12px;">{to_kst_str(lg['logged_in_at'])}</td>
@@ -17161,6 +17344,8 @@ async def master_login_history_page(
               <td>{lg['role'] or '-'}</td>
               <td style="font-size:11px;color:#888;" title="{device_raw}">{device_short}</td>
               <td style="font-size:12px;">{lg['client_ip'] or '-'}</td>
+              <td style="font-size:12px;">{trusted}</td>
+              <td style="font-size:12px;">{auth_method}</td>
             </tr>"""
 
     login_id_options = '<option value="">전체 계정</option>'
@@ -17192,7 +17377,7 @@ async def master_login_history_page(
       <p style="font-size:13px;color:#888;margin-bottom:12px;">{len(logs)}건 (최근 300건까지 표시)</p>
       <table>
         <thead><tr>
-          <th>접속시각</th><th>계정</th><th>역할</th><th>기기정보</th><th>IP</th>
+          <th>접속시각</th><th>계정</th><th>역할</th><th>기기정보</th><th>IP</th><th>신뢰기기</th><th>인증방식</th>
         </tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
@@ -20821,6 +21006,167 @@ ACCORDION_CSS_JS = """
 """
 
 
+def _security_count_row(conn, table: str, name_col: str, hash_col: str) -> dict:
+    try:
+        r = conn.execute(
+            f"SELECT COUNT(*) AS total, "
+            f"SUM(CASE WHEN {name_col} IS NOT NULL AND {name_col}<>'' THEN 1 ELSE 0 END) AS plain_rows, "
+            f"SUM(CASE WHEN {hash_col} IS NOT NULL AND {hash_col}<>'' THEN 1 ELSE 0 END) AS hash_rows "
+            f"FROM {table}"
+        ).fetchone()
+        return {"total": int(r["total"] or 0), "plain": int(r["plain_rows"] or 0), "hash": int(r["hash_rows"] or 0)}
+    except Exception:
+        return {"total": 0, "plain": 0, "hash": 0}
+
+
+def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "") -> str:
+    from html import escape as esc
+    conn = get_conn()
+    try:
+        stats = [
+            ("결제내역 payment_records",) + tuple(_security_count_row(conn, "payment_records", "customer_name", "customer_name_hash").values()),
+            ("판매내역 sales_records",) + tuple(_security_count_row(conn, "sales_records", "customer_name", "customer_name_hash").values()),
+            ("현금수기행 closing_cash_lines",) + tuple(_security_count_row(conn, "closing_cash_lines", "customer", "customer_hash").values()),
+        ]
+        # 신규 스냅샷도 빈 customer_name 키는 유지하므로, 키 존재가 아니라 실제 평문 값이 있는지 직접 센다.
+        import json as _json_sec
+        snap_cnt = 0
+        try:
+            for rr in conn.execute("SELECT payload_json FROM payment_day_snapshots WHERE payload_json LIKE ?", ("%customer_name%",)).fetchall():
+                try:
+                    payload = _json_sec.loads(rr["payload_json"] or "[]")
+                except Exception:
+                    continue
+                if any(isinstance(x, dict) and str(x.get("customer_name") or "").strip() for x in (payload if isinstance(payload, list) else [])):
+                    snap_cnt += 1
+        except Exception:
+            snap_cnt = 0
+        closing_snap_cnt = 0
+        try:
+            for rr in conn.execute("SELECT snapshot_json FROM closing_saves WHERE snapshot_json LIKE ?", ("%customer_name%",)).fetchall():
+                try:
+                    snap = _json_sec.loads(rr["snapshot_json"] or "{}")
+                except Exception:
+                    continue
+                if any(isinstance(x, dict) and str(x.get("customer_name") or "").strip() for x in (snap.get("payment_rows") or [])):
+                    closing_snap_cnt += 1
+        except Exception:
+            closing_snap_cnt = 0
+        accounts = [dict(r) for r in conn.execute("SELECT * FROM accounts ORDER BY role DESC, login_id").fetchall()]
+    finally:
+        conn.close()
+
+    devices = list_devices()
+    h = []
+    h.append('<h2>🛡 보안 현황 · 2단계 기기 인증</h2>')
+    h.append('<div class="card" style="border-left:4px solid #1E2761;font-size:13px;line-height:1.65;">'
+             '<b>현재 적용 상태</b><br>'
+             '✅ DB 비밀번호 교체 · Supabase RLS 활성화 · QR HMAC 서명 검증 · 마감 화면 고객명 마스킹 · 지점 IP 로그인 제한<br>'
+             '✅ 고객명 해시 컬럼 백필 완료, 신규 저장은 해시 우선 · ⏳ 기존 평문 원문 삭제는 CSV 백업 승인 후 실행<br>'
+             '✅ 마스터/본사 계정은 비밀번호 + 신뢰 기기 2단계 인증 · ✅ 고객 QR 스캔은 로그인 없이 계속 동작'
+             '</div>')
+
+    key_state = '<span style="color:#166534;font-weight:bold;">설정됨</span>' if pii_key_configured() else '<span style="color:#B91C1C;font-weight:bold;">미설정</span>'
+    h.append('<div class="card"><h3 style="margin-top:0;">1. 고객명 해시 저장 진행 상태</h3>'
+             '<div style="font-size:13px;margin-bottom:8px;">PII_HMAC_KEY: ' + key_state + ' — 키 값 자체는 화면에 표시하지 않습니다.</div>'
+             '<div class="table-scroll-wrap"><table style="font-size:12px;min-width:620px;"><thead><tr><th>데이터</th><th style="text-align:right;">전체</th><th style="text-align:right;">해시 있음</th><th style="text-align:right;">평문 잔존</th><th>상태</th></tr></thead><tbody>')
+    for label, total, plain, hashed in stats:
+        if total == 0:
+            state, color = '데이터 없음', '#64748B'
+        elif plain == 0:
+            state, color = '완료', '#166534'
+        elif hashed > 0:
+            state, color = '해시 백필 완료 · 원문 삭제 대기', '#B45309'
+        else:
+            state, color = '해시 필요', '#B91C1C'
+        h.append('<tr><td>' + esc(label) + '</td><td style="text-align:right;">' + f'{total:,}' + '</td>'
+                 '<td style="text-align:right;">' + f'{hashed:,}' + '</td><td style="text-align:right;">' + f'{plain:,}' + '</td>'
+                 '<td style="color:' + color + ';font-weight:bold;">' + state + '</td></tr>')
+    h.append('</tbody></table></div>'
+             '<div style="font-size:12px;color:#666;margin-top:8px;">JSON 스냅샷 잔여: 결제 스냅샷 ' + str(snap_cnt) + '개 · 마감 저장본 ' + str(closing_snap_cnt) + '개. '
+             '평문 값이 남은 스냅샷만 계산한 수치입니다. 이 파일들도 평문 삭제 단계에서 함께 해시로 치환해야 합니다. 신규 스냅샷은 평문 없이 저장됩니다.</div></div>')
+
+    if issued_code:
+        h.append('<div class="card" style="background:#FFFBEB;border:1px solid #F59E0B;">'
+                 '<h3 style="margin-top:0;color:#92400E;">등록코드 발급됨 — 지금만 표시</h3>'
+                 '<div style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#111;">' + esc(issued_code) + '</div>'
+                 '<div style="font-size:13px;color:#666;">계정 <b>' + esc(issued_login) + '</b>용 1회용 코드입니다. 사용자에게 안전하게 전달하고 이 페이지를 닫으면 다시 확인할 수 없습니다.</div></div>')
+
+    h.append('<div class="card"><h3 style="margin-top:0;">2. 6자리 기기 등록코드 발급</h3>'
+             '<form method="post" action="/master/security/issue-code" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;">'
+             '<div style="min-width:220px;flex:1;"><div style="font-size:12px;color:#666;">대상 계정</div><select name="login_id" style="width:100%;">')
+    for a in accounts:
+        lid = str(a.get("login_id") or "")
+        label = lid + ' (' + str(a.get("role") or '') + (', 본사' if a.get("branch_type") == 'hq' else '') + ')'
+        h.append('<option value="' + esc(lid) + '">' + esc(label) + '</option>')
+    h.append('</select></div><button class="btn" type="submit">1회용 코드 발급</button></form>'
+             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하면 그 브라우저에 180일 기기 토큰이 저장됩니다. 마스터/본사 계정만 2단계 인증이 강제됩니다.</div></div>')
+
+    h.append('<div class="card"><h3 style="margin-top:0;">3. 등록 기기 관리</h3>')
+    if not devices:
+        h.append('<div style="color:#666;font-size:13px;">등록된 기기가 없습니다.</div>')
+    else:
+        h.append('<div class="table-scroll-wrap"><table style="font-size:12px;min-width:900px;"><thead><tr><th>계정</th><th>기기</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
+        for d in devices[:100]:
+            revoked = bool(d.get("revoked_at"))
+            ua = str(d.get("user_agent") or "")
+            device_label = str(d.get("device_name") or "등록 브라우저")
+            revoke_btn = ''
+            if not revoked:
+                revoke_btn = ('<form method="post" action="/master/security/revoke-device" onsubmit="return confirm(&quot;이 기기를 폐기할까요? 해당 기기의 로그인 세션도 함께 종료됩니다.&quot;);">'
+                              '<input type="hidden" name="device_id" value="' + str(int(d.get("id") or 0)) + '">'
+                              '<button class="btn" style="background:#B91C1C;padding:5px 9px;font-size:11px;" type="submit">폐기</button></form>')
+            h.append('<tr><td>' + esc(str(d.get("login_id") or "")) + '</td>'
+                     '<td>' + esc(device_label) + '<div style="font-size:10px;color:#888;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(ua[:110]) + '</div></td>'
+                     '<td>' + esc(str(d.get("created_at") or "")[:16]) + '</td>'
+                     '<td>' + esc(str(d.get("last_used_at") or "")[:16]) + '</td>'
+                     '<td>' + esc(str(d.get("last_ip") or "")) + '</td>'
+                     '<td style="color:' + ('#B91C1C' if revoked else '#166534') + ';font-weight:bold;">' + ('폐기됨' if revoked else '사용중') + '</td>'
+                     '<td>' + revoke_btn + '</td></tr>')
+        h.append('</tbody></table></div>')
+    h.append('<div style="font-size:12px;color:#666;margin-top:8px;">기기 토큰 원문은 DB에 저장되지 않고 HMAC 해시만 저장됩니다. 기기를 폐기하면 해당 기기의 세션도 즉시 종료됩니다.</div></div>')
+
+    h.append('<div class="card"><h3 style="margin-top:0;">4. 남은 작업</h3><ol style="font-size:13px;line-height:1.7;margin-bottom:0;">'
+             '<li>배포 후 며칠간 마감/중복결제/결제 수정 반영이 정상인지 확인합니다.</li>'
+             '<li>확인 후 고객명 CSV 백업 여부를 결정하고, 승인되면 평문 원문과 기존 JSON 스냅샷을 해시로 치환합니다.</li>'
+             '<li>인쇄된 구형 QR 교체가 끝나면 QR_REQUIRE_SIGNATURE=1을 설정해 무서명 QR을 차단합니다.</li>'
+             '</ol></div>')
+    return "".join(h)
+
+
+@app.get("/master/security", response_class=HTMLResponse)
+async def master_security_page(session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user or (user["role"] != "master" and user.get("branch_type") != "hq"):
+        return RedirectResponse(url="/login", status_code=303)
+    if user["role"] != "master" and not has_menu_permission(user["login_id"], "security"):
+        return RedirectResponse(url="/master", status_code=303)
+    return HTMLResponse(content=render_page(_security_page_html(user), user, "security"))
+
+
+@app.post("/master/security/issue-code", response_class=HTMLResponse)
+async def master_security_issue_code(session_token: str = Cookie(default=None), login_id: str = Form(...)):
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    conn = get_conn()
+    acc = conn.execute("SELECT login_id FROM accounts WHERE login_id=?", (login_id,)).fetchone()
+    conn.close()
+    if not acc:
+        return HTMLResponse(content=render_page('<div class="card">대상 계정이 없습니다.</div>', user, "security"), status_code=404)
+    code = create_registration_code(login_id, user["login_id"])
+    return HTMLResponse(content=render_page(_security_page_html(user, code, login_id), user, "security"))
+
+
+@app.post("/master/security/revoke-device")
+async def master_security_revoke_device(session_token: str = Cookie(default=None), device_id: int = Form(...)):
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    revoke_device(int(device_id), user["login_id"])
+    return RedirectResponse(url="/master/security", status_code=303)
+
+
 @app.get("/master/view-as")
 async def master_view_as(branch_code: str = "", session_token: str = Cookie(default=None)):
     """마스터/본사 → 지점 화면 보기 모드 시작 (읽기 전용). 세션에 view_branch_code를 기록."""
@@ -21110,6 +21456,16 @@ async def master_page(session_token: str = Cookie(default=None)):
           <div style="font-size:32px;">🔐</div>
           <div style="font-weight:bold;color:#1E2761;margin-top:8px;">접속 이력</div>
           <div style="color:#888;font-size:12px;margin-top:4px;">계정별 로그인 기록</div>
+        </div>
+      </a>
+        """)
+    if menu_allowed("security"):
+        etc_cards.append("""
+      <a href="/master/security" style="text-decoration:none;">
+        <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
+          <div style="font-size:32px;">🛡️</div>
+          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">보안/기기 인증</div>
+          <div style="color:#888;font-size:12px;margin-top:4px;">보안 상태·2단계 인증 관리</div>
         </div>
       </a>
         """)
@@ -27961,13 +28317,14 @@ def _save_sales_rows(rows: list, now_iso: str, dates: Optional[list] = None) -> 
             conn.execute("DELETE FROM sales_records WHERE sale_date=?", (d,))
         for start in range(0, len(rows), 1000):
             chunk = rows[start:start + 1000]
-            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
+            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
             params = []
             for r in chunk:
-                params.extend(list(r) + [now_iso])
+                cust_plain, cust_hash = customer_storage_values(r[3])
+                params.extend([r[0], r[1], r[2], cust_plain, cust_hash, r[4], r[5], r[6], now_iso])
             conn.execute(
                 "INSERT INTO sales_records "
-                "(sale_date, sale_datetime, branch_name, customer_name, item_name, item_code, quantity, created_at) "
+                "(sale_date, sale_datetime, branch_name, customer_name, customer_name_hash, item_name, item_code, quantity, created_at) "
                 "VALUES " + placeholders,
                 tuple(params)
             )
@@ -28580,13 +28937,14 @@ def _save_payment_rows(rows: list, target_date: str, slot: str, now_iso: str):
         )
         for start in range(0, len(rows), 500):
             chunk = rows[start:start + 500]
-            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
+            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
             params = []
             for r in chunk:
-                params.extend([r[0], slot] + list(r[1:]) + [now_iso])
+                cust_plain, cust_hash = customer_storage_values(r[3])
+                params.extend([r[0], slot, r[1], r[2], cust_plain, cust_hash, r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], now_iso])
             conn.execute(
                 "INSERT INTO payment_records "
-                "(pay_date, snapshot_slot, pay_datetime, branch_name, customer_name, pay_type, "
+                "(pay_date, snapshot_slot, pay_datetime, branch_name, customer_name, customer_name_hash, pay_type, "
                 "approve_amount, card_company_raw, card_company, approval_no, card_no_masked, "
                 "pay_status, receipt_no, created_at) "
                 "VALUES " + placeholders,
@@ -29419,7 +29777,7 @@ def _payment_live_rows(conn, pay_date: str, branch_key: str = "", slot: str = ""
         branch_sql = " AND REPLACE(branch_name, ' ', '')=?"
         params.append(branch_key)
     rows = conn.execute(
-        "SELECT pay_datetime, branch_name, customer_name, pay_type, approve_amount, "
+        "SELECT pay_datetime, branch_name, customer_name, customer_name_hash, pay_type, approve_amount, "
         "card_company, approval_no, card_no_masked, pay_status, receipt_no "
         "FROM payment_records WHERE pay_date=? AND snapshot_slot=?" + branch_sql +
         " ORDER BY branch_name, pay_datetime, receipt_no, approval_no, id",
@@ -29451,7 +29809,7 @@ def _payment_insert_snapshot(conn, branch_key: str, branch_name: str, pay_date: 
         "(branch_key, branch_name, pay_date, snapshot_kind, source_slot, payload_json, row_count, total_amount, created_at, version) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (branch_key, branch_name or branch_key, pay_date, kind, source_slot or "",
-         json.dumps(rows or [], ensure_ascii=False, separators=(",", ":")),
+         json.dumps(sanitize_payment_rows(rows or []), ensure_ascii=False, separators=(",", ":")),
          len(rows or []), total_amt, now_iso, int(version or 1))
     )
     _payment_upsert_cash_movement(conn, branch_key, pay_date, rows, source_slot, now_iso)
@@ -29474,9 +29832,10 @@ def _payment_snapshot_row(conn, pay_date: str, branch_key: str, kind: str = ""):
 def _payment_rows_content_fp(rows: list) -> str:
     """결제 원시행 dict 목록의 내용 지문 — 라이브/스냅샷 페이로드 양쪽에 같은 기준으로 쓴다."""
     import hashlib
-    keys = ("pay_datetime", "branch_name", "customer_name", "pay_type", "approve_amount",
+    keys = ("pay_datetime", "branch_name", "pay_type", "approve_amount",
             "card_company", "approval_no", "card_no_masked", "pay_status", "receipt_no")
-    canon = sorted("|".join(str(r.get(k) or "") for k in keys) for r in (rows or []))
+    canon = sorted((payment_row_customer_key(r) + "|" + "|".join(str(r.get(k) or "") for k in keys))
+                   for r in (rows or []))
     return hashlib.sha256(chr(10).join(canon).encode("utf-8")).hexdigest()
 
 
@@ -29860,19 +30219,22 @@ def _closing_payment_fingerprint(conn, pay_date: str, slot: str, branch_key: str
     import hashlib
     if not slot:
         return ""
-    sql = ("SELECT branch_name, pay_datetime, customer_name, pay_type, card_company, "
+    sql = ("SELECT branch_name, pay_datetime, customer_name, customer_name_hash, pay_type, card_company, "
            "approve_amount, pay_status, approval_no FROM payment_records "
            "WHERE pay_date=? AND snapshot_slot=?")
     params = [pay_date, slot]
     if branch_key:
         sql += " AND REPLACE(branch_name, ' ', '')=?"
         params.append(branch_key)
-    sql += " ORDER BY branch_name, pay_datetime, customer_name, approval_no, card_company, approve_amount"
+    sql += " ORDER BY branch_name, pay_datetime, approval_no, card_company, approve_amount"
     rows = conn.execute(sql, tuple(params)).fetchall()
+    rows = sorted(rows, key=lambda rr: (str(rr["branch_name"] or ""), str(rr["pay_datetime"] or ""),
+                                        payment_row_customer_key(rr), str(rr["approval_no"] or ""),
+                                        str(rr["card_company"] or ""), int(rr["approve_amount"] or 0)))
     h = hashlib.sha256()
     for r in rows:
-        h.update(("|".join(str(r[k] or "") for k in (
-            "branch_name", "pay_datetime", "customer_name", "pay_type", "card_company",
+        h.update((payment_row_customer_key(r) + "|" + "|".join(str(r[k] or "") for k in (
+            "branch_name", "pay_datetime", "pay_type", "card_company",
             "approve_amount", "pay_status", "approval_no")) + "\n").encode("utf-8"))
     return h.hexdigest()[:20]
 
@@ -29967,7 +30329,7 @@ def _closing_payment_identity(row: dict) -> str:
     receipt = _v("receipt_no")
     if receipt:
         return "R|" + receipt + "|" + _v("approval_no") + "|" + _v("card_no_masked")
-    return "N|" + _v("pay_datetime") + "|" + _v("customer_name") + "|" + _v("approval_no") + "|" + _v("card_no_masked")
+    return "N|" + _v("pay_datetime") + "|" + payment_row_customer_key(row) + "|" + _v("approval_no") + "|" + _v("card_no_masked")
 
 
 def _closing_payment_diff_rows(before_rows: list, after_rows: list) -> list:
@@ -30013,15 +30375,17 @@ def _closing_payment_diff_rows(before_rows: list, after_rows: list) -> list:
         else:
             changes = []
             for field, label in labels.items():
-                if _norm(field, b.get(field)) != _norm(field, a.get(field)):
+                bval = payment_row_customer_key(b) if field == "customer_name" else b.get(field)
+                aval = payment_row_customer_key(a) if field == "customer_name" else a.get(field)
+                if _norm(field, bval) != _norm(field, aval):
                     changes.append({"field": field, "label": label,
-                                    "before": b.get(field), "after": a.get(field)})
+                                    "before": bval, "after": aval})
             if changes:
                 diffs.append({"kind": "changed", "before": b, "after": a, "changes": changes})
 
     def _sort_key(d):
         r = d.get("after") or d.get("before") or {}
-        return (str(r.get("pay_datetime") or ""), str(r.get("customer_name") or ""), str(r.get("receipt_no") or ""))
+        return (str(r.get("pay_datetime") or ""), payment_row_customer_key(r), str(r.get("receipt_no") or ""))
     diffs.sort(key=_sort_key)
     return diffs
 
@@ -30033,19 +30397,23 @@ def _closing_guess_guardians(conn, pay_date: str, slot: str, branch_key: str, la
     cards = list(CLOSING_CASH_MEMBERS) if label == CLOSING_CASH_GROUP else [label]
     ph = ",".join(["?"] * len(cards))
     rows = conn.execute(
-        "SELECT customer_name, approval_no, COUNT(*) AS c FROM payment_records "
+        "SELECT customer_name, customer_name_hash, approval_no FROM payment_records "
         "WHERE pay_date=? AND snapshot_slot=? AND REPLACE(branch_name, ' ', '')=? "
         "AND pay_status<>'취소' AND approve_amount=? AND card_company IN (" + ph + ") "
-        "GROUP BY customer_name, approval_no ORDER BY c DESC, customer_name LIMIT 5",
+        "LIMIT 200",
         tuple([pay_date, slot, branch_key, amount] + cards)
     ).fetchall()
-    names = []
+    counts = {}
+    approvals = {}
     for r in rows:
-        nm = (r["customer_name"] or "").strip()
-        if not nm:
+        ck = payment_row_customer_key(r)
+        if not ck:
             continue
-        appr = (r["approval_no"] or "").strip()
-        cnt = int(r["c"] or 0)
+        counts[ck] = counts.get(ck, 0) + 1
+        approvals.setdefault(ck, (r["approval_no"] or "").strip())
+    names = []
+    for ck, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]:
+        appr = approvals.get(ck) or ""
         label = ("승인 " + appr) if appr else "승인번호 없음"
         names.append(label + (" · 같은 금액 " + str(cnt) + "회" if cnt >= 2 else ""))
     return ", ".join(names)
@@ -31339,7 +31707,7 @@ def _capture_closing_change_record(conn, branch_key, pay_date, save_id, base_row
     fp_src = json.dumps(cur_rows or [], ensure_ascii=False, sort_keys=True, default=str)
     fp = _hl.sha256(fp_src.encode("utf-8")).hexdigest()
     now_iso = (_dt2.utcnow() + _td2(hours=9)).strftime("%Y-%m-%dT%H:%M:%S")
-    diff_json = json.dumps(txn_diffs, ensure_ascii=False, default=str)
+    diff_json = json.dumps(sanitize_customer_in_obj(txn_diffs), ensure_ascii=False, default=str)
     conn.execute("DELETE FROM closing_change_records WHERE branch_key=? AND pay_date=?", (branch_key, pay_date))
     conn.execute(
         "INSERT INTO closing_change_records (branch_key, pay_date, save_id, live_fp, has_deviation, diff_json, trigger_src, captured_by, captured_at)"
@@ -31482,6 +31850,8 @@ async def closing_changes_page(session_token: str = Cookie(default=None), date: 
     def _fmt_field(field, value):
         if field == "approve_amount":
             return _money(value)
+        if field == "customer_name":
+            return "(고객명 해시)" if str(value or "").strip() else "-"
         value = str(value or "").strip()
         return value or "-"
     def _diff_desc(d):
@@ -32112,16 +32482,17 @@ async def closing_cash_save(request: Request, session_token: str = Cookie(defaul
             conn.execute("DELETE FROM closing_cash_lines WHERE branch_key=? AND pay_date=?", (key, pay_date))
             if sale_override is not None:
                 conn.execute(
-                    "INSERT INTO closing_cash_lines (branch_key, pay_date, kind, amount, customer, note, "
-                    "sort_order, updated_by, updated_at) VALUES (?, ?, 'sale', ?, '', ?, -1, ?, ?)",
+                    "INSERT INTO closing_cash_lines (branch_key, pay_date, kind, amount, customer, customer_hash, note, "
+                    "sort_order, updated_by, updated_at) VALUES (?, ?, 'sale', ?, '', '', ?, -1, ?, ?)",
                     (key, pay_date, sale_override,
                      "유비플러스 자동값 대신 수동 입력", user["login_id"], now_iso)
                 )
             for kind, amt, cust, note, i in lines:
+                cust_plain, cust_hash = customer_storage_values(cust)
                 conn.execute(
-                    "INSERT INTO closing_cash_lines (branch_key, pay_date, kind, amount, customer, note, "
-                    "sort_order, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (key, pay_date, kind, amt, cust, note, i, user["login_id"], now_iso)
+                    "INSERT INTO closing_cash_lines (branch_key, pay_date, kind, amount, customer, customer_hash, note, "
+                    "sort_order, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (key, pay_date, kind, amt, cust_plain, cust_hash, note, i, user["login_id"], now_iso)
                 )
         conn.commit()
     finally:
@@ -32217,7 +32588,7 @@ def _cash_book_collect(conn, month: str):
 
     # 2) closing_cash 실사 시재 + 수기 행
     line_rows = conn.execute(
-        "SELECT branch_key, pay_date, kind, amount, customer, note "
+        "SELECT branch_key, pay_date, kind, amount, customer, customer_hash, note "
         "FROM closing_cash_lines WHERE pay_date>=? AND pay_date<=? "
         "ORDER BY branch_key, pay_date, sort_order, id",
         (month_start, f"{month}-{last_day:02d}")).fetchall()
@@ -32237,7 +32608,7 @@ def _cash_book_collect(conn, month: str):
             row["use"] += amt
         elif k == "withdraw":
             row["withdraw"] += amt
-        memo = (r["customer"] or "").strip()
+        memo = "(고객명 해시)" if ((r["customer_hash"] or "") or (r["customer"] or "").strip()) else ""
         if r["note"]:
             memo = (memo + " " + r["note"]).strip() if memo else r["note"].strip()
         if memo:
@@ -32624,7 +32995,7 @@ async def closing_save(request: Request, session_token: str = Cookie(default=Non
             "receipt_entry_id": rc["id"], "receipt_method": rc["method"],
             "receipt_lines": rc["lines"], "rows": snap_rows,
             # L 슬롯은 이후 덮어쓰이므로, 마감 시점의 원시 결제행도 스냅샷 안에 함께 고정한다.
-            "payment_rows": _closing_payment_detail_rows(conn, pay_date, data["slot"], key),
+            "payment_rows": sanitize_payment_rows(_closing_payment_detail_rows(conn, pay_date, data["slot"], key)),
             "closer_name": closer_name or None,
         }
         try:
@@ -33737,7 +34108,7 @@ async def closing_payments_page(session_token: str = Cookie(default=None), branc
             continue
         items.append((r, g))
         if r["pay_status"] != "취소":
-            k = ((r["customer_name"] or "").strip(), int(r["approve_amount"] or 0), g)
+            k = (payment_row_customer_key(r), int(r["approve_amount"] or 0), g)
             dup[k] = dup.get(k, 0) + 1
 
     back = _closing_back_url(date, branch_param)
@@ -33771,10 +34142,10 @@ async def closing_payments_page(session_token: str = Cookie(default=None), branc
             amt = int(r["approve_amount"] or 0)
             net_cnt += -1 if cancel else 1
             net_amt += -amt if cancel else amt
-            cust = (r["customer_name"] or "").strip()
+            ck = payment_row_customer_key(r)
             note = ""
-            if not cancel and dup.get((cust, amt, g), 0) >= 2:
-                note = "동일 승인 패턴·동일 금액 " + str(dup[(cust, amt, g)]) + "회"
+            if not cancel and dup.get((ck, amt, g), 0) >= 2:
+                note = "동일 승인 패턴·동일 금액 " + str(dup[(ck, amt, g)]) + "회"
             color = ' style="color:#DC2626;"' if cancel else ''
             h.append('<tr' + color + '>' + ('<td>' + _esc(r["branch_name"] or "") + '</td>' if all_branches else '')
                      + '<td>' + _esc((r["pay_datetime"] or "")[-5:]) + '</td><td>' + _esc(str(r["approval_no"] or "").strip() or "-") + '</td><td>'
@@ -33902,14 +34273,14 @@ def _closing_verify_current(conn, pay_date: str):
     rows = []
     if slot:
         db_rows = conn.execute(
-            "SELECT pay_datetime, branch_name, customer_name, pay_type, approve_amount, "
+            "SELECT pay_datetime, branch_name, customer_name, customer_name_hash, pay_type, approve_amount, "
             "card_company_raw, card_company, approval_no, card_no_masked, pay_status, receipt_no "
             "FROM payment_records WHERE pay_date=? AND snapshot_slot=?",
             (pay_date, slot)
         ).fetchall()
         for r in db_rows:
             rows.append((
-                pay_date, r["pay_datetime"], r["branch_name"], r["customer_name"], r["pay_type"],
+                pay_date, r["pay_datetime"], r["branch_name"], payment_row_customer_key(r), r["pay_type"],
                 int(r["approve_amount"] or 0), r["card_company_raw"], r["card_company"],
                 r["approval_no"], r["card_no_masked"], r["pay_status"], r["receipt_no"],
             ))
@@ -33921,7 +34292,9 @@ def _closing_verify_current(conn, pay_date: str):
 
 def _closing_verify_row_key(r):
     """추가/삭제 판정용 행 키: 시각·지점(공백제거)·보호자·금액·상태·승인번호·영수증번호"""
-    return (r[1], _closing_norm(r[2]), (r[3] or "").strip(), int(r[5] or 0), r[10], r[8], r[11])
+    cv = str(r[3] or "").strip()
+    ck = cv if cv.startswith("H:") else effective_customer_key(cv)
+    return (r[1], _closing_norm(r[2]), ck, int(r[5] or 0), r[10], r[8], r[11])
 
 
 def _closing_verify_day_diff(cur_rows, new_rows):
@@ -33988,7 +34361,7 @@ def _closing_verify_example_html(rows) -> str:
         cancel = r[10] == "취소"
         items.append(
             _esc((r[1] or "")[11:16] or (r[1] or "")) + " " + _esc(r[2] or "") + " "
-            + _esc((r[3] or "").strip()) + " " + (("-" if cancel else "") + f"{amt:,}")
+            + "고객명 해시" + " " + (("-" if cancel else "") + f"{amt:,}")
             + " " + _esc(r[10] or "")
         )
     return "<br>".join(items)
