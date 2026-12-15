@@ -7,6 +7,7 @@ import re
 import socket
 import json
 import math
+import hashlib
 import httpx
 from pathlib import Path
 from datetime import datetime

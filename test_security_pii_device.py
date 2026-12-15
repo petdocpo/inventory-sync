@@ -92,5 +92,14 @@ class DeviceAuthTest(unittest.TestCase):
             os.unlink(db_path)
 
 
+class QrSigningTest(unittest.TestCase):
+    def test_signature_check_generates_and_accepts_signature(self):
+        with mock.patch.dict(os.environ, {"QR_SIGNING_SECRET": "test-qr-secret"}, clear=False):
+            sig = main._qr_signature("BRANCH", "ITEM", "OUT")
+            self.assertEqual(len(sig), 16)
+            self.assertEqual(main._qr_sig_check("BRANCH", "ITEM", "OUT", sig), "signed")
+            self.assertEqual(main._qr_sig_check("BRANCH", "ITEM", "OUT", sig + "0"), "bad_sig")
+
+
 if __name__ == "__main__":
     unittest.main()
