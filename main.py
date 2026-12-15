@@ -780,6 +780,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("raw_inventory_history", "synced_at", _retention_days("public.raw_inventory_history", 90), True),
         ("scan_view_log", "viewed_at", _retention_days("public.scan_view_log", 7), False),
         ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
+        ("login_history", "logged_in_at", _retention_days("public.login_history", 90), True),
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
         ("inventory_orphan_cleanup_log", "run_at", _retention_days("public.inventory_orphan_cleanup_log", 7), True),
         ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), False),
