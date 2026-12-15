@@ -168,14 +168,13 @@ class DeviceAuthTest(unittest.TestCase):
                 client = TestClient(main.app, base_url="https://testserver")
                 page = client.get("/device-verify", params={"pending": pending})
                 self.assertEqual(page.status_code, 200)
-                self.assertIn("지점 선택", page.text)
-                self.assertIn("개인/공용 선택", page.text)
+                self.assertIn("기기 구분", page.text)
+                self.assertIn("지점 PC 1", page.text)
                 self.assertIn("기기 사용자명", page.text)
 
                 missing_name = client.post("/device-verify", data={
                     "pending": pending,
                     "code": code,
-                    "device_branch_code": "HQ",
                     "device_kind": "personal",
                     "device_user_name": "",
                 }, follow_redirects=False)
@@ -184,7 +183,6 @@ class DeviceAuthTest(unittest.TestCase):
                 resp = client.post("/device-verify", data={
                     "pending": pending,
                     "code": code,
-                    "device_branch_code": "HQ",
                     "device_kind": "personal",
                     "device_user_name": "김철수 아이폰",
                 }, follow_redirects=False)
@@ -218,9 +216,9 @@ class DeviceAuthTest(unittest.TestCase):
                 shared_resp = client.post("/device-verify", data={
                     "pending": shared_pending,
                     "code": shared_code,
-                    "device_branch_code": "HQ",
                     "device_kind": "shared",
                     "device_user_name": "",
+                    "shared_pc_no": "1",
                 }, follow_redirects=False)
                 self.assertEqual(shared_resp.status_code, 303)
                 conn = sqlite3.connect(db_path)
@@ -229,6 +227,7 @@ class DeviceAuthTest(unittest.TestCase):
                 conn.close()
                 self.assertEqual(shared_device["device_kind"], "shared")
                 self.assertEqual(shared_device["device_user_name"], "")
+                self.assertEqual(shared_device["device_name"], "지점 PC 1")
                 self.assertEqual(main._device_actor_label(shared_device["device_user_name"], shared_device["device_kind"], shared_device["device_branch_name"]), "[공용] 본사/본부")
                 client.close()
                 client2.close()

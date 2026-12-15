@@ -658,8 +658,8 @@ def _purchase_record_status_badge(status) -> str:
 
 @app.get("/api/debug/check-service-key")
 async def debug_check_service_key(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     import base64
@@ -715,8 +715,8 @@ async def purchase_history_update_quantity(request: Request, session_token: str 
 @app.get("/api/cron/parse-order-mails")
 async def cron_parse_order_mails(authorization: str = Header(default=""), days: int = 2):
     """폐기된 발주 메일 파싱 크론 — purchase_records 단일 원천 전환으로 더 이상 실행하지 않는다."""
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     return JSONResponse(content={
         "status": "retired",
@@ -758,8 +758,8 @@ def delete_old_records(table: str, date_column: str, days: int, cast_timestamp: 
 
 @app.get("/api/cron/cleanup-old-data")
 async def cron_cleanup_old_data(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("cleanup-old-data"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -784,7 +784,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("login_history", "logged_in_at", _retention_days("public.login_history", 90), True),
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
         ("inventory_orphan_cleanup_log", "run_at", _retention_days("public.inventory_orphan_cleanup_log", 7), True),
-        ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), False),
+        ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), True),
     ]
 
     results = {}
@@ -848,8 +848,8 @@ async def cron_backfill_payment_snapshots(authorization: str = Header(default=""
     자동 폐기 장치: PAYMENT_BACKFILL_RETIRE_DATE 이후에는 미스냅샷 잔량을 먼저 확인하고,
     0건이면 아무 작업 없이 종료한다(사실상 폐기 — 외부 스케줄러 호출만 남은 상태).
     잔량이 있으면 정규 스냅샷 경로에 이상이 있다는 뜻이므로 계속 동작하며 경고를 남긴다."""
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     conn = get_conn()
     from datetime import timedelta as _tdf
@@ -4958,26 +4958,34 @@ def _device_branch_choices(account: dict) -> list:
     return choices
 
 
-def _validate_device_profile(account: dict, branch_code: str, device_kind: str, device_user_name: str):
-    choices = _device_branch_choices(account)
-    branch_code = str(branch_code or "").strip()
+def _validate_device_profile(account: dict, device_kind: str, device_user_name: str, shared_pc_no: str = ""):
+    """로그인한 계정의 지점에 기기를 귀속시킨다.
+    지점 PC(공용)는 계정당 1/2번 슬롯으로 등록하고, 개인기기는 사용자명을 필수로 받는다."""
+    account = account or {}
     kind = _normalized_device_kind(device_kind)
     device_user = _normalized_device_user_name(device_user_name)
-    choice_map = {c["code"]: c for c in choices}
-    if not branch_code or branch_code not in choice_map:
-        return None, "기기가 사용될 지점을 선택해 주세요."
+    slot = str(shared_pc_no or "").strip()
     if not kind:
-        return None, "기기 구분(개인/공용)을 선택해 주세요."
-    if kind == "personal" and not device_user:
-        return None, "개인 기기는 기기 사용자명을 입력해 주세요."
+        return None, "기기 구분(지점 PC/개인 기기)을 선택해 주세요."
+    if account.get("role") == "master" or account.get("branch_type") == "hq":
+        branch_code, branch_name = "HQ", "본사/본부"
+    else:
+        branch_code = str(account.get("branch_code") or "").strip()
+        branch_name = str(account.get("branch_name") or branch_code).strip()
+    if not branch_code:
+        return None, "로그인한 계정의 지점 정보가 없어 기기를 등록할 수 없습니다."
     if kind == "shared":
+        if slot not in ("1", "2"):
+            return None, "지점 PC 번호(1번/2번)를 선택해 주세요."
         device_user = ""
-    branch = choice_map[branch_code]
+    elif not device_user:
+        return None, "개인 기기는 기기 사용자명을 입력해 주세요."
     return {
-        "device_branch_code": branch["code"],
-        "device_branch_name": branch["name"],
+        "device_branch_code": branch_code,
+        "device_branch_name": branch_name,
         "device_kind": kind,
         "device_user_name": device_user,
+        "shared_pc_no": slot if kind == "shared" else "",
     }, ""
 
 
@@ -4991,33 +4999,44 @@ def _device_actor_label(device_user_name: str = "", device_kind: str = "", devic
 
 
 def _device_profile_form_fields(account: dict) -> str:
+    branch_name = "본사/본부" if (account or {}).get("role") == "master" or (account or {}).get("branch_type") == "hq" else str((account or {}).get("branch_name") or (account or {}).get("branch_code") or "로그인 지점")
     from html import escape as esc
-    choices = _device_branch_choices(account)
-    own_code = str((account or {}).get("branch_code") or "")
-    privileged = (account or {}).get("role") == "master" or (account or {}).get("branch_type") == "hq"
-    opts = ['<option value="">지점 선택</option>']
-    for c in choices:
-        selected = ' selected' if (not privileged and c["code"] == own_code) else ''
-        opts.append('<option value="' + esc(c["code"]) + '"' + selected + '>' + esc(c["name"]) + '</option>')
     return (
         '<div style="text-align:left;margin-bottom:12px;">'
-        '<label style="font-size:12px;color:#666;">A. 지점 선택 *</label>'
-        '<select name="device_branch_code" required style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-top:5px;">'
-        + "".join(opts) +
-        '</select></div>'
-        '<div style="text-align:left;margin-bottom:12px;">'
-        '<label style="font-size:12px;color:#666;display:block;margin-bottom:6px;">B. 개인/공용 선택 *</label>'
-        '<label style="font-size:14px;margin-right:16px;"><input type="radio" name="device_kind" value="personal" checked required '
-        'onclick="document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;block&quot;;document.getElementById(&quot;device-user-name&quot;).required=true;"> 개인</label>'
-        '<label style="font-size:14px;"><input type="radio" name="device_kind" value="shared" required '
-        'onclick="document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;none&quot;;document.getElementById(&quot;device-user-name&quot;).required=false;"> 공용</label>'
+        '<label style="font-size:12px;color:#666;display:block;margin-bottom:6px;">기기 구분 *</label>'
+        '<label style="font-size:14px;margin-right:16px;"><input type="radio" name="device_kind" value="shared" checked required '
+        'onclick="document.getElementById(&quot;shared-slot-wrap&quot;).style.display=&quot;block&quot;;document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;none&quot;;document.getElementById(&quot;device-user-name&quot;).required=false;document.getElementById(&quot;shared-pc-no&quot;).required=true;"> 지점 PC(공용)</label>'
+        '<label style="font-size:14px;"><input type="radio" name="device_kind" value="personal" required '
+        'onclick="document.getElementById(&quot;shared-slot-wrap&quot;).style.display=&quot;none&quot;;document.getElementById(&quot;device-user-wrap&quot;).style.display=&quot;block&quot;;document.getElementById(&quot;device-user-name&quot;).required=true;document.getElementById(&quot;shared-pc-no&quot;).required=false;"> 개인 기기</label>'
+        '<div style="font-size:12px;color:#777;margin-top:6px;">등록 지점은 로그인한 계정 기준: <b>' + esc(branch_name) + '</b></div>'
         '</div>'
-        '<div id="device-user-wrap" style="text-align:left;margin-bottom:12px;">'
-        '<label style="font-size:12px;color:#666;">C. 기기 사용자명(개인 선택 시 필수)</label>'
-        '<input id="device-user-name" name="device_user_name" maxlength="80" placeholder="예: 김철수 아이폰" required '
+        '<div id="shared-slot-wrap" style="text-align:left;margin-bottom:12px;">'
+        '<label style="font-size:12px;color:#666;">지점 PC 번호 *</label>'
+        '<select id="shared-pc-no" name="shared_pc_no" required style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:14px;margin-top:5px;">'
+        '<option value="">선택</option><option value="1">지점 PC 1</option><option value="2">지점 PC 2</option></select>'
+        '<div style="font-size:12px;color:#777;margin-top:5px;">지점마다 공용 PC가 2대이므로 각 PC에서 1번/2번을 나눠 등록하세요.</div>'
+        '</div>'
+        '<div id="device-user-wrap" style="text-align:left;margin-bottom:12px;display:none;">'
+        '<label style="font-size:12px;color:#666;">기기 사용자명(개인 선택 시 필수)</label>'
+        '<input id="device-user-name" name="device_user_name" maxlength="80" placeholder="예: 김철수 아이폰" '
         'style="width:100%;box-sizing:border-box;padding:11px;border:1px solid #ddd;border-radius:8px;font-size:15px;margin-top:5px;">'
         '</div>'
     )
+
+
+def _retire_same_named_active_devices(login_id: str, device_kind: str, device_name: str):
+    """지점 PC 1/2 슬롯 재등록 시 같은 계정+같은 슬롯의 기존 활성 기기는 폐기한다."""
+    if device_kind != "shared" or not device_name:
+        return 0
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id FROM trusted_devices WHERE login_id=? AND device_kind='shared' AND device_name=? AND revoked_at IS NULL",
+        (login_id, device_name)
+    ).fetchall()
+    conn.close()
+    for r in rows:
+        revoke_device(int(r["id"]), login_id)
+    return len(rows)
 
 
 def _create_device_auto_session(dev: dict, client_ip: str = "", user_agent: str = "") -> str:
@@ -5191,14 +5210,14 @@ def _device_verify_html(message: str = "", pending: str = "", error: bool = Fals
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>기기 인증</title>
 <style>body{{font-family:-apple-system,sans-serif;background:#f5f7fa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}.card{{background:#fff;padding:30px;border-radius:16px;box-shadow:0 2px 12px rgba(0,0,0,.1);width:380px}}input[name=code]{{width:100%;box-sizing:border-box;padding:13px;border:1px solid #ddd;border-radius:8px;font-size:20px;text-align:center;letter-spacing:8px;margin:8px 0 14px}}.btn{{width:100%;background:#1E2761;color:#fff;padding:13px;border:0;border-radius:8px;font-size:15px;cursor:pointer}}</style></head>
 <body><div class="card"><h2 style="color:#1E2761;text-align:center;margin-top:0;">🔐 기기 인증</h2>
-<p style="font-size:13px;color:#555;line-height:1.5;">비밀번호 확인은 완료됐습니다. 관리자에게 받은 <b>6자리 등록코드</b>를 입력하고, 이 기기의 <b>지점/개인·공용/사용자명</b>을 설정하면 이 브라우저가 신뢰 기기로 등록됩니다.</p>
+<p style="font-size:13px;color:#555;line-height:1.5;">비밀번호 확인은 완료됐습니다. 관리자에게 받은 <b>6자리 등록코드</b>를 입력하고, 이 기기의 <b>지점 PC/개인 기기</b> 정보를 설정하면 이 브라우저가 신뢰 기기로 등록됩니다.</p>
 {msg_html}
 <form method="post" action="/device-verify"><input type="hidden" name="pending" value="{esc(pending)}">
 <label style="font-size:12px;color:#666;">등록코드</label>
 <input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" placeholder="000000" required>
 {profile_fields}
 <button class="btn" type="submit">이 기기 등록하고 로그인</button></form>
-<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 지점·기기구분·사용자명이 함께 남습니다. 공용 기기는 개인 사용자명을 입력하지 않습니다. 코드는 1회용이며 24시간 동안만 유효하지만, 이 인증 화면은 로그인 후 15분만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
+<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 지점·기기구분·사용자명이 함께 남습니다. 지점 PC는 1번/2번 중 선택하고, 개인 기기만 사용자명을 입력합니다. 코드는 1회용이며 24시간 동안만 유효하지만, 이 인증 화면은 로그인 후 15분만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
 </div></body></html>"""
 
 
@@ -5212,15 +5231,14 @@ async def device_verify_page(pending: str = ""):
 
 @app.post("/device-verify", response_class=HTMLResponse)
 async def device_verify_submit(request: Request, pending: str = Form(...), code: str = Form(...),
-                               device_branch_code: str = Form(...), device_kind: str = Form(...),
-                               device_user_name: str = Form("")):
+                               device_kind: str = Form(...), device_user_name: str = Form(""), shared_pc_no: str = Form("")):
     pd = get_pending_login(pending)
     if not pd:
         return HTMLResponse(_device_verify_html("인증 화면의 유효시간(15분)이 지났습니다. 등록코드는 그대로 두고, 다시 로그인한 뒤 새 인증 화면에서 입력해 주세요.", "", True), status_code=400)
     if int(pd.get("attempts") or 0) >= 6:
         consume_pending_login(pending)
         return HTMLResponse(_device_verify_html("코드 입력 시도가 너무 많습니다. 다시 로그인해 주세요.", "", True), status_code=429)
-    profile, profile_error = _validate_device_profile(pd, device_branch_code, device_kind, device_user_name)
+    profile, profile_error = _validate_device_profile(pd, device_kind, device_user_name, shared_pc_no)
     if profile_error:
         return HTMLResponse(_device_verify_html(profile_error, pending, True, account=pd), status_code=400)
     device_user = profile["device_user_name"]
@@ -5229,8 +5247,9 @@ async def device_verify_submit(request: Request, pending: str = Form(...), code:
         increment_pending_attempt(pending)
         return HTMLResponse(_device_verify_html("등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", pending, True, account=pd), status_code=401)
     ua = request.headers.get("user-agent", "")[:500]
+    _retire_same_named_active_devices(pd["login_id"], profile["device_kind"], (("지점 PC " + profile.get("shared_pc_no", "")) if profile["device_kind"] == "shared" else "개인 기기"))
     device_token, device_id = create_trusted_device(pd["login_id"], pd.get("role") or "", pd.get("branch_code") or "",
-                                                    "등록 브라우저", ua, client_ip, device_user,
+                                                    (("지점 PC " + profile.get("shared_pc_no", "")) if profile["device_kind"] == "shared" else "개인 기기"), ua, client_ip, device_user,
                                                     profile["device_branch_code"], profile["device_branch_name"],
                                                     profile["device_kind"])
     consume_pending_login(pending)
@@ -5296,12 +5315,11 @@ async def my_security_page(session_token: str = Cookie(default=None)):
 
 @app.post("/my-security/enroll", response_class=HTMLResponse)
 async def my_security_enroll(request: Request, session_token: str = Cookie(default=None), code: str = Form(...),
-                             device_branch_code: str = Form(...), device_kind: str = Form(...),
-                             device_user_name: str = Form("")):
+                             device_kind: str = Form(...), device_user_name: str = Form(""), shared_pc_no: str = Form("")):
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-    profile, profile_error = _validate_device_profile(user, device_branch_code, device_kind, device_user_name)
+    profile, profile_error = _validate_device_profile(user, device_kind, device_user_name, shared_pc_no)
     if profile_error:
         return _my_security_page(user, session_token or "", profile_error, True)
     device_user = profile["device_user_name"]
@@ -5309,8 +5327,9 @@ async def my_security_enroll(request: Request, session_token: str = Cookie(defau
     if not verify_registration_code(user["login_id"], code, client_ip):
         return _my_security_page(user, session_token or "", "등록코드가 올바르지 않거나 이미 사용/만료되었습니다.", True)
     ua = request.headers.get("user-agent", "")[:500]
+    _retire_same_named_active_devices(user["login_id"], profile["device_kind"], (("지점 PC " + profile.get("shared_pc_no", "")) if profile["device_kind"] == "shared" else "개인 기기"))
     device_token, device_id = create_trusted_device(user["login_id"], user.get("role") or "", user.get("branch_code") or "",
-                                                    "사용자 등록 브라우저", ua, client_ip, device_user,
+                                                    (("지점 PC " + profile.get("shared_pc_no", "")) if profile["device_kind"] == "shared" else "개인 기기"), ua, client_ip, device_user,
                                                     profile["device_branch_code"], profile["device_branch_name"],
                                                     profile["device_kind"])
     conn = get_conn()
@@ -10634,9 +10653,7 @@ async def stock_closing_reminder_test(request: Request, session_token: str = Coo
 async def cron_stock_closing_reminder(request: Request):
     """매일 10:00(KST) 실행 — 전일 날짜 재고 마감이 미제출인 지점에 자동 발송. 자동 발송 스위치가 모두 꺼져 있으면 아무것도 하지 않는다."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("stock-closing-reminder"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -18347,8 +18364,8 @@ async def master_schedule_delete(request: Request, session_token: str = Cookie(d
 
 @app.get("/api/cron/send-scheduled-messages")
 async def cron_send_scheduled_messages(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("send-scheduled-messages"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -18393,8 +18410,8 @@ async def cron_send_scheduled_messages(authorization: str = Header(default="")):
 
 @app.get("/api/cron/send-unsubmitted-reminder")
 async def cron_send_unsubmitted_reminder(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("send-unsubmitted-reminder"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -18466,8 +18483,8 @@ async def cron_send_unsubmitted_reminder(authorization: str = Header(default="")
 
 @app.get("/api/cron/send-survey-unsubmitted-reminder")
 async def cron_send_survey_unsubmitted_reminder(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("send-survey-unsubmitted-reminder"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -18545,8 +18562,8 @@ async def cron_send_survey_unsubmitted_reminder(authorization: str = Header(defa
 
 @app.get("/api/cron/check-qr-raw-mismatch")
 async def cron_check_qr_raw_mismatch(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("check-qr-raw-mismatch"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -18607,8 +18624,8 @@ async def cron_check_qr_raw_mismatch(authorization: str = Header(default="")):
 
 @app.get("/api/cron/check-new-purchase")
 async def cron_check_new_purchase(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("check-new-purchase"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -19029,8 +19046,8 @@ async def master_toggle_stocktake_notify(session_token: str = Cookie(default=Non
 async def cron_send_eod_alert(authorization: str = Header(default="")):
     """긴급발주 알럿 일일 발송 (cron-job.org 매일 10:00 호출).
     eod_alert_enabled='true' 일 때만 동작. 지점별 Teams 채널로 지점×품번 목록 발송."""
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("send-eod-alert"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -23899,8 +23916,8 @@ def _safety_tracking_fetch(snapshot_date: str, branch: str = "", reason: str = "
 
 @app.get("/api/cron/snapshot-safety-stock")
 async def cron_snapshot_safety_stock(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if _legacy_snapshots_retired():
         return JSONResponse(content={"status": "retired", "detail": "안전재고 일일 스냅샷은 2026년 12월까지만 운영합니다."})
@@ -27422,8 +27439,8 @@ async def _fetch_and_process_s3_csv():
 
 @app.get("/api/cron/compute-purchase-tracking-snapshot")
 async def cron_compute_purchase_tracking_snapshot(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if _legacy_snapshots_retired():
         return JSONResponse(content={"status": "retired", "detail": "발주 추적 스냅샷은 2026년 12월까지만 운영합니다."})
@@ -27474,8 +27491,8 @@ def _stocktake_send_announce(year_month: str, test: bool = False, target: str = 
 
 @app.get("/api/cron/select-stocktake-items")
 async def cron_select_stocktake_items(authorization: str = Header(default="")):
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
     if not _cron_job_enabled("select-stocktake-items"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -29698,9 +29715,7 @@ async def _sync_payment_latest(target_date: str = "") -> dict:
 @app.get("/api/cron/sync-payment-latest")
 async def cron_sync_payment_latest(request: Request, date: str = ""):
     import re
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-payment-latest"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -29825,9 +29840,7 @@ def _take_stock_snapshot(slot: str) -> dict:
 @app.get("/api/cron/sync-payment-records")
 async def cron_sync_payment_records(request: Request, slot: str = "", date: str = ""):
     import re
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-payment-records"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -35431,9 +35444,7 @@ async def cron_closing_reminder(request: Request):
     스위치(미제출/불일치/지점 발송/테스트 발송)가 모두 꺼져 있으면 아무것도 하지 않는다.
     기존 크론과 같은 인증(CRON_SECRET Bearer)과 dedup(system_settings 'closing_reminder_last')을 쓴다."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("closing-reminder"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -35484,9 +35495,7 @@ async def cron_closing_reminder(request: Request):
 @app.get("/api/cron/sync-sales-records")
 async def cron_sync_sales_records(request: Request, date: str = ""):
     import re
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-sales-records"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -35503,9 +35512,7 @@ async def cron_sync_sales_records(request: Request, date: str = ""):
 @app.get("/api/cron/sync-sales-latest")
 async def cron_sync_sales_latest(request: Request, end_date: str = ""):
     import re
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-sales-latest"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -35529,9 +35536,7 @@ async def cron_sync_sales_latest(request: Request, end_date: str = ""):
 
 @app.get("/api/cron/rollup-monthly-actuals")
 async def cron_rollup_monthly_actuals(request: Request, months: str = ""):
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("rollup-monthly-actuals"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -35548,9 +35553,7 @@ async def cron_rollup_monthly_actuals(request: Request, months: str = ""):
 @app.get("/api/cron/sync-raw-inventory")
 async def cron_sync_raw_inventory(request: Request):
     # Vercel Cron 요청 검증 (Authorization 헤더로 비인가 접근 차단)
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-raw-inventory"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -36044,9 +36047,7 @@ async def _fetch_and_process_purchase_records_csv():
 
 @app.get("/api/cron/sync-purchase-records")
 async def cron_sync_purchase_records(request: Request):
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-purchase-records"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -36063,9 +36064,7 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
     - target: sales=YYYYMMDD 또는 rolling14:YYYYMMDD, payment=YYYYMMDD:슬롯(21|22|24|L), raw/purchase는 생략(latest)
     - body: multipart file=... 또는 text/csv raw body"""
     import re as _re
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
 
     job = (job or "").strip()
@@ -36319,11 +36318,89 @@ async def cron_upload_purchase_approvals(request: Request):
     return JSONResponse(content={"success": success, "skipped": skipped, "errors": errors[:20]})
 
 
+def _freshness_parse_ts(value):
+    if not value:
+        return None
+    txt = str(value).strip().replace("T", " ")[:19]
+    try:
+        return datetime.strptime(txt, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def _freshness_should_alert(conn, job: str, now_txt: str) -> bool:
+    key = "external_freshness_alerted:" + job
+    row = conn.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
+    if row:
+        last = _freshness_parse_ts(row["value"])
+        now = _freshness_parse_ts(now_txt)
+        if last and now and (now - last).total_seconds() < 12 * 3600:
+            return False
+    conn.execute(
+        "INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        (key, now_txt, now_txt)
+    )
+    conn.commit()
+    return True
+
+
+@app.get("/api/cron/check-external-data-freshness")
+async def cron_check_external_data_freshness(request: Request):
+    """4대 외부수신 데이터의 최신성 검사 — 기준 초과 시 Teams/이메일 실패 알림."""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if not _cron_job_enabled("check-external-data-freshness"):
+        return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
+    from datetime import timedelta
+    kst_now = _kst_now().replace(tzinfo=None)
+    utc_now = datetime.utcnow()
+    checks = []
+    conn = get_conn()
+    try:
+        rows = {
+            "sync-raw-inventory": conn.execute("SELECT MAX(uploaded_at) AS v FROM raw_inventory").fetchone(),
+            "sync-payment-latest": conn.execute("SELECT MAX(run_at) AS v FROM payment_sync_log WHERE slot='L' AND status='success'").fetchone(),
+            "sync-sales-records": conn.execute("SELECT MAX(created_at) AS v FROM sales_records").fetchone(),
+            "sync-purchase-records": conn.execute("SELECT MAX(COALESCE(updated_at, csv_seen_at, created_at)) AS v FROM purchase_records").fetchone(),
+        }
+        specs = {
+            "sync-raw-inventory": ("재고현황", 1.0, utc_now, "15분 주기"),
+            "sync-payment-latest": ("결제내역", 1.0, kst_now, "15분 주기"),
+            "sync-sales-records": ("판매내역", 30.0, kst_now, "매일 1회"),
+            "sync-purchase-records": ("구매내역", 30.0, utc_now, "매일 1회"),
+        }
+        stale = []
+        for job, (label, limit_h, base_now, cycle) in specs.items():
+            ts = _freshness_parse_ts((rows[job] or {}).get("v"))
+            age_h = ((base_now - ts).total_seconds() / 3600.0) if ts else None
+            item = {"job": job, "label": label, "last": str((rows[job] or {}).get("v") or ""), "age_hours": age_h, "limit_hours": limit_h, "cycle": cycle}
+            if age_h is None or age_h > limit_h:
+                item["stale"] = True
+                stale.append(item)
+            checks.append(item)
+        now_txt = kst_now.strftime("%Y-%m-%d %H:%M:%S")
+        alerted = []
+        for item in stale:
+            if _freshness_should_alert(conn, item["job"], now_txt):
+                age = "기록 없음" if item["age_hours"] is None else f"{item['age_hours']:.1f}시간 경과"
+                report_cron_failure("external-data-freshness:" + item["job"],
+                    f"{item['label']} 수신이 지연되고 있습니다. 주기: {item['cycle']} / 기준: {item['limit_hours']}시간 / 상태: {age} / 마지막: {item['last'] or '없음'}")
+                alerted.append(item["job"])
+        return {"status": "stale" if stale else "ok", "checks": checks, "alerted": alerted}
+    except Exception as e:
+        err = str(e)[:500]
+        report_cron_failure("check-external-data-freshness", err)
+        return JSONResponse(status_code=500, content={"status": "error", "detail": err})
+    finally:
+        conn.close()
+
+
 @app.get("/api/cron/fallback-status")
 async def cron_fallback_status(authorization: str = Header(default="")):
     """PC watchdog용 — job별 마지막 성공 시각 + 대기 중인 fallback 페이로드 목록."""
-    expected = f"Bearer {os.environ.get('CRON_SECRET', '')}"
-    if authorization != expected:
+    cron_secret = os.environ.get("CRON_SECRET", "")
+    if not cron_secret or authorization != f"Bearer {cron_secret}":
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
 
     conn = get_conn()
@@ -36681,9 +36758,7 @@ def _process_product_master_csv_text(text: str):
 
 @app.get("/api/cron/sync-product-master")
 async def cron_sync_product_master(request: Request):
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-product-master"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
@@ -36695,14 +36770,14 @@ async def cron_sync_product_master(request: Request):
 @app.post("/api/cron/upload-product-master")
 async def cron_upload_product_master(request: Request):
     """PC 스크립트가 생성한 상품마스터 CSV를 직접 POST로 수신 (pull 방식의 대안)."""
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-product-master"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
     raw = await request.body()
+    if len(raw) > 10 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"detail": "CSV 파일이 너무 큽니다(10MB 초과)."})
     text = _decode_csv_bytes(raw)
     if text is None:
         return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
@@ -36873,14 +36948,14 @@ def _process_vendor_master_csv_text(text: str):
 @app.post("/api/cron/upload-vendor-master")
 async def cron_upload_vendor_master(request: Request):
     """PC 스크립트가 생성한 구매처(거래처) CSV를 직접 POST로 수신."""
-    auth_header = request.headers.get("authorization", "")
-    cron_secret = os.environ.get("CRON_SECRET", "")
-    if cron_secret and auth_header != f"Bearer {cron_secret}":
+    if not _cron_authorized(request):
         return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     if not _cron_job_enabled("sync-vendor-master"):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
     raw = await request.body()
+    if len(raw) > 10 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"detail": "CSV 파일이 너무 큽니다(10MB 초과)."})
     text = _decode_csv_bytes(raw)
     if text is None:
         return JSONResponse(status_code=400, content={"detail": "CSV 인코딩을 판별할 수 없습니다."})
@@ -39969,6 +40044,7 @@ CRON_MANAGE_JOBS = [
     ("send-survey-unsubmitted-reminder", "설문 미제출 알림", "설문 미제출 지점 알림", "주기적", "알림/리마인더", "send-survey-unsubmitted-reminder", False),
     ("check-qr-raw-mismatch", "QR-RAW 불일치 검사", "재고 불일치 감지 → 알림", "3시간마다", "알림/리마인더", "check-qr-raw-mismatch", False),
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
+    ("check-external-data-freshness", "외부수신 최신성 검사", "재고·결제·판매·구매 데이터가 기준 시간보다 오래되면 Teams/이메일 알림", "15분마다 권장", "알림/리마인더", "external-data-freshness", False),
     # ── 집계/정리 ──
     ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 rolling 수신 성공 시 같은 호출에서 자동 실행", "sync-sales-latest와 함께", "집계/정리", "rollup-monthly-actuals", True),
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
