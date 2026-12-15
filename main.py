@@ -4977,7 +4977,7 @@ def _validate_device_profile(account: dict, device_kind: str, device_user_name: 
     if kind == "shared":
         if slot not in ("1", "2"):
             return None, "지점 PC 번호(1번/2번)를 선택해 주세요."
-        device_user = ""
+        device_user = "지점 PC " + slot
     elif not device_user:
         return None, "개인 기기는 기기 사용자명을 입력해 주세요."
     return {
@@ -4992,7 +4992,7 @@ def _validate_device_profile(account: dict, device_kind: str, device_user_name: 
 def _device_actor_label(device_user_name: str = "", device_kind: str = "", device_branch_name: str = "") -> str:
     user_name = _normalized_device_user_name(device_user_name)
     if user_name:
-        return user_name
+        return ("[공용] " + user_name) if str(device_kind or "") == "shared" else user_name
     if str(device_kind or "") == "shared":
         return "[공용] " + (str(device_branch_name or "").strip() or "지점미지정")
     return "-"

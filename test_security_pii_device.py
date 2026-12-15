@@ -226,9 +226,9 @@ class DeviceAuthTest(unittest.TestCase):
                 shared_device = conn.execute("SELECT * FROM trusted_devices ORDER BY id DESC LIMIT 1").fetchone()
                 conn.close()
                 self.assertEqual(shared_device["device_kind"], "shared")
-                self.assertEqual(shared_device["device_user_name"], "")
+                self.assertEqual(shared_device["device_user_name"], "지점 PC 1")
                 self.assertEqual(shared_device["device_name"], "지점 PC 1")
-                self.assertEqual(main._device_actor_label(shared_device["device_user_name"], shared_device["device_kind"], shared_device["device_branch_name"]), "[공용] 본사/본부")
+                self.assertEqual(main._device_actor_label(shared_device["device_user_name"], shared_device["device_kind"], shared_device["device_branch_name"]), "[공용] 지점 PC 1")
                 client.close()
                 client2.close()
         finally:
