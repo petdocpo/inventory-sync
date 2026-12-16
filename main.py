@@ -2457,6 +2457,19 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
 
+    # 동기화 파일 단위의 마지막 수신 성공 시각. raw_inventory.uploaded_at은 행이 실제 변경된 시각만 남기고,
+    # 파일이 변하지 않아도 수신 성공 사실은 이 테이블에 기록한다.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS raw_inventory_sync_state (
+            branch_code TEXT PRIMARY KEY,
+            last_synced_at TEXT,
+            source TEXT,
+            row_count INTEGER DEFAULT 0,
+            payload_hash TEXT,
+            updated_at TEXT
+        )
+    """)
+
     if USE_POSTGRES:
         try:
             conn.execute("""
@@ -10861,15 +10874,23 @@ async def dashboard(
                 (filter_branch,)
             ).fetchone()
             raw_last = conn.execute(
-                "SELECT MAX(uploaded_at) as t FROM raw_inventory WHERE branch_code=?",
-                (filter_branch,)
+                "SELECT MAX(v) as t FROM ("
+                "SELECT last_synced_at AS v FROM raw_inventory_sync_state WHERE branch_code=? "
+                "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory WHERE branch_code=?"
+                ") x",
+                (filter_branch, filter_branch)
             ).fetchone()
         else:
             rows = conn.execute(
                 "SELECT * FROM inventory ORDER BY branch_code, item_code"
             ).fetchall()
             scan_last = conn.execute("SELECT MAX(scanned_at) as t FROM scan_log").fetchone()
-            raw_last = conn.execute("SELECT MAX(uploaded_at) as t FROM raw_inventory").fetchone()
+            raw_last = conn.execute(
+                "SELECT MAX(v) as t FROM ("
+                "SELECT last_synced_at AS v FROM raw_inventory_sync_state "
+                "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory"
+                ") x"
+            ).fetchone()
     else:
         rows = conn.execute(
             "SELECT * FROM inventory WHERE branch_code=? ORDER BY item_code",
@@ -10880,8 +10901,11 @@ async def dashboard(
             (user["branch_code"],)
         ).fetchone()
         raw_last = conn.execute(
-            "SELECT MAX(uploaded_at) as t FROM raw_inventory WHERE branch_code=?",
-            (user["branch_code"],)
+            "SELECT MAX(v) as t FROM ("
+            "SELECT last_synced_at AS v FROM raw_inventory_sync_state WHERE branch_code=? "
+            "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory WHERE branch_code=?"
+            ") x",
+            (user["branch_code"], user["branch_code"])
         ).fetchone()
     conn.close()
     rows = [r for r in rows if not _is_inventory_excluded_branch(branch_code=r["branch_code"])]
@@ -27370,20 +27394,28 @@ async def _fetch_and_process_s3_csv():
 
         conn = get_conn()
         scan_out_map = _today_scan_out_map(conn)
-        # UPS 변동 이력용 — 삭제 전에 현재 수량 맵을 떠 둔다 (값이 바뀐 행만 history에 기록)
+        # 차분 반영용 — 기존 행을 한 번만 읽고, 값이 바뀐 행만 UPDATE/INSERT 한다.
+        # uploaded_at은 이제 "행이 마지막으로 바뀐 시각"이며, 파일 수신 성공 시각은 raw_inventory_sync_state에 기록한다.
         prev_qty = {}
+        existing_map = {}
         try:
+            branch_list = sorted(branches_in_file)
+            ph = ",".join(["?"] * len(branch_list))
             for r in conn.execute(
-                "SELECT branch_code, item_code, quantity FROM raw_inventory WHERE source='auto_s3'"
+                "SELECT branch_code, branch_name, item_name, item_code, quantity, source "
+                "FROM raw_inventory WHERE branch_code IN (" + ph + ")",
+                branch_list
             ).fetchall():
+                key = (str(r["branch_code"]), str(r["item_code"]))
+                existing_map[key] = r
                 prev_qty[str(r["branch_code"]) + "|" + str(r["item_code"])] = r["quantity"]
         except Exception:
             prev_qty = {}
+            existing_map = {}
 
-        for bc in branches_in_file:
-            conn.execute("DELETE FROM raw_inventory WHERE branch_code=?", (bc,))
-        # 삭제+삽입을 하나의 트랜잭션으로 유지 — 중간 commit하면 삽입이 끝날 때까지
-        # 다른 접속에 raw_inventory가 비어 보이는 구간이 생긴다 (최종 commit에서 원자적으로 교체)
+        desired_keys = set()
+        raw_delta_stats = {"inserted": 0, "updated": 0, "unchanged": 0, "deleted": 0}
+        payload_hash = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
         for idx, row, branch_code, branch_name in parsed_rows:
             try:
@@ -27391,7 +27423,6 @@ async def _fetch_and_process_s3_csv():
                 item_code = str(row[col_map["item_code"]]).strip() if col_map["item_code"] < len(row) and row[col_map["item_code"]] else ""
 
                 if not item_code:
-                    import hashlib
                     name_hash = hashlib.md5(item_name.encode('utf-8')).hexdigest()[:8]
                     item_code = f"미지정_{name_hash}"
 
@@ -27408,17 +27439,40 @@ async def _fetch_and_process_s3_csv():
                 scan_out = scan_out_map.get(f"{branch_code}|{item_code}", 0)
                 hq_total = _calc_hq_total(add_h, add_q, sub_d, scan_out)
 
-                conn.execute("""
-                    INSERT INTO raw_inventory
-                      (branch_code, branch_name, item_name, item_code, quantity, source, uploaded_at)
-                    VALUES (?, ?, ?, ?, ?, 'auto_s3', ?)
-                    ON CONFLICT(branch_code, item_code) DO UPDATE SET
-                      quantity=excluded.quantity,
-                      item_name=excluded.item_name,
-                      branch_name=excluded.branch_name,
-                      source=excluded.source,
-                      uploaded_at=excluded.uploaded_at
-                """, (branch_code, branch_name, item_name, item_code, raw_quantity, now))
+                _raw_key = (str(branch_code), str(item_code))
+                existing_raw = existing_map.get(_raw_key)
+                if existing_raw is None:
+                    raw_changed = True
+                    raw_delta_stats["inserted"] += 1
+                else:
+                    try:
+                        existing_qty = int(existing_raw["quantity"] or 0)
+                    except Exception:
+                        existing_qty = 0
+                    raw_changed = (
+                        existing_qty != raw_quantity
+                        or str(existing_raw["item_name"] or "") != item_name
+                        or str(existing_raw["branch_name"] or "") != branch_name
+                        or str(existing_raw["source"] or "") != "auto_s3"
+                    )
+                    if raw_changed:
+                        raw_delta_stats["updated"] += 1
+                    else:
+                        raw_delta_stats["unchanged"] += 1
+
+                if raw_changed:
+                    conn.execute("""
+                        INSERT INTO raw_inventory
+                          (branch_code, branch_name, item_name, item_code, quantity, source, uploaded_at)
+                        VALUES (?, ?, ?, ?, ?, 'auto_s3', ?)
+                        ON CONFLICT(branch_code, item_code) DO UPDATE SET
+                          quantity=excluded.quantity,
+                          item_name=excluded.item_name,
+                          branch_name=excluded.branch_name,
+                          source=excluded.source,
+                          uploaded_at=excluded.uploaded_at
+                    """, (branch_code, branch_name, item_name, item_code, raw_quantity, now))
+                desired_keys.add(_raw_key)
 
                 # 값이 바뀐 경우에만 UPS 변동 이력 기록 (마감 후 반영 시점 추적용)
                 _hk = str(branch_code) + "|" + str(item_code)
@@ -27477,6 +27531,31 @@ async def _fetch_and_process_s3_csv():
                 errors.append(f"행 {idx}: {str(e)[:50]}")
                 skipped += 1
 
+        # 파일에서 사라진 행만 삭제한다. 기존 방식처럼 지점 전체를 지우지 않으므로
+        # 무변경 행의 DELETE/INSERT와 dead tuple 생성을 피할 수 있다.
+        for stale_key in sorted(set(existing_map.keys()) - desired_keys):
+            conn.execute(
+                "DELETE FROM raw_inventory WHERE branch_code=? AND item_code=?",
+                (stale_key[0], stale_key[1])
+            )
+            raw_delta_stats["deleted"] += 1
+
+        branch_counts = {}
+        for _idx, _row, bc, _bn in parsed_rows:
+            branch_counts[bc] = branch_counts.get(bc, 0) + 1
+        for bc in branches_in_file:
+            conn.execute("""
+                INSERT INTO raw_inventory_sync_state
+                  (branch_code, last_synced_at, source, row_count, payload_hash, updated_at)
+                VALUES (?, ?, 'auto_s3', ?, ?, ?)
+                ON CONFLICT(branch_code) DO UPDATE SET
+                  last_synced_at=excluded.last_synced_at,
+                  source=excluded.source,
+                  row_count=excluded.row_count,
+                  payload_hash=excluded.payload_hash,
+                  updated_at=excluded.updated_at
+            """, (bc, now, branch_counts.get(bc, 0), payload_hash, now))
+
         conn.commit()
         conn.close()
 
@@ -27494,6 +27573,7 @@ async def _fetch_and_process_s3_csv():
                 "hq_debug": debug_hq_log[:20],
                 "name_sync": name_sync,
                 "orphan_cleanup": orphan_cleanup,
+                "raw_delta": raw_delta_stats,
                 "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
@@ -36431,7 +36511,12 @@ async def cron_check_external_data_freshness(request: Request):
     conn = get_conn()
     try:
         rows = {
-            "sync-raw-inventory": conn.execute("SELECT MAX(uploaded_at) AS v FROM raw_inventory").fetchone(),
+            "sync-raw-inventory": conn.execute(
+                "SELECT MAX(v) AS v FROM ("
+                "SELECT last_synced_at AS v FROM raw_inventory_sync_state "
+                "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory"
+                ") x"
+            ).fetchone(),
             "sync-payment-latest": conn.execute("SELECT MAX(run_at) AS v FROM payment_sync_log WHERE slot='L' AND status='success'").fetchone(),
             "sync-sales-records": conn.execute("SELECT MAX(created_at) AS v FROM sales_records").fetchone(),
             "sync-purchase-records": conn.execute("SELECT MAX(COALESCE(updated_at, csv_seen_at, created_at)) AS v FROM purchase_records").fetchone(),
@@ -36484,8 +36569,13 @@ async def cron_fallback_status(authorization: str = Header(default="")):
 
         jobs = {
             "sync-raw-inventory": {
-                "last_success": _scalar("SELECT MAX(uploaded_at) AS v FROM raw_inventory"),
-                "note": "15분 주기 — uploaded_at 최신값",
+                "last_success": _scalar(
+                    "SELECT MAX(v) AS v FROM ("
+                    "SELECT last_synced_at AS v FROM raw_inventory_sync_state "
+                    "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory"
+                    ") x"
+                ),
+                "note": "15분 주기 — 동기화 상태/행 변경 시각 중 최신값",
             },
             "sync-sales-records": {
                 "last_success": _scalar("SELECT MAX(created_at) AS v FROM sales_records"),
@@ -40206,7 +40296,10 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         sales_last = _cron_q(conn,
             "SELECT MAX(created_at) AS loaded_at, MAX(sale_date) AS sale_date FROM sales_records")
         raw_last = _cron_q(conn,
-            "SELECT MAX(uploaded_at) AS t FROM raw_inventory WHERE source='auto_s3'")
+            "SELECT MAX(v) AS t FROM ("
+            "SELECT last_synced_at AS v FROM raw_inventory_sync_state WHERE source='auto_s3' "
+            "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory WHERE source='auto_s3'"
+            ") x")
         purch_last = _cron_q(conn,
             "SELECT MAX(created_at) AS t FROM purchase_records")
         pm_sync = _cron_q(conn,
