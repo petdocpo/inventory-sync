@@ -67,3 +67,9 @@
 - 영수증 OCR 파일럿은 **외부 OCR API를 사용하지 않는다**. 서버는 `receipt_ocr_jobs`/`receipt_ocr_results` 큐와 결과 저장만 하고, 인식은 PC/워커의 `ocr_agent.py`가 RapidOCR PP-OCRv4 Korean ONNX(CPU)로 수행한다. OCR 결과는 자동 저장하지 않고 `/closing`의 영수증 미입력 화면 입력칸에만 미리 채운다. 사람이 사진과 비교·수정 후 저장해야 한다.
 - OCR 워커 실행은 `run_ocr_agent.bat`를 사용한다. `.env`에 `INVENTORY_SYNC_URL`(배포 도메인)과 `CRON_SECRET`이 필요하다. 의존성은 루트 `requirements.txt`가 아니라 `requirements-ocr.txt`에 분리돼 있으며 `.venv-ocr/`은 git/Vercel에서 제외한다. 첫 실행은 ONNX 모델 다운로드가 있다.
 - OCR 원문 라인은 카드번호/전화번호 패턴을 마스킹해 저장하며 jobs/results는 30일 보관 후 cleanup-old-data 대상이다. 여러 사진의 같은 구분값이 서로 다르면 자동 합산하지 않고 자동 입력에서 제외한다.
+
+## 운영 반영 상태 / 후속 우선순위 (2026-12-17)
+
+- `55da319`, `99c5129`, `eb29adf`를 origin/main에 push했고 Vercel production 배포는 Ready로 확인했다. 현재 production alias 중 `inventory-sync-teal.vercel.app`의 `/api/ocr/receipt/claim`이 앱의 401 JSON을 반환해 OCR endpoint 배포를 확인했다.
+- 1차 기능/보안 점검과 1차 효율화는 완료했지만 “추가 작업 없음” 상태는 아니다. 남은 우선 후보는 QR 서명 강제 전환, 보안 헤더, 공개 `/scan` rate limit, 파일 업로드 리소스 제한, 대형 화면 페이지네이션/lazy loading, pyflakes/중복 FastAPI 객체 정리다.
+- 조사 결과 OCR 다음 유력 후보는 PP-OCRv4 Korean → PP-OCRv5 Korean mobile 전환, KORIE 한국 영수증 데이터셋 기반 평가, 영수증 튜닝 모델(`tls8012/paddleocr_tuned`) 검토다. 개발 전 실제 영수증 표본으로 현재 v4와 v5를 비교 측정해야 한다.
