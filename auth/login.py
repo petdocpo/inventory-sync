@@ -82,6 +82,10 @@ def init_auth_db():
             created_at TEXT NOT NULL
         )
     """)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS login_security ("
+        " login_id TEXT NOT NULL, client_ip TEXT NOT NULL, fail_count INTEGER DEFAULT 0,"
+        " locked_until TEXT, updated_at TEXT, PRIMARY KEY (login_id, client_ip))")
     conn.commit()
 
     # ── 마이그레이션: sessions.branch_type 컬럼이 없으면 추가 ──
@@ -263,11 +267,7 @@ def authenticate(login_id: str, password: str, client_ip: str = "", allow_ip_byp
     conn = get_conn()
     # ── 무차별 대응: 같은 계정+IP에서 5회 연속 실패 시 15분 잠금.
     # 계정+IP 조합이라 공격자가 잠궈도 다른 네트워크의 정상 사용자는 로그인 가능.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS login_security ("
-        " login_id TEXT NOT NULL, client_ip TEXT NOT NULL, fail_count INTEGER DEFAULT 0,"
-        " locked_until TEXT, updated_at TEXT, PRIMARY KEY (login_id, client_ip))")
-    conn.commit()
+    # 테이블은 init_auth_db에서 생성한다 — 로그인마다 DDL을 실행하지 않는다.
     now_s = datetime.now().isoformat()
     ipk = client_ip or "-"
     sec = conn.execute(

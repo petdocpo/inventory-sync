@@ -16,6 +16,7 @@ from typing import Dict, Any, List, Optional
 from fastapi import FastAPI, Request, Form, File, UploadFile, Cookie, HTTPException, Depends, Header, Query
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 import openpyxl
 
@@ -335,6 +336,10 @@ async def _ui_v2_html_inject(request: Request, call_next):
             except Exception:
                 pass
         return response
+
+
+# gzip은 가장 바깥 미들웨어여야 UI v2가 압축 전 HTML을 읽고 수정할 수 있다.
+app.add_middleware(GZipMiddleware, minimum_size=4096)
 
 
 VENDOR_EVAL_EXCLUDED_BRANCH_CODES = ("admin_hs",)
