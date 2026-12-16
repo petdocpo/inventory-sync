@@ -94,6 +94,20 @@
 ### 본사 보너스 필터(hq_bonus) 개요
 - `_calc_hq_total(add_h, add_q, sub_d, scan_out)`: 미스캔 출고 `unscanned_out=max(0, sub_d-scan_out)`, 증가분 필터 `positive_adjust_filter=max(0, add_q+unscanned_out)`, `filtered_increase=max(0, add_h-positive_adjust_filter)`, 반환 `filtered_increase+add_q`. hq_bonus_log에 일별 기준선(last_hq_total)을 두고 system_settings의 hq_filter_baseline_done/hq_rollover_baseline_date로 초기화/일 롤오버를 관리.
 
+### 계정/권한 모델 (운영 DB 실측, 2026-12-16)
+- 계정 저장소는 **`accounts` 테이블**(users 테이블 없음). 컬럼: login_id, password(PBKDF), role, branch_code, branch_name, **branch_type, team**. 세션의 branch_type은 이 컬럼에서 온다.
+- `get_branches()`는 `accounts WHERE role='branch'`를 읽고 기본적으로 `branch_type='branch'`만 반환 — 본사(hq) 계정은 지점 드롭다운/실사/발주/설문 대상에서 자동 제외. 전체가 필요하면 호출부에서 `branch_type=None` 명시.
+- 실측 16계정: admin_hq=master(유일), **hq는 admin_op1(1팀)/admin_op2(2팀)/admin_op3(3팀)/admin_ops(무팀) 4개뿐**, 나머지 11개는 한글 지점계정(type=branch, 팀 배정됨). admin_hs는 type=branch(본사 아님 — 의도인지 사용자 확인 필요).
+- hq 계정의 branch_code는 지점 매칭용이 아니라 login_id를 복사한 내부 식별자(add_branch 참고).
+- 따라서 실지점 계정이 hq 권한으로 타지점을 보는 경로는 존재하지 않음(2026-12-16 확인 — handoff_pending_20261211의 양주점 제보 미해결 건 종결).
+
+### 결제내역 수신 — 슬롯 교체 저장 모델
+- `payment_records`는 개별 insert가 아니라 **(pay_date, snapshot_slot) 단위 교체 저장**이다. 같은 슬롯을 재실행해도 중복이 생기지 않는다(`_save_payment_rows`, main.py:29211).
+- 슬롯 종류: `'L'`=크론 최신 동기화(sync-payment-latest, 15분), 숫자 슬롯=PC 에이전트 업로드(과거 7일치를 15분마다 재업로드 — 늦은 취소/정정 전파용 보험), `'M'`=수기 등록/조정(34452).
+- **내용 지문 최적화**: `_payment_rows_fingerprint`(행 정렬 후 sha256)가 직전 적용분(payment_slot_state.payload_hash)과 같으면 DELETE+INSERT 생략 → PC의 반복 재업로드 대부분은 'unchanged'로 끝난다.
+- `/closing/changes`(32007): 마감 스냅샷(closing_saves)은 절대 수정하지 않고, 마감 이후 유비플러스 정정으로 바뀐 payment_records와 **읽기 전용 비교**만 보여주는 화면. 슬롯 정렬: L → M → 숫자(역순) → 기타. 지점 계정은 자기 지점만, 마스터/hq는 `closing` 메뉴 권한 필요.
+- 결제 마감 화면(closing_page)의 일치 판정: 지점별 결제 건수/금액(pc/pa)과 영수증 입력(rc/ra)의 차이 dc/da가 0이어야 '일치'. 영수증 미입력은 별도 상태.
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
