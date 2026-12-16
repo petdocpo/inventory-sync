@@ -24215,6 +24215,8 @@ async def safety_stock_tracking_export(
 
 @app.get("/master/purchase-order/preview", response_class=HTMLResponse)
 async def purchase_order_preview_page(session_token: str = Cookie(default=None)):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -24239,9 +24241,9 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
             order_unit_qty = it.get('order_unit_qty') or it['final_qty']
             rows += f"""
             <tr>
-              <td>{it['branch_name']}</td>
-              <td>{it['item_code']}</td>
-              <td>{it['item_name']}</td>
+              <td>{_esc(str(it['branch_name'] or ''))}</td>
+              <td>{_esc(str(it['item_code'] or ''))}</td>
+              <td>{_esc(str(it['item_name'] or ''))}</td>
               <td style="text-align:right;">{it['safety_qty']}</td>
               <td style="text-align:right;">{it['moq']}</td>
               <td style="text-align:right;">{it['final_qty']}</td>
@@ -24257,10 +24259,10 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
         for it in items:
             rows += f"""
             <tr>
-              <td>{it['branch_name']}</td>
-              <td>{it['item_code']}</td>
-              <td>{it['item_name']}</td>
-              <td>{it['status']}</td>
+              <td>{_esc(str(it['branch_name'] or ''))}</td>
+              <td>{_esc(str(it['item_code'] or ''))}</td>
+              <td>{_esc(str(it['item_name'] or ''))}</td>
+              <td>{_esc(str(it['status'] or ''))}</td>
             </tr>
             """
         return rows
@@ -24268,16 +24270,16 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
     excluded_rows_html = ""
     if excluded_review:
         for e in excluded_review:
-            branch_list = ", ".join(e["branches"])
+            branch_list = ", ".join(_esc(str(b)) for b in e["branches"])
             excluded_rows_html += f"""
             <tr>
-              <td>{e['item_code']}</td>
-              <td>{e['item_name']}</td>
-              <td style="font-size:11px;color:#888;">{e['supplier'] or '-'}</td>
+              <td>{_esc(str(e['item_code'] or ''))}</td>
+              <td>{_esc(str(e['item_name'] or ''))}</td>
+              <td style="font-size:11px;color:#888;">{_esc(str(e['supplier'] or '-'))}</td>
               <td style="font-size:11px;">{e['branch_cnt']}개 지점<br><span style="color:#aaa;">{branch_list}</span></td>
               <td style="text-align:right;">{e['sale_days']}일</td>
               <td style="text-align:right;">{e['avg']:.1f}</td>
-              <td><button class="btn" style="font-size:11px;padding:4px 8px;background:#22C55E;" onclick="unhidePoItem('{e['item_code']}')">숨김 해제</button></td>
+              <td><button class="btn" style="font-size:11px;padding:4px 8px;background:#22C55E;" onclick="unhidePoItem('{_esc(str(e['item_code'] or ''), quote=True)}')">숨김 해제</button></td>
             </tr>
             """
     else:
