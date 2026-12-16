@@ -1593,6 +1593,8 @@ async def master_notice_delete(notice_id: int, session_token: str = Cookie(defau
 
 @app.get("/qna", response_class=HTMLResponse)
 async def qna_list_page(request: Request, session_token: str = Cookie(default=None)):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login")
@@ -1618,12 +1620,12 @@ async def qna_list_page(request: Request, session_token: str = Cookie(default=No
             author_display = "-"
         else:
             secret_icon = "🔒 " if p["is_secret"] else ""
-            title_display = secret_icon + p["title"]
-            author_display = p["author"]
+            title_display = secret_icon + _esc(str(p["title"] or ""))
+            author_display = _esc(str(p["author"] or ""))
         rows_html += (
             '<tr onclick="location.href=\'/qna/' + str(p["id"]) + '\'" style="cursor:pointer;">'
             '<td>' + status_badge + ' ' + title_display + '</td>'
-            '<td>' + p["branch_code"] + '</td>'
+            '<td>' + _esc(str(p["branch_code"] or "")) + '</td>'
             '<td>' + author_display + '</td>'
             '<td>' + str(p["created_at"])[:16] + '</td>'
             '</tr>'
@@ -1752,6 +1754,8 @@ async def qna_write_submit(request: Request, session_token: str = Cookie(default
 
 @app.get("/qna/{post_id}", response_class=HTMLResponse)
 async def qna_detail_page(post_id: int, request: Request, session_token: str = Cookie(default=None)):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login")
@@ -1774,13 +1778,13 @@ async def qna_detail_page(post_id: int, request: Request, session_token: str = C
         (post_id,)
     ).fetchone()
 
-    content_escaped = post["content"].replace("\n", "<br>")
+    content_escaped = _esc(str(post["content"] or "")).replace("\n", "<br>")
 
     if answer:
         answer_html = (
             '<div style="background:#f5f7fa;border-radius:10px;padding:16px;margin-top:20px;">'
             '<div style="font-weight:bold;color:#1E2761;margin-bottom:8px;">💬 답변</div>'
-            '<div style="line-height:1.6;">' + answer["content"].replace("\n", "<br>") + '</div>'
+            '<div style="line-height:1.6;">' + _esc(str(answer["content"] or "")).replace("\n", "<br>") + '</div>'
             '<div style="color:#999;font-size:12px;margin-top:10px;">' + str(answer["answered_at"])[:16] + '</div>'
             '</div>'
         )
@@ -1816,8 +1820,8 @@ async def qna_detail_page(post_id: int, request: Request, session_token: str = C
     """
 
     body_html = (
-        '<h2>' + post["title"] + '</h2>'
-        '<p style="color:#999;font-size:13px;">작성자: ' + post["author"] + ' · ' + str(post["created_at"])[:16] + '</p>'
+        '<h2>' + _esc(str(post["title"] or "")) + '</h2>'
+        '<p style="color:#999;font-size:13px;">작성자: ' + _esc(str(post["author"] or "")) + ' · ' + str(post["created_at"])[:16] + '</p>'
         '<div style="margin:20px 0;line-height:1.6;white-space:pre-wrap;word-break:break-word;">' + content_escaped + '</div>'
         + edit_delete_html
         + answer_html
@@ -1829,6 +1833,8 @@ async def qna_detail_page(post_id: int, request: Request, session_token: str = C
 
 @app.get("/qna/{post_id}/edit", response_class=HTMLResponse)
 async def qna_edit_form(post_id: int, request: Request, session_token: str = Cookie(default=None)):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login")
@@ -1878,11 +1884,11 @@ async def qna_edit_form(post_id: int, request: Request, session_token: str = Coo
         '<h2>문의 수정</h2>'
         '<div style="max-width:600px;">'
         '<label>작성자</label><br>'
-        '<input type="text" id="author" value="' + post["author"] + '" style="width:100%;padding:8px;margin:8px 0;"><br>'
+        '<input type="text" id="author" value="' + _esc(str(post["author"] or ""), quote=True) + '" style="width:100%;padding:8px;margin:8px 0;"><br>'
         '<label>제목</label><br>'
-        '<input type="text" id="title" value="' + post["title"] + '" style="width:100%;padding:8px;margin:8px 0;"><br>'
+        '<input type="text" id="title" value="' + _esc(str(post["title"] or ""), quote=True) + '" style="width:100%;padding:8px;margin:8px 0;"><br>'
         '<label>내용</label><br>'
-        '<textarea id="content" rows="10" style="width:100%;padding:8px;margin:8px 0;">' + post["content"] + '</textarea><br>'
+        '<textarea id="content" rows="10" style="width:100%;padding:8px;margin:8px 0;">' + _esc(str(post["content"] or "")) + '</textarea><br>'
         '<label style="display:flex;align-items:center;gap:6px;font-size:13px;color:#555;margin:4px 0 16px;">'
         '<input type="checkbox" id="isSecret" ' + secret_checked + ' style="width:auto;margin:0;">'
         '🔒 비밀글로 작성 (본사와 작성 지점만 조회 가능)</label>'
@@ -12899,6 +12905,8 @@ async def scan_log_page(
     date_filter: str = "",
     filter_branch: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -12948,17 +12956,18 @@ async def scan_log_page(
             device_cell = ""
             if user["role"] == "master":
                 check_cell = f'<td style="text-align:center;"><input type="checkbox" name="log_ids" value="{lg["id"]}" class="scanlog-check" style="width:16px;height:16px;"></td>'
-                device_raw = (lg["device_info"] if "device_info" in lg.keys() else "") or "-"
-                ip_raw = (lg["client_ip"] if "client_ip" in lg.keys() else "") or "-"
+                device_raw = str((lg["device_info"] if "device_info" in lg.keys() else "") or "-")
+                ip_raw = str((lg["client_ip"] if "client_ip" in lg.keys() else "") or "-")
                 device_short = device_raw[:30] + ("..." if len(device_raw) > 30 else "")
-                device_cell = f'<td style="font-size:9px;color:#888;" title="{device_raw}">{device_short}<br>{ip_raw}</td>'
+                device_cell = (f'<td style="font-size:9px;color:#888;" title="{_esc(device_raw, quote=True)}">'
+                               f'{_esc(device_short)}<br>{_esc(ip_raw)}</td>')
             rows_html += f"""
             <tr>
               {check_cell}
               <td>{to_kst_str(lg['scanned_at'])}</td>
-              <td>{lg['branch_name'] or lg['branch_code']}</td>
-              <td>{lg['item_name'] or '-'}</td>
-              <td>{lg['item_code']}</td>
+              <td>{_esc(str(lg['branch_name'] or lg['branch_code'] or ''))}</td>
+              <td>{_esc(str(lg['item_name'] or '-'))}</td>
+              <td>{_esc(str(lg['item_code'] or ''))}</td>
               <td style="color:{type_color};font-weight:bold;">{type_label}</td>
               <td>{lg['result_quantity']}</td>
               {device_cell}
@@ -12970,7 +12979,7 @@ async def scan_log_page(
         branches = get_branches()
         for b in branches:
             sel = "selected" if filter_branch == b["branch_code"] else ""
-            branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+            branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_name"]))}</option>'
         branch_filter_html = f"""
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">지점 필터</label>
@@ -13002,11 +13011,11 @@ async def scan_log_page(
         {branch_filter_html}
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">검색</label>
-          <input name="search" value="{search}" placeholder="상품명/품번 검색" style="margin-top:4px;">
+          <input name="search" value="{_esc(search, quote=True)}" placeholder="상품명/품번 검색" style="margin-top:4px;">
         </div>
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">날짜</label>
-          <input name="date_filter" type="date" value="{date_filter}" style="margin-top:4px;">
+          <input name="date_filter" type="date" value="{_esc(date_filter, quote=True)}" style="margin-top:4px;">
         </div>
         <div style="display:flex;align-items:flex-end;gap:8px;">
           <button class="btn" type="submit">검색</button>
@@ -13753,6 +13762,8 @@ async def master_vendor_eval_status(session_token: str = Cookie(default=None), m
 
 @app.get("/master/vendor-eval", response_class=HTMLResponse)
 async def master_vendor_eval_page(session_token: str = Cookie(default=None), branch: str = "", month: str = ""):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -13801,7 +13812,7 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
             ORDER BY c.display_order
         """, (ev["id"],)).fetchall()
         answers_html = "<br>".join(
-            f"<b>{a['label']}</b>: {a['score']}점" + (f" ({a['comment']})" if a['comment'] else "")
+            f"<b>{a['label']}</b>: {a['score']}점" + (" (" + _esc(str(a['comment'])) + ")" if a['comment'] else "")
             for a in answers
         )
         rows_html += f"""
@@ -13809,10 +13820,10 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
             <td style="text-align:center;">
               <input type="checkbox" name="selected_ids" value="{ev['id']}" class="ve-check" style="width:16px;height:16px;">
             </td>
-            <td>{ev['branch_name']}</td><td>{ev['vendor_name']}</td><td>{ev['eval_month']}</td>
+            <td>{_esc(str(ev['branch_name'] or ''))}</td><td>{_esc(str(ev['vendor_name'] or ''))}</td><td>{ev['eval_month']}</td>
             <td style="font-size:12px;">{answers_html}</td>
             <td><b>{ev['total_score']}</b></td>
-            <td>{ev['evaluated_by']}<br><span style="font-size:11px;color:#888;">{str(ev['created_at'])[:16]}</span></td>
+            <td>{_esc(str(ev['evaluated_by'] or ''))}<br><span style="font-size:11px;color:#888;">{str(ev['created_at'])[:16]}</span></td>
         </tr>
         """
     conn.close()
@@ -16701,6 +16712,8 @@ async def master_survey_question_delete(survey_id: int, question_id: int, sessio
 async def master_survey_responses_page(
     survey_id: int, session_token: str = Cookie(default=None), filter_branch: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -16747,9 +16760,9 @@ async def master_survey_responses_page(
             status_badge = '<span class="badge-green">✅ 제출완료</span>' if is_submitted else '<span class="badge-red">❌ 미제출</span>'
             target_status_rows_html += f"""
             <tr>
-              <td>{t['branch_name']}</td>
-              <td>{t['writer_name']}</td>
-              <td>{t['contact'] or '-'}</td>
+              <td>{_esc(str(t['branch_name'] or ''))}</td>
+              <td>{_esc(str(t['writer_name'] or ''))}</td>
+              <td>{_esc(str(t['contact'] or '-'))}</td>
               <td>{status_badge}</td>
             </tr>
             """
@@ -16793,7 +16806,7 @@ async def master_survey_responses_page(
                 ).fetchone()
                 parts.append(opt_row["option_label"] if opt_row else a["selected_option"])
             if a["answer_text"]:
-                parts.append(f'"{a["answer_text"]}"')
+                parts.append('"' + _esc(str(a["answer_text"])) + '"')
             answer_lines.append(f"<b>{qlabel}</b>: {' / '.join(parts) if parts else '-'}")
         answers_html = "<br>".join(answer_lines)
 
@@ -16833,8 +16846,8 @@ async def master_survey_responses_page(
             <td style="text-align:center;">
               <input type="checkbox" name="selected_ids" value="{r['id']}" class="sv-resp-check" style="width:16px;height:16px;">
             </td>
-            <td>{r['branch_name']}</td>
-            <td>{r['writer_name']}</td>
+            <td>{_esc(str(r['branch_name'] or ''))}</td>
+            <td>{_esc(str(r['writer_name'] or ''))}</td>
             <td style="font-size:12px;">{answers_html}</td>
             <td>{status_badge}{score_badge}</td>
             <td style="font-size:11px;color:#888;">{str(r['created_at'])[:16]}</td>
@@ -16845,7 +16858,7 @@ async def master_survey_responses_page(
     branch_options_html = '<option value="">전체 지점</option>'
     for b in all_branches:
         sel = "selected" if filter_branch == b["branch_code"] else ""
-        branch_options_html += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+        branch_options_html += f'<option value="{_esc(str(b["branch_code"] or ""), quote=True)}" {sel}>{_esc(str(b["branch_name"] or ""))}</option>'
 
     upload_section_html = "" if is_anonymous_survey else f"""
     <div class="card">
@@ -17396,6 +17409,8 @@ async def master_webhook_send_log_page(
     filter_sender: str = "",
     date_filter: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -17444,17 +17459,17 @@ async def master_webhook_send_log_page(
             rows_html += f"""
             <tr>
               <td style="font-size:12px;">{to_kst_str(lg['sent_at'])}</td>
-              <td>{lg['sent_by'] or '-'}</td>
-              <td>{lg['branch_code']}</td>
-              <td>{lg['title'] or '-'}</td>
-              <td style="font-size:12px;color:#555;">{msg_preview}</td>
+              <td>{_esc(str(lg['sent_by'] or '-'))}</td>
+              <td>{_esc(str(lg['branch_code'] or ''))}</td>
+              <td>{_esc(str(lg['title'] or '-'))}</td>
+              <td style="font-size:12px;color:#555;">{_esc(msg_preview)}</td>
               <td>{status_badge}</td>
             </tr>"""
 
     branch_options = '<option value="">전체 지점/채널</option>'
     for b in get_branches():
         sel = "selected" if filter_branch == b["branch_code"] else ""
-        branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+        branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_name"]))}</option>'
 
     content = f"""
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;">
@@ -17472,11 +17487,11 @@ async def master_webhook_send_log_page(
         </div>
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">발송자 검색</label>
-          <input name="filter_sender" value="{filter_sender}" placeholder="예: admin_hq" style="margin-top:4px;">
+          <input name="filter_sender" value="{_esc(filter_sender, quote=True)}" placeholder="예: admin_hq" style="margin-top:4px;">
         </div>
         <div style="flex:1;min-width:140px;">
           <label style="font-size:12px;color:#888;">날짜</label>
-          <input name="date_filter" type="date" value="{date_filter}" style="margin-top:4px;">
+          <input name="date_filter" type="date" value="{_esc(date_filter, quote=True)}" style="margin-top:4px;">
         </div>
         <button class="btn" type="submit">검색</button>
         <a href="/master/webhook-send-log" style="padding:10px 14px;background:#eee;

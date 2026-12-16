@@ -390,3 +390,155 @@ class QrSigningTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeCur:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchall(self):
+        return self.rows
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+
+class _FakeConn:
+    """쿼리 문자열로 라우팅하는 최소 fake conn — rows_spec은 {쿼리포함문자열: rows}"""
+
+    def __init__(self, rows_spec):
+        self.rows_spec = rows_spec
+
+    def execute(self, query, params=None):
+        for key in sorted(self.rows_spec, key=len, reverse=True):
+            if key in query:
+                return _FakeCur(self.rows_spec[key])
+        return _FakeCur([])
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class XssEscapingTest(unittest.TestCase):
+    XSS = '\"><script>alert(1)</script>'
+
+    def _user(self, role="master", branch_code="admin_hq"):
+        return {"role": role, "branch_code": branch_code, "branch_type": "branch", "login_id": "admin_hq"}
+
+    def test_scan_log_escapes_device_info_and_item_fields(self):
+        import asyncio
+
+        rows = [{
+            "id": 1, "scanned_at": "2026-12-16T10:00:00", "branch_name": self.XSS, "branch_code": "B1",
+            "item_name": self.XSS, "item_code": self.XSS, "scan_type": "OUT", "result_quantity": 3,
+            "device_info": self.XSS, "client_ip": self.XSS,
+        }]
+        conn = _FakeConn({"FROM scan_log": rows})
+        with mock.patch.object(main, "get_session", return_value=self._user()), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "get_branches", return_value=[]), \
+                mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            html = asyncio.run(main.scan_log_page(session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_scan_log_escapes_reflected_search_input(self):
+        import asyncio
+
+        conn = _FakeConn({"FROM scan_log": []})
+        with mock.patch.object(main, "get_session", return_value=self._user()), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "get_branches", return_value=[]), \
+                mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            html = asyncio.run(main.scan_log_page(
+                session_token="x", search=self.XSS, date_filter="2026-12-16")).body.decode()
+        self.assertNotIn('value="' + self.XSS + '"', html)
+        self.assertIn("&quot;&gt;&lt;script&gt;", html)
+
+    def test_qna_detail_escapes_post_and_answer(self):
+        import asyncio
+
+        post = {"id": 1, "branch_code": "B1", "author": self.XSS, "title": self.XSS,
+                "content": self.XSS, "status": "new", "created_at": "2026-12-16", "is_secret": False}
+        answer = {"answered_by": "admin", "content": self.XSS, "answered_at": "2026-12-16"}
+        conn = _FakeConn({"FROM qna_post": [post], "FROM qna_answer": [answer]})
+        with mock.patch.object(main, "get_session", return_value=self._user(role="branch", branch_code="B1")), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            req = mock.MagicMock()
+            html = asyncio.run(main.qna_detail_page(1, req, session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_qna_list_escapes_title_author(self):
+        import asyncio
+
+        post = {"id": 1, "branch_code": "B1", "author": self.XSS, "title": self.XSS,
+                "status": "new", "created_at": "2026-12-16", "is_secret": False}
+        conn = _FakeConn({"FROM qna_post": [post]})
+        with mock.patch.object(main, "get_session", return_value=self._user(role="branch", branch_code="B1")), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            req = mock.MagicMock()
+            html = asyncio.run(main.qna_list_page(req, session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_survey_responses_escape_writer_and_answer_text(self):
+        import asyncio
+
+        survey = {"id": 1, "is_anonymous": False, "title": "t"}
+        resp = {"id": 5, "survey_id": 1, "branch_code": "B1", "branch_name": self.XSS,
+                "writer_name": self.XSS, "status": "completed", "created_at": "2026-12-16", "is_pass": None}
+        ans = {"response_id": 5, "question_id": 9, "selected_option": None, "answer_text": self.XSS}
+        question = {"id": 9, "question_text": "q", "has_answer_key": False}
+        conn = _FakeConn({
+            "FROM survey WHERE id": [survey],
+            "FROM survey_response WHERE survey_id": [resp],
+            "SELECT DISTINCT branch_code, branch_name FROM survey_response": [],
+            "FROM survey_target_list": [],
+            "SELECT DISTINCT branch_code, writer_name FROM survey_response": [],
+            "FROM survey_answer": [ans],
+            "FROM survey_question WHERE survey_id": [question],
+            "FROM survey_question_option": [],
+        })
+        with mock.patch.object(main, "get_session", return_value=self._user()), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "has_menu_permission", return_value=True), \
+                mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            html = asyncio.run(main.master_survey_responses_page(1, session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+
+    def test_webhook_send_log_escapes_message_title(self):
+        import asyncio
+
+        rows = [{
+            "sent_at": "2026-12-16T10:00:00", "sent_by": self.XSS, "branch_code": "B1",
+            "title": self.XSS, "message": self.XSS, "success": True, "detail": "",
+        }]
+        conn = _FakeConn({"FROM teams_send_log": rows})
+        with mock.patch.object(main, "get_session", return_value=self._user()),                 mock.patch.object(main, "get_conn", return_value=conn),                 mock.patch.object(main, "get_branches", return_value=[]),                 mock.patch.object(main, "has_menu_permission", return_value=True),                 mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            html = asyncio.run(main.master_webhook_send_log_page(session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
+    def test_vendor_eval_escapes_comment(self):
+        import asyncio
+
+        ev = {"id": 1, "branch_name": self.XSS, "vendor_name": self.XSS, "eval_month": "2026-12",
+              "total_score": 4.0, "evaluated_by": self.XSS, "created_at": "2026-12-16", "branch_code": "B1"}
+        ans = {"score": 5, "comment": self.XSS, "label": "품질"}
+        conn = _FakeConn({
+            "SELECT DISTINCT eval_month as ym": [],
+            "FROM vendor_evaluation_v2": [ev],
+            "FROM vendor_evaluation_answer": [ans],
+        })
+        with mock.patch.object(main, "get_session", return_value=self._user()),                 mock.patch.object(main, "get_conn", return_value=conn),                 mock.patch.object(main, "get_branches", return_value=[]),                 mock.patch.object(main, "_vendor_eval_target_vendor_count", return_value=1),                 mock.patch.object(main, "_vendor_eval_completed_target_count", return_value=0),                 mock.patch.object(main, "render_page", side_effect=lambda body, user, active: body):
+            html = asyncio.run(main.master_vendor_eval_page(session_token="x")).body.decode()
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;", html)

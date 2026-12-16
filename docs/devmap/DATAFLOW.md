@@ -34,11 +34,12 @@
 - **라우트 권한 감사(2026-12-16)**: devmap `none` 22개는 고객 QR/로그인/기기등록/PWA/health/UI 자산 등 의도된 공개 경로로 분류했다. `/master/*` 1차 정적 점검에서는 자기 세션 종료용 `/master/view-as/exit` 외 권한 표지 없는 경로가 없었다. 지점 쓰기 경로(재고 삭제, 조정로그 삭제, QnA/설문/거래처평가 수정, 실사 저장)는 서버가 세션 지점으로 강제하거나 대상 row의 `branch_code`를 다시 확인한다.
 - 비밀번호: 전 계정 PBKDF 해시(2026-12-16 일괄 변환 완료). 로그인 시 레거시 자동 재해시 로직도 존재.
 - 지점 로그인 IP 제한: auth/login.py BRANCH_IP_ALLOWLIST. 등록기기 있으면 IP 무관.
+- **XSS 감사(2026-12-16)**: 구형 레거시 페이지는 DB 값을 HTML에 무이스케이프로 렌더링하고 있었다. 신형 페이지(보안/문의/로그인기록/마감 계열)는 함수마다 `from html import escape as _esc`를 두고 이스케이프하는 것이 이 코드베이스의 패턴이다. 수정 완료: scan_log(고객 User-Agent/IP — 비인증 고객이 심는 저장형 XSS였음), QnA 목록/상세/수정(지점 입력), master 설문응답(writer_name/answer_text/contact — 지점 입력), master 거래처평가(comment/evaluated_by), master 웹훅발송이력(문의 본문 등이 흘러드는 message/title). 회귀 테스트: test_security_pii_device.py XssEscapingTest.
+- **XSS 잔여(미수정, 위험도 낮음)**: inventory/dashboard/adjust/qr 페이지의 품목명·지점명은 유비플러스 외부 동기화 데이터라 별도 배치 작업 대상. 마스터가 직접 작성하는 필드(설문 문항 question_text/option_label, 공지 등)는 의도적 입력으로 간주하고 이스케이프하지 않았다. 새 페이지 작성 패턴: DB/사용자 입력값은 항상 `_esc(str(v))` (속성은 `quote=True`).
 
 ## 3. 잔여 보안 과제 (미해결)
 
 - inventory-sync **Preview** DATABASE_URL에 구 비밀번호 잔존(Production만 갱신됨). Preview 안 쓰면 삭제 권장.
-- scan_view_log/scan_probe_log 보관 7일 → 30일+ 권장 (db_table_catalog.py가 단일 기준).
 - f-string SQL 52곳 — **2026-12-16 전수 감사 완료, 인젝션 위험 없음**. 45곳 DDL(내부 상수 pk/_col/_ddl), 4곳 동적WHERE는 값이 전부 바인드 파라미터(14052/14069/25717/42384), 나머지 헬퍼 생성 상수. 동적WHERE 작성 시 이 패턴(플레이스홀더 누적+params 바인드)을 유지할 것. 근거: _verify_out/_sql_deep.txt
 - 공용기기 자동로그인: 현재 개인/공용 정책 동일. 공용은 세션 단축 등 별도 정책 검토 가능.
 - pyflakes 죽은코드: main.py:5485~ (return 뒤 Teams MessageCard 잔재), main.py:30246 (`if False` 잔재) — 무해하나 정리 권장.

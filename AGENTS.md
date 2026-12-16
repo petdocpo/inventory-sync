@@ -59,4 +59,4 @@
 - 마스터 복구용 코드는 필요할 때 CLI로 `auth.device.create_registration_code('admin_hq', 'cli-recovery')`를 실행해 `Downloads\inventory-sync_master_device_code.txt`에만 기록한다(커밋/대화 출력 금지). 등록코드는 24시간, 로그인 후 기기인증 대기 화면은 15분 유효하다.
 - 고객 QR `/scan` 흐름은 로그인/기기 인증 대상이 아니며 계속 무로그인으로 동작한다.
 
-**잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log 보관 7일 → 30일+ 권장. QR_REQUIRE_SIGNATURE=1은 인쇄 QR 교체 후 설정.
+**잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log/probe_log 보관은 30일 적용 완료(db_table_catalog.py 기준). QR_REQUIRE_SIGNATURE=1은 인쇄 QR 교체 후 설정.
