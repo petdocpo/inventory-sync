@@ -22587,6 +22587,8 @@ async def master_data_page(
     filter_branch: str = "",
     search: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -22612,7 +22614,7 @@ async def master_data_page(
     branch_options = '<option value="">전체 지점</option>'
     for b in all_branches:
         sel = "selected" if filter_branch == b["branch_code"] else ""
-        branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+        branch_options += f'<option value="{_esc(str(b["branch_code"] or ""), quote=True)}" {sel}>{_esc(str(b["branch_name"] or ""))}</option>'
 
     rows_html = ""
     if not items:
@@ -22625,9 +22627,9 @@ async def master_data_page(
                 <input type="checkbox" name="selected_ids" value="{it['id']}"
                        class="master-data-check" style="width:16px;height:16px;">
               </td>
-              <td>{it['branch_name']}</td>
-              <td>{it['item_name']}</td>
-              <td>{it['item_code']}</td>
+              <td>{_esc(str(it['branch_name'] or ''))}</td>
+              <td>{_esc(str(it['item_name'] or ''))}</td>
+              <td>{_esc(str(it['item_code'] or ''))}</td>
               <td>{it['created_at'][:10] if it['created_at'] else '-'}</td>
             </tr>"""
 
@@ -24488,6 +24490,8 @@ async def purchase_order_product_settings_page(
     sort_dir: str = "asc",
     show_hidden: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -24567,7 +24571,7 @@ async def purchase_order_product_settings_page(
     branch_filter_options = '<option value="">전체 지점</option>'
     for b in branches:
         sel = "selected" if filter_branch == b["branch_name"] else ""
-        branch_filter_options += f'<option value="{b["branch_name"]}" {sel}>{b["branch_name"]}</option>'
+        branch_filter_options += f'<option value="{_esc(str(b["branch_name"] or ""), quote=True)}" {sel}>{_esc(str(b["branch_name"] or ""))}</option>'
 
     import html as _h
     rows_html = ""
@@ -26885,6 +26889,8 @@ async def purchase_tracking_history_page(
     branch: str = "",
     item: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -26902,7 +26908,7 @@ async def purchase_tracking_history_page(
 
         combo_options = ""
         for c in combo_rows:
-            combo_options += f'<option value="{c["branch_name"]}|{c["item_name"]}">{c["branch_name"]} / {c["item_name"]}</option>'
+            combo_options += f'<option value="{_esc(str(c["branch_name"] or "") + "|" + str(c["item_name"] or ""), quote=True)}">{_esc(str(c["branch_name"] or ""))} / {_esc(str(c["item_name"] or ""))}</option>'
 
         content = f"""
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px;">
@@ -39431,6 +39437,8 @@ async def safety_stock_page(
     sort_by: str = "item_name",
     sort_dir: str = "asc"
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or user["role"] != "master":
         return RedirectResponse(url="/login", status_code=303)
@@ -39465,11 +39473,11 @@ async def safety_stock_page(
     branch_filter_options = '<option value="">전체 지점</option>'
     for b in branches:
         sel = "selected" if filter_branch == b["branch_name"] else ""
-        branch_filter_options += f'<option value="{b["branch_name"]}" {sel}>{b["branch_name"]}</option>'
+        branch_filter_options += f'<option value="{_esc(str(b["branch_name"] or ""), quote=True)}" {sel}>{_esc(str(b["branch_name"] or ""))}</option>'
 
     branch_select_options = '<option value="">지점 선택</option>'
     for b in branches:
-        branch_select_options += f'<option value="{b["branch_name"]}">{b["branch_name"]}</option>'
+        branch_select_options += f'<option value="{_esc(str(b["branch_name"] or ""), quote=True)}">{_esc(str(b["branch_name"] or ""))}</option>'
 
     existing_by_branch: Dict[str, list] = {}
     for r in existing_rows:
