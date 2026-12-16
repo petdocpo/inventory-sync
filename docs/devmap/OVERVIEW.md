@@ -1,6 +1,6 @@
 # inventory-sync 코드 맵 (자동생성 — `python devmap.py build`)
 
-- 라우트 357개 / 함수 870개
+- 라우트 357개 / 함수 871개
 - 크론 엔드포인트 36개, 인증없음/검토 라우트 24개
 
 ## 파일
@@ -34,35 +34,35 @@
 | /api/cron/check-qr-raw-mismatch | cron_check_qr_raw_mismatch | main.py:18608 |
 | /api/cron/check-new-purchase | cron_check_new_purchase | main.py:18670 |
 | /api/cron/send-eod-alert | cron_send_eod_alert | main.py:19090 |
-| /api/cron/snapshot-safety-stock | cron_snapshot_safety_stock | main.py:23962 |
-| /api/cron/compute-purchase-tracking-snapshot | cron_compute_purchase_tracking_snapshot | main.py:27489 |
-| /api/cron/select-stocktake-items | cron_select_stocktake_items | main.py:27541 |
-| /api/cron/sync-payment-latest | cron_sync_payment_latest | main.py:29764 |
-| /api/cron/sync-payment-records | cron_sync_payment_records | main.py:29889 |
-| /api/cron/closing-changes-capture | cron_closing_changes_capture | main.py:35442 |
-| /api/cron/closing-reminder | cron_closing_reminder | main.py:35489 |
-| /api/cron/sync-sales-records | cron_sync_sales_records | main.py:35543 |
-| /api/cron/sync-sales-latest | cron_sync_sales_latest | main.py:35560 |
-| /api/cron/rollup-monthly-actuals | cron_rollup_monthly_actuals | main.py:35585 |
-| /api/cron/sync-raw-inventory | cron_sync_raw_inventory | main.py:35601 |
-| /api/cron/sync-purchase-records | cron_sync_purchase_records | main.py:36104 |
-| /api/cron/fallback-ingest | cron_fallback_ingest | main.py:36115 |
-| /api/cron/pull-request | cron_pull_request | main.py:36221 |
-| /api/cron/pull-request/pending | cron_pull_request_pending | main.py:36237 |
-| /api/cron/pull-request/complete | cron_pull_request_complete | main.py:36268 |
-| /api/cron/upload-purchase-approvals | cron_upload_purchase_approvals | main.py:36295 |
-| /api/cron/check-external-data-freshness | cron_check_external_data_freshness | main.py:36404 |
-| /api/cron/fallback-status | cron_fallback_status | main.py:36455 |
-| /api/cron/sync-product-master | cron_sync_product_master | main.py:36815 |
-| /api/cron/upload-product-master | cron_upload_product_master | main.py:36826 |
-| /api/cron/upload-vendor-master | cron_upload_vendor_master | main.py:37004 |
+| /api/cron/snapshot-safety-stock | cron_snapshot_safety_stock | main.py:23964 |
+| /api/cron/compute-purchase-tracking-snapshot | cron_compute_purchase_tracking_snapshot | main.py:27499 |
+| /api/cron/select-stocktake-items | cron_select_stocktake_items | main.py:27551 |
+| /api/cron/sync-payment-latest | cron_sync_payment_latest | main.py:29776 |
+| /api/cron/sync-payment-records | cron_sync_payment_records | main.py:29901 |
+| /api/cron/closing-changes-capture | cron_closing_changes_capture | main.py:35454 |
+| /api/cron/closing-reminder | cron_closing_reminder | main.py:35501 |
+| /api/cron/sync-sales-records | cron_sync_sales_records | main.py:35555 |
+| /api/cron/sync-sales-latest | cron_sync_sales_latest | main.py:35572 |
+| /api/cron/rollup-monthly-actuals | cron_rollup_monthly_actuals | main.py:35597 |
+| /api/cron/sync-raw-inventory | cron_sync_raw_inventory | main.py:35613 |
+| /api/cron/sync-purchase-records | cron_sync_purchase_records | main.py:36116 |
+| /api/cron/fallback-ingest | cron_fallback_ingest | main.py:36127 |
+| /api/cron/pull-request | cron_pull_request | main.py:36233 |
+| /api/cron/pull-request/pending | cron_pull_request_pending | main.py:36249 |
+| /api/cron/pull-request/complete | cron_pull_request_complete | main.py:36280 |
+| /api/cron/upload-purchase-approvals | cron_upload_purchase_approvals | main.py:36307 |
+| /api/cron/check-external-data-freshness | cron_check_external_data_freshness | main.py:36416 |
+| /api/cron/fallback-status | cron_fallback_status | main.py:36467 |
+| /api/cron/sync-product-master | cron_sync_product_master | main.py:36827 |
+| /api/cron/upload-product-master | cron_upload_product_master | main.py:36838 |
+| /api/cron/upload-vendor-master | cron_upload_vendor_master | main.py:37016 |
 
 ## 라우트를 가장 많이 쓰는 테이블
 
 - datetime: 43개 라우트
 - fastapi: 35개 라우트
+- html: 34개 라우트
 - system_settings: 27개 라우트
-- html: 26개 라우트
 - urllib: 18개 라우트
 - survey: 17개 라우트
 - set: 16개 라우트

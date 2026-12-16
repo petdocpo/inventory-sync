@@ -39935,6 +39935,20 @@ def send_email(to_addr: str, subject: str, body: str,
         return False, str(e)[:300]
 
 
+def _cron_failure_notifications_enabled() -> bool:
+    try:
+        conn = get_conn()
+        row = conn.execute(
+            "SELECT value FROM system_settings WHERE key='cron_failure_notify_enabled'"
+        ).fetchone()
+        conn.close()
+        if row is None:
+            return True
+        return str(row["value"] or "").strip().lower() not in ("0", "false", "off", "no")
+    except Exception:
+        return True
+
+
 def report_cron_failure(cron_name: str, error_detail: str):
     """크론/주요기능 실패 시 공통 처리: DB 기록 + Teams(admin_hs) 발송 + 이메일 발송.
     이 함수 자체는 예외를 던지지 않음 (알림 발송 실패가 원본 크론의 실패 처리를 방해하지 않도록 방어)."""
@@ -39950,6 +39964,9 @@ def report_cron_failure(cron_name: str, error_detail: str):
         conn.close()
     except Exception as e:
         print(f"[report_cron_failure] DB 기록 실패: {str(e)[:200]}")
+
+    if not _cron_failure_notifications_enabled():
+        return
 
     try:
         title = f"⚠️ 크론/기능 실패: {cron_name}"
