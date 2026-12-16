@@ -141,7 +141,7 @@
 
 - 핵심 테스트: test_security_pii_device.py, test_payment_changes_live.py, test_closing_reconciliation.py
 - `_verify_out/e2e_payment_closing_test.py`는 수집 오류(파일 참조 깨짐) — pytest 기본 실행에서 제외 필요
-- test_stock_closing.py 일부는 mock 인자/날짜 기대값 문제로 상시 실패 중(기능 무관)
+- 2026-12-16 기준 **전체 227 passed / 0 failed**. 과거 상시 실패 17건은 전부 테스트 드리프트였음을 확인하고 테스트를 현재 동작 기준으로 정정했다: fetch_raw_inventory 지점 인자 추가에 따른 mock 0인자 lambda, CRON_SECRET 미설정 시 fail-closed 401(보안 강화된 동작이며 테스트가 구 동작을 고정하고 있었음), 슬롯24 스냅샷 라벨 익일 00:06, 21/22시 슬롯 스냅샷 폐지+온디맨드 캡처 아키텍처 전환, 스냅샷 보관 기간(수정 가능 기간 경과 후 삭제, 마감본만 100일), hq_bonus 일 롤오버 마커 시뮬레이션, 마감 페이지 기본 조회일=KST 어제. **앞으로 실패가 생기면 회귀로 간주하고 원인을 봐야 한다.**
 
 ## 7. devmap 사용법
 

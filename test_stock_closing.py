@@ -257,7 +257,7 @@ class StockClosingTestBase(unittest.TestCase):
             mock.patch.object(main, "get_conn", side_effect=lambda: self.conn),
             mock.patch.object(main, "get_session", side_effect=lambda token: self.session_user),
             mock.patch.object(main, "get_branches", side_effect=lambda *a, **k: list(self.branches)),
-            mock.patch.object(main, "fetch_raw_inventory", side_effect=lambda: list(self.raw_rows)),
+            mock.patch.object(main, "fetch_raw_inventory", side_effect=lambda *a, **k: list(self.raw_rows)),
             mock.patch.object(main, "send_teams_notification",
                               side_effect=self._fake_teams),
             mock.patch.object(main, "send_email",
@@ -477,7 +477,7 @@ class TestLiveItems(StockClosingTestBase):
         self.assertEqual(i1["basis"], "snap")
         self.assertEqual(i1["qr_qty"], 3)       # 슬롯 24 값
         self.assertEqual(i1["ups"], 30)
-        self.assertIn("00:15", i1["basis_label"])  # 슬롯24 라벨은 익일 00:15
+        self.assertIn("00:06", i1["basis_label"])  # 슬롯24 라벨은 익일 00:06 (fallback 캡처 시각)
         # 슬롯 선택은 "지점별" 가장 늦은 슬롯 — A점의 최신은 24이므로 I1의 24만 사용.
         # I2의 슬롯21 스냅샷은 지점 최신 슬롯(24)이 아니라 snap_map에 들어가지 않아 live 처리됨.
         self.assertEqual(i2["basis"], "live")
@@ -713,11 +713,11 @@ class TestCron(StockClosingTestBase):
             resp = asyncio.run(main.cron_stock_closing_reminder(self._cron_req("Bearer s3cret")))
             self.assertEqual(resp.status_code, 200)
             self.assertIn("skipped", self.resp_json(resp))
-        # 미설정 -> 인증 생략(현재 동작 고정)
+        # 미설정 -> fail-closed 401 (CRON_SECRET 없으면 항상 거부)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CRON_SECRET", None)
             resp = asyncio.run(main.cron_stock_closing_reminder(self._cron_req(None)))
-            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.status_code, 401)
 
     def test_d2_switches_off_skips(self):
         with mock.patch.dict(os.environ, {"CRON_SECRET": "s3cret"}):
@@ -970,13 +970,13 @@ class TestSnapshotCron(StockClosingTestBase):
             with mock.patch.object(main, "_take_stock_snapshot", side_effect=snap_spy), \
                  mock.patch.object(main, "_sync_payment_records", side_effect=self._fake_sync):
                 # date 없음 -> 스냅샷 실행
-                resp = asyncio.run(main.cron_sync_payment_records(self._req(), slot="21", date=""))
+                resp = asyncio.run(main.cron_sync_payment_records(self._req(), slot="24", date=""))
                 self.assertEqual(resp.status_code, 200)
-                self.assertEqual(snap_calls, ["21"])
+                self.assertEqual(snap_calls, ["24"])  # 21/22시 슬롯 스냅샷은 폐지, 24시 fallback만 실행
                 self.assertIn("stock_snapshot", self.resp_json(resp))
                 # date 지정(수동 재수신) -> 스냅샷 미실행
                 snap_calls.clear()
-                resp = asyncio.run(main.cron_sync_payment_records(self._req(), slot="21", date="20260101"))
+                resp = asyncio.run(main.cron_sync_payment_records(self._req(), slot="24", date="20260101"))
                 self.assertEqual(snap_calls, [])
                 self.assertNotIn("stock_snapshot", self.resp_json(resp))
 
@@ -994,7 +994,9 @@ class TestSnapshotCron(StockClosingTestBase):
         self.assertEqual(ins[0][1][0], expected_day.strftime("%Y-%m-%d"))
         self.assertEqual(ins[0][1][1], "24")
         dels = [q for q in self.conn.queries if "DELETE FROM stock_daily_snapshot" in q[0]]
-        self.assertEqual(dels[0][1][0], expected_cutoff)
+        # 스냅샷은 수정 가능 기간(당일+전일) 경과 후 삭제 — 기준은 snap_day-100이 아니라 현재-1일
+        expected_snap_retention = (datetime.now(KST).date() - _td(days=1)).strftime("%Y-%m-%d")
+        self.assertEqual(dels[0][1][0], expected_snap_retention)
         dels2 = [q for q in self.conn.queries if "DELETE FROM stock_closing_saves" in q[0]]
         self.assertEqual(dels2[0][1][0], expected_cutoff)
         # slot 21 -> 오늘 날짜
@@ -1038,7 +1040,8 @@ class TestPages(StockClosingTestBase):
             "save_id": 1, "branch_code": "A점", "close_date": dstr(TODAY), "item_code": "I1",
             "item_name": "상품1", "scan_qty": 3, "qr_qty": 50, "ups_qty": 90,
             "counted_qty": 90, "diff_qty": 0})
-        resp = asyncio.run(main.stock_closing_page(session_token="x", filter_branch="", date=""))
+        # 페이지 기본 조회일은 KST 어제이므로 저장본 날짜(오늘)를 명시해야 closed 모드가 렌더링된다
+        resp = asyncio.run(main.stock_closing_page(session_token="x", filter_branch="", date=dstr(TODAY)))
         html = self._body(resp)
         self.assertNotIn('class="sc-input"', html)   # 마감 완료 -> 입력칸 없음
         self.assertIn("마감 완료", html)

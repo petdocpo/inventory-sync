@@ -65,6 +65,15 @@ def _setup_hq_test_db(monkeypatch):
     return raw, calls
 
 
+
+def _mark_rollover_done(raw):
+    """일 롤오버가 오늘 이미 처리된 상태로 만든다 — 그래야 같은 날짜 델타 적용 경로에 도달한다."""
+    raw.execute(
+        "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('hq_rollover_baseline_date', ?)",
+        (main._hq_today(),))
+    raw.commit()
+
+
 def test_apply_hq_targets_baselines_without_adjusting(monkeypatch):
     raw, calls = _setup_hq_test_db(monkeypatch)
     rows = [("B1", "Item", "I1", 5)]
@@ -79,6 +88,7 @@ def test_apply_hq_targets_applies_delta_once(monkeypatch):
     raw, calls = _setup_hq_test_db(monkeypatch)
     rows = [("B1", "Item", "I1", 5)]
     main._apply_hq_targets(rows, "first")
+    _mark_rollover_done(raw)
     result = main._apply_hq_targets([("B1", "Item", "I1", 8)], "second")
     assert result["applied"] == 1
     assert calls == [("B1", "I1", 3, False)]
@@ -89,6 +99,7 @@ def test_apply_hq_targets_applies_delta_once(monkeypatch):
 def test_apply_hq_targets_reverses_same_day_zero(monkeypatch):
     raw, calls = _setup_hq_test_db(monkeypatch)
     main._apply_hq_targets([("B1", "Item", "I1", 5)], "first")
+    _mark_rollover_done(raw)
     main._apply_hq_targets([("B1", "Item", "I1", 0)], "second")
     assert calls == [("B1", "I1", -5, False)]
     saved = raw.execute("SELECT last_hq_total FROM hq_bonus_log WHERE branch_code='B1' AND item_code='I1'").fetchone()
