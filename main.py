@@ -3101,6 +3101,8 @@ def init_db():
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS csv_absent_since TEXT",
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS inventory_qty REAL",
         "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS purchase_unit_qty INTEGER DEFAULT 1",
+        # 유비플러스 CSV의 등록일시는 상태(승인/입고)가 바뀌어도 유지되는 logical order 기준일시다.
+        "ALTER TABLE purchase_records ADD COLUMN IF NOT EXISTS registered_at TEXT",
     ):
         try:
             conn.execute(_ddl)
@@ -35619,6 +35621,8 @@ async def _process_purchase_records_upload(file: UploadFile):
             continue
         try:
             purchase_datetime = _norm_purchase_datetime(row[0])
+            registered_at = (_norm_purchase_datetime(row[11])
+                             if len(row) > 11 and row[11] else purchase_datetime)
             status = str(row[1]).strip() if len(row) > 1 and row[1] else ""
             vendor = str(row[2]).strip() if row[2] else ""
             branch_name = str(row[3]).strip() if row[3] else ""
@@ -35638,8 +35642,8 @@ async def _process_purchase_records_upload(file: UploadFile):
 
             conn.execute("""
                 INSERT INTO purchase_records
-                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, registered_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                 DO UPDATE SET
                     vendor=excluded.vendor,
@@ -35650,15 +35654,17 @@ async def _process_purchase_records_upload(file: UploadFile):
                     unit_price=excluded.unit_price,
                     total_price=excluded.total_price,
                     status=excluded.status,
+                    registered_at=excluded.registered_at,
                     updated_at=excluded.updated_at
                 WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
                        purchase_records.inventory_qty, purchase_records.purchase_unit_qty,
-                       purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
+                       purchase_records.unit_price, purchase_records.total_price, purchase_records.status,
+                       purchase_records.registered_at)
                   IS DISTINCT FROM
                       (excluded.vendor, excluded.item_name, excluded.item_code,
                        excluded.inventory_qty, excluded.purchase_unit_qty,
-                       excluded.unit_price, excluded.total_price, excluded.status)
-            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, now, now))
+                       excluded.unit_price, excluded.total_price, excluded.status, excluded.registered_at)
+            """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, registered_at, now, now))
             success += 1
         except Exception as e:
             errors.append(f"행 {idx}: {str(e)[:50]}")
@@ -35937,6 +35943,8 @@ async def _fetch_and_process_purchase_records_csv():
                 continue
             try:
                 purchase_datetime = _norm_purchase_datetime(row[0])
+                registered_at = (_norm_purchase_datetime(row[11])
+                                 if len(row) > 11 and row[11] else purchase_datetime)
                 status = str(row[1]).strip() if len(row) > 1 and row[1] else ""
                 vendor = str(row[2]).strip() if len(row) > 2 and row[2] else ""
                 branch_name = str(row[3]).strip() if len(row) > 3 and row[3] else ""
@@ -35958,8 +35966,8 @@ async def _fetch_and_process_purchase_records_csv():
 
                 conn.execute("""
                     INSERT INTO purchase_records
-                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, registered_at, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (purchase_datetime, branch_name, item_name, item_code, quantity)
                     DO UPDATE SET
                         vendor=excluded.vendor,
@@ -35970,15 +35978,17 @@ async def _fetch_and_process_purchase_records_csv():
                         unit_price=excluded.unit_price,
                         total_price=excluded.total_price,
                         status=excluded.status,
+                        registered_at=excluded.registered_at,
                         updated_at=excluded.updated_at
                     WHERE (purchase_records.vendor, purchase_records.item_name, purchase_records.item_code,
                            purchase_records.inventory_qty, purchase_records.purchase_unit_qty,
-                           purchase_records.unit_price, purchase_records.total_price, purchase_records.status)
+                           purchase_records.unit_price, purchase_records.total_price, purchase_records.status,
+                           purchase_records.registered_at)
                       IS DISTINCT FROM
                           (excluded.vendor, excluded.item_name, excluded.item_code,
                            excluded.inventory_qty, excluded.purchase_unit_qty,
-                           excluded.unit_price, excluded.total_price, excluded.status)
-                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, now, now))
+                           excluded.unit_price, excluded.total_price, excluded.status, excluded.registered_at)
+                """, (purchase_datetime, branch_name, vendor, item_name, item_code, quantity, inventory_qty, purchase_unit_qty, unit_price, total_price, status, registered_at, now, now))
                 # CSV 확인 시각 기록 — 삭제 감지의 기준 (내용 무관하게 항상 갱신)
                 conn.execute("""
                     UPDATE purchase_records
