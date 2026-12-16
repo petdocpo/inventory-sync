@@ -239,6 +239,146 @@ class DeviceAuthTest(unittest.TestCase):
             os.unlink(db_path)
 
 
+def _authz_session_patch():
+    users = {
+        "branch-a": {"role": "branch", "branch_code": "BRA", "branch_type": "branch", "login_id": "branch-a"},
+        "master": {"role": "master", "branch_code": None, "branch_type": None, "login_id": "admin_hq"},
+        "hq": {"role": "branch", "branch_code": "HQUSER", "branch_type": "hq", "login_id": "hq-user"},
+    }
+    return mock.patch.object(main, "get_session", side_effect=lambda token: users.get(token))
+
+
+class QrAuthorizationTest(unittest.TestCase):
+    def _session_patch(self):
+        return _authz_session_patch()
+
+    def test_qr_download_requires_login_and_branch_scope(self):
+        from fastapi.testclient import TestClient
+
+        with self._session_patch(), \
+                mock.patch.object(main, "generate_qr_bytes", return_value=b"png") as gen, \
+                mock.patch.object(main, "get_conn", side_effect=Exception("no db")):
+            client = TestClient(main.app, base_url="https://testserver")
+            try:
+                anon = client.get("/qr/download/BRA_ITEM_OUT.png")
+                self.assertEqual(anon.status_code, 401)
+
+                client.cookies.set("session_token", "branch-a")
+                wrong_branch = client.get("/qr/download/BRB_ITEM_OUT.png")
+                self.assertEqual(wrong_branch.status_code, 403)
+                self.assertEqual(gen.call_count, 0)
+
+                own_branch = client.get("/qr/download/BRA_ITEM_OUT.png")
+                self.assertEqual(own_branch.status_code, 200)
+                self.assertEqual(own_branch.content, b"png")
+
+                client.cookies.set("session_token", "master")
+                master_resp = client.get("/qr/download/BRB_ITEM_OUT.png")
+                self.assertEqual(master_resp.status_code, 200)
+
+                client.cookies.set("session_token", "hq")
+                hq_resp = client.get("/qr/download/BRB_ITEM_OUT.png")
+                self.assertEqual(hq_resp.status_code, 200)
+            finally:
+                client.close()
+
+    def test_qr_generate_rejects_other_branch(self):
+        import asyncio
+
+        with self._session_patch(), \
+                mock.patch.object(main, "generate_qr_image", return_value=(None, "BRB_ITEM_OUT.png")) as gen:
+            resp = asyncio.run(main.qr_generate(session_token="branch-a", item_key="BRB|상품|ITEM"))
+            self.assertEqual(resp.status_code, 403)
+            gen.assert_not_called()
+
+    def test_qr_print_rejects_other_branch(self):
+        import asyncio
+
+        with self._session_patch(), \
+                mock.patch.object(main, "generate_qr_bytes", return_value=b"png") as gen:
+            resp = asyncio.run(main.qr_print_page(
+                session_token="branch-a", print_items=["BRB|상품|ITEM"],
+                scan_type_filter="OUT", cols=4, rows=6
+            ))
+            self.assertEqual(resp.status_code, 403)
+            gen.assert_not_called()
+
+
+class InventoryAuthorizationTest(unittest.TestCase):
+    def _fake_conn(self):
+        conn = mock.MagicMock()
+        conn.execute.return_value.fetchone.return_value = {"item_name": "상품"}
+        return conn
+
+    def test_adjust_post_rejects_other_branch(self):
+        import asyncio
+
+        conn = self._fake_conn()
+        with _authz_session_patch(), \
+                mock.patch.object(main, "adjust_quantity", return_value=5) as adjust, \
+                mock.patch.object(main, "get_conn", return_value=conn):
+            resp = asyncio.run(main.adjust_post(session_token="branch-a", item_key="BRB|ITEM", delta=5))
+            self.assertEqual(resp.status_code, 403)
+            adjust.assert_not_called()
+
+    def test_api_qty_rejects_other_branch(self):
+        import asyncio
+        from fastapi.responses import JSONResponse
+
+        conn = self._fake_conn()
+        with _authz_session_patch(), \
+                mock.patch.object(main, "get_conn", return_value=conn), \
+                mock.patch.object(main, "fetch_raw_inventory", return_value=[]):
+            resp = asyncio.run(main.api_qty(branch_code="BRB", item_code="ITEM", session_token="branch-a"))
+            self.assertIsInstance(resp, JSONResponse)
+            self.assertEqual(resp.status_code, 403)
+
+    def test_purchase_order_preview_rejects_branch_account(self):
+        import asyncio
+
+        compute = mock.AsyncMock(return_value={"weekly": [], "monthly": [], "pending_report": [], "excluded_with_sales": []})
+        with _authz_session_patch(), \
+                mock.patch.object(main, "_compute_purchase_order_candidates", compute), \
+                mock.patch.object(main, "render_page", return_value="<html></html>"):
+            resp = asyncio.run(main.purchase_order_preview_page(session_token="branch-a"))
+            self.assertEqual(resp.status_code, 303)
+            compute.assert_not_called()
+
+    def test_purchase_order_preview_allows_hq_with_menu_permission(self):
+        import asyncio
+
+        compute = mock.AsyncMock(return_value={"weekly": [], "monthly": [], "pending_report": [], "excluded_with_sales": []})
+        with _authz_session_patch(), \
+                mock.patch.object(main, "_compute_purchase_order_candidates", compute), \
+                mock.patch.object(main, "has_menu_permission", return_value=True), \
+                mock.patch.object(main, "render_page", return_value="<html></html>"):
+            resp = asyncio.run(main.purchase_order_preview_page(session_token="hq"))
+            self.assertEqual(resp.status_code, 200)
+            compute.assert_called_once()
+
+    def test_purchase_order_preview_rejects_hq_without_menu_permission(self):
+        import asyncio
+
+        compute = mock.AsyncMock(return_value={"weekly": [], "monthly": [], "pending_report": [], "excluded_with_sales": []})
+        with _authz_session_patch(), \
+                mock.patch.object(main, "_compute_purchase_order_candidates", compute), \
+                mock.patch.object(main, "has_menu_permission", return_value=False):
+            resp = asyncio.run(main.purchase_order_preview_page(session_token="hq"))
+            self.assertEqual(resp.status_code, 303)
+            compute.assert_not_called()
+
+    def test_purchase_order_export_rejects_branch_account(self):
+        import asyncio
+
+        compute = mock.AsyncMock(return_value={"weekly": [], "monthly": [], "pending_report": [], "excluded_with_sales": []})
+        with _authz_session_patch(), \
+                mock.patch.object(main, "_compute_purchase_order_candidates", compute), \
+                mock.patch.object(main, "render_page", return_value="<html></html>"):
+            resp = asyncio.run(main.purchase_order_preview_export(session_token="branch-a"))
+            self.assertEqual(resp.status_code, 303)
+            compute.assert_not_called()
+
+
 class QrSigningTest(unittest.TestCase):
     def test_signature_check_generates_and_accepts_signature(self):
         with mock.patch.dict(os.environ, {"QR_SIGNING_SECRET": "test-qr-secret"}, clear=False):

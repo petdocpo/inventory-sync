@@ -11360,6 +11360,22 @@ def _qr_require_signature() -> bool:
     return os.getenv("QR_REQUIRE_SIGNATURE", "").strip() in ("1", "true", "yes")
 
 
+def _user_is_master_or_hq(user: Optional[dict]) -> bool:
+    return bool(user and (user.get("role") == "master" or user.get("branch_type") == "hq"))
+
+
+def _user_can_access_branch(user: Optional[dict], branch_code: str) -> bool:
+    if _user_is_master_or_hq(user):
+        return True
+    return bool(user and branch_code and str(user.get("branch_code") or "") == str(branch_code))
+
+
+def _qr_branch_forbidden_html(user: dict) -> HTMLResponse:
+    return HTMLResponse(content=render_page(
+        '<div class="card"><p>❌ 다른 지점의 QR은 생성할 수 없습니다.</p>'
+        '<a href="/qr">← QR 생성으로 돌아가기</a></div>', user, "qr"), status_code=403)
+
+
 # ── QR 생성 ─────────────────────────────────────────────
 
 def generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name="") -> bytes:
@@ -11461,18 +11477,25 @@ def generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name="
 
 
 @app.get("/qr/download/{filename}")
-async def qr_download(filename: str):
+async def qr_download(filename: str, session_token: str = Cookie(default=None)):
     """QR 이미지를 즉석에서 생성해 반환 (파일 저장 없이 동작, Vercel 호환)"""
     from fastapi.responses import Response
-    name = filename.replace(".png", "")
+    user = get_session(session_token)
+    if not user:
+        return JSONResponse(status_code=401, content={"detail": "로그인이 필요합니다."})
+    if not filename.endswith(".png"):
+        return Response(content=b"Invalid filename format", status_code=404)
+    name = filename[:-4]
     parts = name.rsplit("_", 1)
     if len(parts) != 2:
         return Response(content=b"Invalid filename format", status_code=404)
     prefix, scan_type = parts
     branch_part = prefix.split("_", 1)
-    if len(branch_part) != 2:
+    if len(branch_part) != 2 or scan_type not in ("IN", "OUT"):
         return Response(content=b"Invalid filename format", status_code=404)
     branch_code, item_code = branch_part
+    if not _user_can_access_branch(user, branch_code):
+        return JSONResponse(status_code=403, content={"detail": "다른 지점의 QR은 생성할 수 없습니다."})
 
     hostname_env = os.getenv("PUBLIC_SERVER_URL")
     if hostname_env:
@@ -11531,7 +11554,7 @@ async def qr_page(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
-    if user["role"] == "branch":
+    if not _user_is_master_or_hq(user):
         filter_branch = user["branch_code"]
 
     conn = get_conn()
@@ -11749,6 +11772,8 @@ async def qr_generate(
         return HTMLResponse(content=render_page('<div class="card"><p>❌ 품목 선택 오류</p></div>', user, "qr"))
 
     branch_code, item_name, item_code = parts
+    if not _user_can_access_branch(user, branch_code):
+        return _qr_branch_forbidden_html(user)
     hostname_env = os.getenv("PUBLIC_SERVER_URL")
     if hostname_env:
         server_url = hostname_env
@@ -12779,6 +12804,10 @@ async def adjust_post(
     if len(parts) != 2:
         return RedirectResponse(url="/adjust", status_code=303)
     branch_code, item_code = parts
+    if not _user_can_access_branch(user, branch_code):
+        return HTMLResponse(content=render_page(
+            '<div class="card"><p>❌ 다른 지점의 재고는 조정할 수 없습니다.</p>'
+            '<a href="/adjust">← 돌아가기</a></div>', user, "adjust"), status_code=403)
     if _is_inventory_excluded_branch(branch_code=branch_code):
         return HTMLResponse(content=render_page(
             '<div class="card"><p>본사는 QR 재고관리 대상이 아닙니다. 재고는 변경되지 않았습니다.</p>'
@@ -12846,7 +12875,9 @@ async def api_qty(branch_code: str, item_code: str,
                    session_token: str = Cookie(default=None)):
     user = get_session(session_token)
     if not user:
-        return {"qr_qty": 0, "raw_qty": None}
+        return JSONResponse(status_code=401, content={"detail": "로그인이 필요합니다."})
+    if not _user_can_access_branch(user, branch_code):
+        return JSONResponse(status_code=403, content={"detail": "다른 지점의 재고는 조회할 수 없습니다."})
     conn = get_conn()
     row = conn.execute(
         "SELECT quantity FROM inventory WHERE branch_code=? AND item_code=?",
@@ -24161,6 +24192,10 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+    if not _user_is_master_or_hq(user):
+        return RedirectResponse(url="/", status_code=303)
+    if not has_menu_permission(user["login_id"], "purchase-order-preview"):
+        return RedirectResponse(url="/master", status_code=303)
 
     result = await _compute_purchase_order_candidates()
 
@@ -37727,6 +37762,11 @@ async def qr_print_page(
             '<div class="card"><p>❌ 선택된 품목이 없습니다.</p>'
             '<a href="/qr">← 돌아가기</a></div>', user, "qr"))
 
+    for item_key in print_items:
+        parts = item_key.split("|")
+        if len(parts) == 3 and not _user_can_access_branch(user, parts[0]):
+            return _qr_branch_forbidden_html(user)
+
     if cols < 1:
         cols = 1
     if rows < 1:
@@ -37967,6 +38007,10 @@ async def purchase_order_preview_export(
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+    if not _user_is_master_or_hq(user):
+        return RedirectResponse(url="/", status_code=303)
+    if not has_menu_permission(user["login_id"], "purchase-order-preview"):
+        return RedirectResponse(url="/master", status_code=303)
 
     if order_type not in ("weekly", "monthly"):
         order_type = "weekly"

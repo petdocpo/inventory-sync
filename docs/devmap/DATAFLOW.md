@@ -30,6 +30,8 @@
 - **고객명 PII**: payment_records/sales_records/closing_cash_lines에 평문 없음(2026-12-16 운영 확인 0건). HMAC-SHA256(PII_HMAC_KEY). `/auto-login` 고객 페이지는 이름 표시 불가(설계상 정상).
 - QR: HMAC 서명. `QR_REQUIRE_SIGNATURE` 미설정 = 무서명 QR 아직 허용(인쇄물 교체 후 1로 설정할 것).
 - 고객 QR 스캔 `/scan` 경로는 로그인 없이 열림(의도). 고객용 공개 흐름: scan*, auto-login, survey answer-key, PWA assets, /health.
+- **서버 측 지점 권한 경계**: `_user_is_master_or_hq()`/`_user_can_access_branch()`(main.py:11363~)가 공통 기준이다. 지점 계정은 QR 생성/인쇄/다운로드, `/api/qty`, `/adjust`에서 자기 지점만 가능하다. `/qr/download/{filename}`는 파일명을 알면 서명 QR을 즉석 발급할 수 있던 경로라 이제 로그인+지점 권한이 필요하다. `/master/purchase-order/preview`와 `/preview/export`는 master/hq + `purchase-order-preview` 메뉴 권한이 필요하다.
+- **라우트 권한 감사(2026-12-16)**: devmap `none` 22개는 고객 QR/로그인/기기등록/PWA/health/UI 자산 등 의도된 공개 경로로 분류했다. `/master/*` 1차 정적 점검에서는 자기 세션 종료용 `/master/view-as/exit` 외 권한 표지 없는 경로가 없었다. 지점 쓰기 경로(재고 삭제, 조정로그 삭제, QnA/설문/거래처평가 수정, 실사 저장)는 서버가 세션 지점으로 강제하거나 대상 row의 `branch_code`를 다시 확인한다.
 - 비밀번호: 전 계정 PBKDF 해시(2026-12-16 일괄 변환 완료). 로그인 시 레거시 자동 재해시 로직도 존재.
 - 지점 로그인 IP 제한: auth/login.py BRANCH_IP_ALLOWLIST. 등록기기 있으면 IP 무관.
 

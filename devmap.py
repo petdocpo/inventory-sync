@@ -139,7 +139,7 @@ def write_docs(index):
     crons = [r for r in routes if r["auth"] == "cron"]
     noauth = [r for r in routes if r["auth"] in ("none", "review")]
     ov.append(f"- 라우트 {len(routes)}개 / 함수 {len(funcs)}개")
-    ov.append(f"- 크론 엔드포인트 {len(crons)}개, 인증없음 라우트 {len(noauth)}개\n")
+    ov.append(f"- 크론 엔드포인트 {len(crons)}개, 인증없음/검토 라우트 {len(noauth)}개\n")
     ov.append("## 파일\n")
     ov.append("| 파일 | 역할 |")
     ov.append("|---|---|")
