@@ -43,6 +43,7 @@
 - f-string SQL 52곳 — **2026-12-16 전수 감사 완료, 인젝션 위험 없음**. 45곳 DDL(내부 상수 pk/_col/_ddl), 4곳 동적WHERE는 값이 전부 바인드 파라미터(14052/14069/25717/42384), 나머지 헬퍼 생성 상수. 동적WHERE 작성 시 이 패턴(플레이스홀더 누적+params 바인드)을 유지할 것. 근거: _verify_out/_sql_deep.txt
 - 공용기기 자동로그인: 현재 개인/공용 정책 동일. 공용은 세션 단축 등 별도 정책 검토 가능.
 - pyflakes 죽은코드: main.py:5485~ (return 뒤 Teams MessageCard 잔재), main.py:30246 (`if False` 잔재) — 무해하나 정리 권장.
+- XSS 잔여(저위험, 2026-12-16 정적 스윕): `_verify_out/_xss_sweep2.py` 스캐너로 f-string HTML 내 미이스케이프 DB필드 보간을 전수 조사한 결과 약 322 후보 중 대부분은 오탐(escape 래퍼/숫자필드/비HTML) 또는 **마스터 직접 작성 데이터**(설문 문항, 웹훅 메시지 초안/반복, 거래처 마스터, 평가기준 label)다. 외부 동기화 품목명/지점명이 남은 페이지: safety_stock_tracking(27), purchase_order_product_settings(21), purchase_order_preview(17), master_stocktake_result(12), stock_closing_status(4) 등 — 유비플러스 원본 오염 시에만 성립하는 낮은 위험. 고위험 경로(고객 UA, 지점 입력 QnA/설문/평가, 지점 업로드 RAW 재고)는 전부 수정 완료. 스캐너는 재사용 가능하니 새 페이지 추가 후 돌려볼 것.
 
 ## 4. 핵심 하위 시스템 위치
 
@@ -57,6 +58,46 @@
 | 매출 롤업 | rollup_actuals.py | 월별 장례건수 영구 보관 |
 | Teams 알림 | teams_send_log, /master/teams-webhook | Adaptive Card 방식 |
 | 포포즈 연동 | /api/popose/* main.py:9813~ | Bearer CRON_SECRET |
+
+## 4-보강. 핵심 비즈니스 로직 상세 (코드 발췌 정리, 2026-12-16)
+
+### 재고 수량 모델 — 4개 수량의 관계
+- `inventory` 테이블 = **QR 재고**(이 시스템의 자체 장부). 스캔 IN +1 / OUT -1, 수기조정(`/adjust`)이 여기에 반영된다. `adjust_quantity()`는 음수 방지 `max(0, ...)`를 적용하고, 행이 없으면 새로 만든다. 본사 등 제외 지점(`_is_inventory_excluded_branch`)은 무조건 0 반환.
+- `raw_inventory` 테이블 = **유비플러스 원본 재고**(외부). `fetch_raw_inventory()`는 `source` DESC 정렬 후 `branch|item` 키로 첫 행만 채택 — 즉 **master 소스가 있으면 우선, 없으면 branch 소스**. 지점 화면에서는 `branch_code` 인자를 줘서 풀스캔/egress를 줄인다.
+- `/api/qty`가 반환하는 `qr_qty`(inventory)와 `raw_qty`(raw_inventory)의 비교가 재고 대조의 기본 단위다.
+- 마감 화면의 4수량: `scan_qty`(당일 스캔 반영)/`qr_qty`(QR 장부)/`ups_qty`(유비플러스)/`counted_qty`(실사 입력). `_stock_closing_live_items`가 이들을 합성한다.
+- `_today_scan_out_map()`: 오늘(KST 자정~익일 자정, UTC 변환) scan_log의 OUT 건수를 지점+품번별로 집계. 본사 보너스 필터의 "미스캔 출고" 보정에 사용.
+
+### 고객 QR 스캔 파이프라인 (`/scan`, 무로그인 공개 경로)
+처리 순서(`_scan_get_core`): 봇 UA 판별(OK만 반환, 재고 변경 없음) → 파라미터 검증 → **QR HMAC 서명 검사**(위조 거부, 무서명은 `QR_REQUIRE_SIGNATURE` 설정 전까지 허용+LEGACY_UNSIGNED_SCAN 관측) → 제외 지점 거부 → items에 지점 존재 확인 → **1분 내 동일 지점+품번+구분 중복이면 `/scan/dup` 확인 화면으로 303**(읽기 전용, 토큰은 scan_pending_confirm) → 정상이면 `_do_scan_and_log`.
+- `_do_scan_and_log`: `adjust_quantity(±1)` → scan_log에 result_quantity/UA/IP/request_id 기록 → **`/scan/done?rid=...`으로 303 리다이렉트(Post/Redirect/Get)**. 완료 화면은 읽기 전용이라 새로고침/뒤로가기/탭복원이 재고를 다시 변경하지 않는다. 같은 rid 재열람은 scan_view_log 카운트로 "이미 처리된 스캔" 표시.
+- scan_view_log outcome 종류: BOT_UA, REJECT_BAD_PARAM, REJECT_BAD_SIG, REJECT_UNSIGNED, LEGACY_UNSIGNED_SCAN, REJECT_EXCLUDED_BRANCH, REJECT_NO_BRANCH, DUP_PROMPT, APPLY, WARN_UNKNOWN_ITEM, DONE_VIEW, DONE_REVIEW.
+- items에 없는 품번도 스캔은 반영되고 WARN_UNKNOWN_ITEM으로만 기록(의도된 관용 동작).
+
+### 재고 마감(stock_closing) 상태 기계
+- 조회 날짜 기본값은 **KST 어제**(자정 넘겨 마감하는 운영 패턴). 미래 날짜는 오늘로 보정.
+- 저장/마감 가능 기간: **해당 일자 + 익일**(오늘/어제만 편집 가능, `_stock_closing_editable_dates`).
+- view_mode 4종: `live`(편집 가능 기간, 실시간 합성) / `draft_snapshot`(기간 지난 임시저장 열람) / `closed`(마감 확정) / `past_live`(저장 없는 과거, 재구성 불가 참고용).
+- 쓰기는 `view_mode=='live'`이고 **마스터가 아닌 지점 계정만** 가능(`can_write`). 마스터는 조회 전용.
+- 저장: stock_closing_saves(헤더, status draft/closed) + stock_closing_lines(품목별 스냅샷). 마감 시 수정 금지 트리거가 DB에 존재(PII sanitize 때 일시 비활성화했던 트리거).
+
+### 발주 계산(order_policy.py, 순수 함수 모듈)
+- DB/네트워크 비접근 순수 함수. 확정 공식 v2:
+  - 정기 화요일: 도착 시 예상재고 = `max(0, P - D*L_max)`, 발주량 `Q = max(0, D*R*(1+b) - 예상재고)` → MOQ 올림
+  - 중간 화요일 보충: `H=(다음 정기 발주일+L_max)-오늘`, `F=max(D*H*(1+b), min_safety)`, P<F이면 Q=F-P (상한은 정기 수량)
+  - 긴급(화요일 외): `현재고 < D_alert*H_e`이면 후보, `Q=max(0, D*H_e*(1+b)-P)`, D_alert=max(D_장기, D_최근14일)
+- 리드타임 상수: 정기 R=14/L_max=3, 월간 R=28|35/L_max=11. 버퍼 b=5%. 주기 기준일 CYCLE_ANCHOR=2026-11-10(화요일).
+- 발주 방식 해석 우선순위(`effective_order_cycle`): ① order_excluded/'none' → 미발주 ② 지점 월발주 예외 → monthly(상품 설정보다 우선) ③ order_cycle 명시 ④ 레거시: lead_time_days>=35 → monthly, 아니면 weekly.
+- 거래처 규칙(`match_vendor_rule`): 거래처명 정규화 후 정확 비교, **지점 지정 규칙이 전지점 규칙보다 우선**.
+- 수요 D는 판매내역(sales_records)에서 산출. 안전재고 커버일수 `AUTO_SAFETY_CYCLE_COVER["weekly"]=14`(7일 축소 시뮬레이션 결과는 AGENTS.md 보류 작업 참조).
+
+### 본사 보너스 필터(hq_bonus) 개요
+- `_calc_hq_total(add_h, add_q, sub_d, scan_out)`: 미스캔 출고 `unscanned_out=max(0, sub_d-scan_out)`, 증가분 필터 `positive_adjust_filter=max(0, add_q+unscanned_out)`, `filtered_increase=max(0, add_h-positive_adjust_filter)`, 반환 `filtered_increase+add_q`. hq_bonus_log에 일별 기준선(last_hq_total)을 두고 system_settings의 hq_filter_baseline_done/hq_rollover_baseline_date로 초기화/일 롤오버를 관리.
+
+### 검증 자산 (재사용 가능)
+- `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
+- `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
+- sqlite 로컬 모드는 postgres 전용 스키마라 init_db 자체가 실패 — 테스트는 운영DB 읽기전용 또는 mock 사용.
 
 ## 5. 배포/비용 규칙
 
