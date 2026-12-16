@@ -43,7 +43,7 @@
 - f-string SQL 52곳 — **2026-12-16 전수 감사 완료, 인젝션 위험 없음**. 45곳 DDL(내부 상수 pk/_col/_ddl), 4곳 동적WHERE는 값이 전부 바인드 파라미터(14052/14069/25717/42384), 나머지 헬퍼 생성 상수. 동적WHERE 작성 시 이 패턴(플레이스홀더 누적+params 바인드)을 유지할 것. 근거: _verify_out/_sql_deep.txt
 - 공용기기 자동로그인: 현재 개인/공용 정책 동일. 공용은 세션 단축 등 별도 정책 검토 가능.
 - pyflakes 죽은코드: main.py:5485~ (return 뒤 Teams MessageCard 잔재), main.py:30246 (`if False` 잔재) — 무해하나 정리 권장.
-- XSS 잔여(저위험, 2026-12-16 정적 스윕): `_verify_out/_xss_sweep2.py` 스캐너로 f-string HTML 내 미이스케이프 DB필드 보간을 전수 조사한 결과 약 322 후보 중 대부분은 오탐(escape 래퍼/숫자필드/비HTML) 또는 **마스터 직접 작성 데이터**(설문 문항, 웹훅 메시지 초안/반복, 거래처 마스터, 평가기준 label)다. 외부 동기화 품목명/지점명이 남은 페이지: safety_stock_tracking(27), purchase_order_product_settings(21), purchase_order_preview(17), master_stocktake_result(12), stock_closing_status(4) 등 — 유비플러스 원본 오염 시에만 성립하는 낮은 위험. 고위험 경로(고객 UA, 지점 입력 QnA/설문/평가, 지점 업로드 RAW 재고)는 전부 수정 완료. 스캐너는 재사용 가능하니 새 페이지 추가 후 돌려볼 것.
+- XSS 잔여(2026-12-16 최종): escape 별칭(`h()`, `_html.escape`)까지 인식해 재측정한 결과, 외부 동기화 데이터 등급은 purchase_order_preview/master_stocktake_result/safety_stock/purchase_tracking_history/master_data/product_settings(지점 필터)까지 전부 수정 완료. stock_closing_status와 safety_stock_tracking은 헬퍼 내부 이스케이프(`_sc_request_button`, `h()`)로 이미 안전했다. 남은 후보는 **마스터 직접 작성 데이터**(설문 문항/섹션, 웹훅 메시지·채널명, 거래처 마스터 vendor_name, 평가기준 label/description)뿐 — 의도적 입력으로 이스케이프하지 않는 기존 결정과 일치. 고위험 경로(고객 UA, 지점 입력 QnA/설문/평가/실사 기록자, 지점 업로드 RAW 재고)는 전부 차단됨. 새 페이지 작성 후에는 `_verify_out/_xss_sweep2.py`를 돌려볼 것(오탐 있음 — escape 래퍼/숫자 필드/헬퍼 내부 이스케이프는 수동 해석).
 
 ## 4. 핵심 하위 시스템 위치
 
