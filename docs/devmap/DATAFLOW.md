@@ -115,6 +115,12 @@
 - 미매칭 품목은 사용자가 화면에서 품번을 지정하면 별칭으로 학습된다(statement alias — sales_item_alias와는 별개 테이블).
 - 판매 품명 별칭(sales_item_alias, 28514)은 별도 계통: 품번 없는 판매 행에 품번을 부여해 수요 집계에서 유실하지 않기 위한 것. match_keyword 포함 매칭 지원, '키링액자' 임시 묶음은 AGENTS.md 보류 작업 참조.
 
+### 포포즈(smallbiz-app) 연동 API — `/api/popose/*` (9813~)
+- 인증: `Authorization: Bearer $CRON_SECRET` 헤더(`_popose_auth`). 전부 GET + JSON/xlsx 응답.
+- `/api/popose/po-candidates`: 정기 발주 대상 JSON.
+- `/api/popose/eod-candidates`: 긴급발주 알림 대상 JSON — `_eod_alert_candidates()` 재사용(Teams 긴급 알림과 같은 로직).
+- `/api/popose/po-export`: 발주서 xlsx. kind=weekly|monthly|all|eod, `sel='bc:ic,bc:ic'`로 긴급 선택 품목 지정, branch_code 지점 필터. 포포즈가 이 파일을 받아 자체 발주 프로세스에 사용.
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
