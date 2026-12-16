@@ -10838,6 +10838,8 @@ async def dashboard(
     filter_branch: str = ""
 ):
     """대시보드 — 불일치 품목만 표시"""
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -10909,14 +10911,14 @@ async def dashboard(
             color = "#EF4444" if diff < 0 else "#F59E0B"
             disc_rows += f"""
             <tr>
-              <td>{r['branch_code']}</td>
-              <td>{r['item_name']}</td>
-              <td>{r['item_code']}</td>
+              <td>{_esc(str(r['branch_code'] or ''))}</td>
+              <td>{_esc(str(r['item_name'] or ''))}</td>
+              <td>{_esc(str(r['item_code'] or ''))}</td>
               <td>{r['quantity']}</td>
               <td>{raw_qty}</td>
               <td style="color:{color};font-weight:bold;">{diff:+d}</td>
               <td>
-                <a href="/adjust?preset_branch={r['branch_code']}&preset_code={r['item_code']}"
+                <a href="/adjust?preset_branch={_esc(str(r['branch_code'] or ''), quote=True)}&preset_code={_esc(str(r['item_code'] or ''), quote=True)}"
                    style="background:#1E2761;color:white;padding:4px 10px;
                           border-radius:6px;font-size:12px;text-decoration:none;">
                   수정
@@ -10933,7 +10935,7 @@ async def dashboard(
         branches = get_branches()
         for b in branches:
             sel = "selected" if filter_branch == b["branch_code"] else ""
-            branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+            branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_name"]))}</option>'
         branch_filter_html = f"""
         <form method="get" action="/" style="margin-bottom:16px;">
           <div style="display:flex;gap:8px;align-items:flex-end;">
@@ -11136,6 +11138,8 @@ async def inventory_page(
     filter_branch: str = "",
     filter_item: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -11179,13 +11183,13 @@ async def inventory_page(
     branch_options = f'<option value="" {default_branch_sel}>전체 지점</option>'
     for b in all_branches:
       sel = "selected" if filter_branch == b["branch_code"] else ""
-      branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_code"]}</option>'
+      branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_code"]))}</option>'
 
     default_sel = "selected" if not filter_item else ""
     item_options = f'<option value="" {default_sel}>전체 품목</option>'
     for it in all_items:
       sel = "selected" if filter_item == it["item_name"] else ""
-      item_options += f'<option value="{it["item_name"]}" {sel}>{it["item_name"]}</option>'
+      item_options += f'<option value="{_esc(str(it["item_name"]), quote=True)}" {sel}>{_esc(str(it["item_name"]))}</option>'
 
     rows_html = ""
     if not rows:
@@ -11207,9 +11211,9 @@ async def inventory_page(
                 <input type="checkbox" name="selected_ids" value="{r['id']}"
                        class="inv-check" style="width:16px;height:16px;">
               </td>
-              <td>{r['branch_code']}</td>
-              <td>{r['item_name']}</td>
-              <td>{r['item_code']}</td>
+              <td>{_esc(str(r['branch_code'] or ''))}</td>
+              <td>{_esc(str(r['item_name'] or ''))}</td>
+              <td>{_esc(str(r['item_code'] or ''))}</td>
               <td>{r['quantity']}</td>
               <td>{raw_qty}</td>
               <td>{diff if diff != '-' else '-'}</td>
@@ -11237,7 +11241,7 @@ async def inventory_page(
         </div>
         <div style="flex:2;min-width:160px;">
           <label style="font-size:12px;color:#888;">검색 (상품명/품번)</label>
-          <input name="search" value="{search}" placeholder="검색어 입력"
+          <input name="search" value="{_esc(search, quote=True)}" placeholder="검색어 입력"
                  style="margin-top:4px;">
         </div>
         <button class="btn" type="submit">검색</button>
@@ -11556,6 +11560,8 @@ async def qr_page(
     session_token: str = Cookie(default=None),
     filter_branch: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -11578,16 +11584,18 @@ async def qr_page(
 
     options_html = '<option value="">-- 품목 선택 --</option>'
     for it in items:
-        options_html += f'<option value="{it["branch_code"]}|{it["item_name"]}|{it["item_code"]}">{it["branch_name"]} / {it["item_name"]} ({it["item_code"]})</option>'
- 
+        _key = _esc(str(it["branch_code"]) + "|" + str(it["item_name"]) + "|" + str(it["item_code"]), quote=True)
+        _label = f'{_esc(str(it["branch_name"]))} / {_esc(str(it["item_name"]))} ({_esc(str(it["item_code"]))})'
+        options_html += f'<option value="{_key}">{_label}</option>'
+
     print_checkbox_html = ""
     for it in items:
-        item_key_val = f'{it["branch_code"]}|{it["item_name"]}|{it["item_code"]}'
+        item_key_val = _esc(str(it["branch_code"]) + "|" + str(it["item_name"]) + "|" + str(it["item_code"]), quote=True)
         print_checkbox_html += f'''
           <label style="display:flex;align-items:center;gap:8px;padding:8px 6px;
                  border-bottom:1px solid #f0f0f0;font-size:13px;cursor:pointer;">
             <input type="checkbox" name="print_items" value="{item_key_val}" style="width:auto;">
-            <span>{it["branch_name"]} / {it["item_name"]} ({it["item_code"]})</span>
+            <span>{_esc(str(it["branch_name"]))} / {_esc(str(it["item_name"]))} ({_esc(str(it["item_code"]))})</span>
           </label>
         '''
  
@@ -11643,7 +11651,7 @@ async def qr_page(
         branches = get_branches()
         for b in branches:
             sel = "selected" if filter_branch == b["branch_code"] else ""
-            branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+            branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_name"]))}</option>'
 
         branch_filter_html = f"""
         <form method="get" action="/qr" style="margin-bottom:12px;">
@@ -11664,9 +11672,9 @@ async def qr_page(
               <h3 style="margin-bottom:8px;">📦 일괄 생성</h3>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <form method="post" action="/master/qr/generate-bulk" style="flex:1;" onsubmit="showZipLoading();">
-                  <input type="hidden" name="branch_code" value="{filter_branch}">
+                  <input type="hidden" name="branch_code" value="{_esc(filter_branch, quote=True)}">
                   <button class="btn" type="submit" style="width:100%;">
-                    📦 {filter_branch} ZIP 다운로드
+                    📦 {_esc(filter_branch)} ZIP 다운로드
                   </button>
                 </form>
                 <form method="post" action="/master/qr/generate-bulk" style="flex:1;" onsubmit="showZipLoading();">
@@ -11700,10 +11708,10 @@ async def qr_page(
         <div class="card" style="border:1px solid #1E2761;">
           <h3 style="margin-bottom:8px;">📦 일괄 생성</h3>
           <p style="color:#666;font-size:12px;margin-bottom:12px;">
-            우리 지점({user['branch_code']})의 전체 품목 QR을 ZIP으로 한 번에 받을 수 있어요.
+            우리 지점({_esc(str(user['branch_code'] or ''))})의 전체 품목 QR을 ZIP으로 한 번에 받을 수 있어요.
           </p>
           <form method="post" action="/master/qr/generate-bulk" onsubmit="showZipLoading();">
-            <input type="hidden" name="branch_code" value="{user['branch_code']}">
+            <input type="hidden" name="branch_code" value="{_esc(str(user['branch_code'] or ''), quote=True)}">
             <button class="btn" type="submit" style="width:100%;">
               📦 우리 지점 전체 QR ZIP 다운로드
             </button>
@@ -12556,6 +12564,8 @@ async def adjust_get(
     preset_code: str = "",
     filter_branch: str = ""
 ):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -12597,12 +12607,12 @@ async def adjust_get(
         branches = get_branches()
         for b in branches:
             sel = "selected" if filter_branch == b["branch_code"] else ""
-            branch_options += f'<option value="{b["branch_code"]}" {sel}>{b["branch_name"]}</option>'
+            branch_options += f'<option value="{_esc(str(b["branch_code"]), quote=True)}" {sel}>{_esc(str(b["branch_name"]))}</option>'
         branch_filter_html = f"""
         <div class="card">
           <form method="get" action="/adjust" style="display:flex;gap:8px;align-items:flex-end;">
-            <input type="hidden" name="preset_branch" value="{preset_branch}">
-            <input type="hidden" name="preset_code" value="{preset_code}">
+            <input type="hidden" name="preset_branch" value="{_esc(preset_branch, quote=True)}">
+            <input type="hidden" name="preset_code" value="{_esc(preset_code, quote=True)}">
             <div style="flex:1;max-width:220px;">
               <label style="font-size:12px;color:#888;">지점 필터</label>
               <select name="filter_branch" style="margin-top:4px;">{branch_options}</select>
@@ -12616,7 +12626,8 @@ async def adjust_get(
     options_html = ""
     for it in items:
         sel = "selected" if preset_code == it["item_code"] and preset_branch == it["branch_code"] else ""
-        options_html += f'<option value="{it["branch_code"]}|{it["item_code"]}" {sel}>{it["branch_name"]} / {it["item_name"]} ({it["item_code"]})</option>'
+        options_html += (f'<option value="{_esc(str(it["branch_code"]) + "|" + str(it["item_code"]), quote=True)}" {sel}>'
+                         f'{_esc(str(it["branch_name"]))} / {_esc(str(it["item_name"]))} ({_esc(str(it["item_code"]))})</option>')
 
     log_rows = ""
     if not logs:
@@ -12640,9 +12651,9 @@ async def adjust_get(
                 <input type="checkbox" name="log_ids" value="{lg['id']}" class="log-check" style="width:16px;height:16px;">
               </td>
               <td>{adj_display}</td>
-              <td>{lg['branch_code']}</td>
-              <td>{lg['item_name'] or '-'}</td>
-              <td>{lg['item_code']}</td>
+              <td>{_esc(str(lg['branch_code'] or ''))}</td>
+              <td>{_esc(str(lg['item_name'] or '-'))}</td>
+              <td>{_esc(str(lg['item_code'] or ''))}</td>
               <td>{delta_str}</td>
               <td>{lg['result_quantity']}</td>
             </tr>"""

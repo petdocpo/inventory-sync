@@ -35,7 +35,7 @@
 - 비밀번호: 전 계정 PBKDF 해시(2026-12-16 일괄 변환 완료). 로그인 시 레거시 자동 재해시 로직도 존재.
 - 지점 로그인 IP 제한: auth/login.py BRANCH_IP_ALLOWLIST. 등록기기 있으면 IP 무관.
 - **XSS 감사(2026-12-16)**: 구형 레거시 페이지는 DB 값을 HTML에 무이스케이프로 렌더링하고 있었다. 신형 페이지(보안/문의/로그인기록/마감 계열)는 함수마다 `from html import escape as _esc`를 두고 이스케이프하는 것이 이 코드베이스의 패턴이다. 수정 완료: scan_log(고객 User-Agent/IP — 비인증 고객이 심는 저장형 XSS였음), QnA 목록/상세/수정(지점 입력), master 설문응답(writer_name/answer_text/contact — 지점 입력), master 거래처평가(comment/evaluated_by), master 웹훅발송이력(문의 본문 등이 흘러드는 message/title). 회귀 테스트: test_security_pii_device.py XssEscapingTest.
-- **XSS 잔여(미수정, 위험도 낮음)**: inventory/dashboard/adjust/qr 페이지의 품목명·지점명은 유비플러스 외부 동기화 데이터라 별도 배치 작업 대상. 마스터가 직접 작성하는 필드(설문 문항 question_text/option_label, 공지 등)는 의도적 입력으로 간주하고 이스케이프하지 않았다. 새 페이지 작성 패턴: DB/사용자 입력값은 항상 `_esc(str(v))` (속성은 `quote=True`).
+- **XSS 잔여 배치 완료(2026-12-16 2차)**: inventory/dashboard/adjust/qr 페이지의 품목명·지점명(유비플러스 외부 동기화 데이터)과 검색어·preset 반사형 입력값도 전부 이스케이프했다. 마스터가 직접 작성하는 필드(설문 문항 question_text/option_label, 공지 등)는 의도적 입력으로 간주하고 이스케이프하지 않았다. 새 페이지 작성 패턴: DB/사용자 입력값은 항상 `_esc(str(v))` (속성은 `quote=True`).
 
 ## 3. 잔여 보안 과제 (미해결)
 
