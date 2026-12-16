@@ -28069,6 +28069,8 @@ async def master_stocktake_save(branch_code: str, request: Request, session_toke
 
 @app.get("/master/stocktake-result", response_class=HTMLResponse)
 async def master_stocktake_result_page(session_token: str = Cookie(default=None), year_month: str = ""):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user or (user["role"] != "master" and user.get("branch_type") != "hq"):
         return RedirectResponse(url="/login", status_code=303)
@@ -28132,7 +28134,7 @@ async def master_stocktake_result_page(session_token: str = Cookie(default=None)
             raw_diff_color = "#EF4444" if r["raw_diff"] != 0 else "#22C55E"
             rows_html += f"""
             <tr>
-              <td>{r['item_name']}</td>
+              <td>{_esc(str(r['item_name'] or ''))}</td>
               <td style="text-align:center;">{r['qr_quantity']}</td>
               <td style="text-align:center;">{r['raw_quantity']}</td>
               <td style="text-align:center;">
@@ -28146,10 +28148,10 @@ async def master_stocktake_result_page(session_token: str = Cookie(default=None)
         branch_blocks_html += f"""
         <div class="card" style="margin-bottom:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <b>{b['branch_name']}</b>
+            <b>{_esc(str(b['branch_name'] or ''))}</b>
             <div style="display:flex;gap:6px;align-items:center;">
               {status_badge}
-              <span style="font-size:11px;color:#888;">{recorded_by} · {recorded_at}</span>
+              <span style="font-size:11px;color:#888;">{_esc(str(recorded_by or ''))} · {recorded_at}</span>
             </div>
           </div>
           <table style="width:100%;">
@@ -28157,9 +28159,9 @@ async def master_stocktake_result_page(session_token: str = Cookie(default=None)
             <tbody>{rows_html}</tbody>
           </table>
           <div style="display:flex;gap:6px;margin-top:10px;">
-            <button class="btn" style="font-size:12px;padding:6px 10px;" onclick="saveEditedRecords('{b['branch_code']}')">수정사항 저장</button>
-            {'<button class="btn" style="font-size:12px;padding:6px 10px;background:#F59E0B;" onclick="requestResubmit(\'' + b['branch_code'] + '\', \'' + b['branch_name'] + '\')">재제출 요청</button>' if is_finalized else ''}
-            <button class="btn btn-red" style="font-size:12px;padding:6px 10px;" onclick="deleteStocktakeRecord('{b['branch_code']}', '{b['branch_name']}')">삭제</button>
+            <button class="btn" style="font-size:12px;padding:6px 10px;" onclick="saveEditedRecords('{_esc(str(b['branch_code'] or ''), quote=True)}')">수정사항 저장</button>
+            {'<button class="btn" style="font-size:12px;padding:6px 10px;background:#F59E0B;" onclick="requestResubmit(\'' + _esc(str(b['branch_code'] or ''), quote=True) + '\', \'' + _esc(str(b['branch_name'] or ''), quote=True) + '\')">재제출 요청</button>' if is_finalized else ''}
+            <button class="btn btn-red" style="font-size:12px;padding:6px 10px;" onclick="deleteStocktakeRecord('{_esc(str(b['branch_code'] or ''), quote=True)}', '{_esc(str(b['branch_name'] or ''), quote=True)}')">삭제</button>
           </div>
         </div>
         """
