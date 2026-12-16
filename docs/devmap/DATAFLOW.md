@@ -133,6 +133,10 @@
 - 현금시재(`closing_cash_save`, 32686): 실제 시재 + 수기 행(기타 입금/시재 사용)을 지점×일자 단위 교체 저장. 전일 시재를 다음날 입력하는 흐름(ret_date) 지원. 실제 시재 미입력 시 오차 경고는 표시하지 않음(의도).
 - `/closing/changes`는 이 마감 스냅샷 vs 현재 payment_records의 읽기 전용 재대조(해소/유지/신규 불일치 추적, 2026-12-11 배포·시연 완료).
 
+### 일일 재고조사(daily_stocktake)와 긴급발주 알럿(EOD)
+- 일일 재고조사(`daily_stocktake_page`, 7131~): 날짜/거래처/품류/검색 필터로 **소모품 제외** 품목의 실사 수량 입력·저장. 지점은 자기 지점, 마스터는 지점 선택 후 실사 가능. 결과는 master_stocktake_result_page에서 지점별 QR/RAW 오차와 함께 조회·수정·재제출 요청.
+- 긴급발주 알럿(`_eod_alert_candidates`, lookback 56일): 화요일 발주→목요일 도착 주기에서 **수요일 전 소진 예상** 품목을 고른다. 기준은 안전재고가 아니라 `raw_inventory 현재고 < 일평균판매 × 도착까지일수`. 제외 조건: product_master 미등록/소모품/전체미발주, 판매 0, eod_alert_exclusion 등록, 최근 EOD_ALERT_DEDUP_DAYS 내 발송(eod_alert_log), 미입고 발주(접수/승인) 존재. suggest_qty는 MOQ 반영. 이 계산은 Teams 알림 크론과 `/api/popose/eod-candidates`, po-export kind=eod가 공유한다.
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
