@@ -5482,21 +5482,6 @@ def send_teams_notification(branch_code: str, title: str, message: str, link_url
     conn.close()
     return success, detail
 
-    payload = {
-        "@type": "MessageCard",
-        "@context": "http://schema.org/extensions",
-        "themeColor": color,
-        "title": title,
-        "text": message
-    }
-
-    try:
-        with httpx.Client(timeout=10) as client:
-            resp = client.post(row["webhook_url"], json=payload)
-            return resp.status_code < 300
-    except Exception:
-        return False
-
 # ── RAW 목 데이터 (추후 MSSQL 교체) ─────────────────────
 
 def fetch_raw_inventory(branch_code: str = "") -> List[Dict[str, Any]]:
@@ -30243,7 +30228,6 @@ def _payment_available_branch_names(conn) -> dict:
 def _payment_backfill_snapshots(conn, max_items: int = 500) -> dict:
     """기존 payment_records 이력을 final 스냅샷/현금 이동 원장으로 옮긴다. 반복 실행 가능."""
     from datetime import datetime as _dt, timedelta as _td
-    kst_today = (datetime.now(_tz(_td(hours=9))).date() if False else None)
     # 서버 시간대와 무관하게 KST 날짜를 사용한다.
     today = (datetime.utcnow() + _td(hours=9)).strftime("%Y-%m-%d")
     groups = conn.execute(

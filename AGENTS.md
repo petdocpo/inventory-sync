@@ -7,6 +7,15 @@
 - 이유: Vercel **Function Storage**는 배포마다 함수 번들(현재 ~35MB/배포)이 누적 보관되는 과금 항목이다. 배포가 잦을수록 GB 단위로 쌓이며 오래된 배포는 자동 삭제되지 않는다(2026-11에 209개 배포 누적 사례). 오래된 배포 정리가 필요하면 최신 N개만 남기고 삭제한다.
 - 배포 전 `.vercelignore`에 불필요 대용량 파일이 포함되지 않는지 확인한다(`_verify_out/`, `_sql_out/`, `*.db` 등은 이미 제외됨).
 
+
+## 코드 탐색 (중요 — 세션 시작 시)
+
+- **main.py는 4만줄+다. 전체를 탐색하지 말고 `docs/devmap/` 인덱스를 먼저 사용한다.**
+- `docs/devmap/DATAFLOW.md`: 외부수신/인증/보안 모델 등 운영 지식 (사람 유지)
+- `docs/devmap/OVERVIEW.md`, `routes.md`, `tables.md`, `functions.md`: `python devmap.py build` 자동생성
+- 검색 CLI: `python devmap.py route /scan` / `fn 이름` / `table 이름` / `cron` / `noauth`
+- 코드(라우트/함수)를 고쳤으면 커밋 전 `python devmap.py build`로 인덱스를 갱신한다.
+
 ## 기타
 
 - Python/FastAPI 단일 `main.py`(3만 줄+) + `auth/`, `order_policy.py`, `db.py`. Postgres(Supabase).
