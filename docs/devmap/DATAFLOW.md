@@ -37,7 +37,7 @@
 
 - inventory-sync **Preview** DATABASE_URL에 구 비밀번호 잔존(Production만 갱신됨). Preview 안 쓰면 삭제 권장.
 - scan_view_log/scan_probe_log 보관 7일 → 30일+ 권장 (db_table_catalog.py가 단일 기준).
-- f-string SQL 52곳 — 대부분 내부 상수지만 사용자 입력 interpolating 여부 정밀 감사는 아직.
+- f-string SQL 52곳 — **2026-12-16 전수 감사 완료, 인젝션 위험 없음**. 45곳 DDL(내부 상수 pk/_col/_ddl), 4곳 동적WHERE는 값이 전부 바인드 파라미터(14052/14069/25717/42384), 나머지 헬퍼 생성 상수. 동적WHERE 작성 시 이 패턴(플레이스홀더 누적+params 바인드)을 유지할 것. 근거: _verify_out/_sql_deep.txt
 - 공용기기 자동로그인: 현재 개인/공용 정책 동일. 공용은 세션 단축 등 별도 정책 검토 가능.
 - pyflakes 죽은코드: main.py:5485~ (return 뒤 Teams MessageCard 잔재), main.py:30246 (`if False` 잔재) — 무해하나 정리 권장.
 
