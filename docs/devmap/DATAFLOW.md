@@ -108,6 +108,13 @@
 - `/closing/changes`(32007): 마감 스냅샷(closing_saves)은 절대 수정하지 않고, 마감 이후 유비플러스 정정으로 바뀐 payment_records와 **읽기 전용 비교**만 보여주는 화면. 슬롯 정렬: L → M → 숫자(역순) → 기타. 지점 계정은 자기 지점만, 마스터/hq는 `closing` 메뉴 권한 필요.
 - 결제 마감 화면(closing_page)의 일치 판정: 지점별 결제 건수/금액(pc/pa)과 영수증 입력(rc/ra)의 차이 dc/da가 0이어야 '일치'. 영수증 미입력은 별도 상태.
 
+### 거래명세서 대조(statement-check, 마스터 전용, `_stmt_master_guard` 별도 가드)
+- 흐름: 거래처 명세서 파일(zip/xlsx/pdf) 업로드 → statement_uploads(월/거래처 메타) + statement_rows(품목 행) → 품목 매칭 → purchase_records(발주내역)와 월별 대조(`/master/statement-check/month`).
+- 파싱(main.py:40669~41100): `_stmt_parse_xlsx`/`_stmt_parse_pdf`가 비정형 서식을 정제한다. 핵심 정제기: `_stmt_split_glued_money`(붙은 금액 분리), `_stmt_split_name_nums`(품명+숫자 혼합 분리), `_stmt_parse_leading_date`(행 앞 날짜), `_stmt_branch_from_text`/`_stmt_vendor_from_filename`/`_stmt_vendor_from_text`(지점·거래처 추론), `_stmt_month_candidates`(월 추론).
+- 품목 매칭 우선순위(`_stmt_match_item`): ① 별칭 정확 일치(거래처 한정 우선, 무거래처 별칭은 전체) ② 상품명 정확 일치('[거래처]' 접두사 제거 mname 우선) ③ 포함 관계 유일 일치 ④ 토큰 집합 매칭('한지수목함 네이비 소형' vs '한지수목함_소형(S)_네이비' 같은 순서/표기 차이 흡수). 매칭 근거는 match_note('별칭'/'상품명'/'유사'/...)로 기록.
+- 미매칭 품목은 사용자가 화면에서 품번을 지정하면 별칭으로 학습된다(statement alias — sales_item_alias와는 별개 테이블).
+- 판매 품명 별칭(sales_item_alias, 28514)은 별도 계통: 품번 없는 판매 행에 품번을 부여해 수요 집계에서 유실하지 않기 위한 것. match_keyword 포함 매칭 지원, '키링액자' 임시 묶음은 AGENTS.md 보류 작업 참조.
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
