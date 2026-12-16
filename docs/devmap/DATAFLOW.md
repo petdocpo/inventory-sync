@@ -121,6 +121,11 @@
 - `/api/popose/eod-candidates`: 긴급발주 알림 대상 JSON — `_eod_alert_candidates()` 재사용(Teams 긴급 알림과 같은 로직).
 - `/api/popose/po-export`: 발주서 xlsx. kind=weekly|monthly|all|eod, `sel='bc:ic,bc:ic'`로 긴급 선택 품목 지정, branch_code 지점 필터. 포포즈가 이 파일을 받아 자체 발주 프로세스에 사용.
 
+### Teams 알림 발송(5376~)
+- `send_teams_notification(branch_code, ...)`: branch_code(또는 'master')에 등록된 웹훅으로 Adaptive Card 1.4 발송. 웹훅 미등록 시 조용히 무시. `send_teams_notification_to_url`은 자유 채널용 URL 직접 지정.
+- **모든 발송 시도는 teams_send_log에 기록**(성공/실패+detail, sent_by, device_info). 링크/파일 첨부는 Action.OpenUrl 버튼.
+- 발송 이력/채널/반복 메시지 관리는 `/master/teams-webhook`(지점별 아코디언), 자유 채널·예약 발송은 `/master/custom-channel`(teams_custom_channel/teams_scheduled_message 테이블).
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
