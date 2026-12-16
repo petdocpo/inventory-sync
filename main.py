@@ -24350,6 +24350,8 @@ async def purchase_order_preview_page(session_token: str = Cookie(default=None))
 
 @app.get("/master/raw-upload", response_class=HTMLResponse)
 async def raw_upload_page(session_token: str = Cookie(default=None)):
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -24369,9 +24371,9 @@ async def raw_upload_page(session_token: str = Cookie(default=None)):
         for r in raws:
             rows_html += f"""
             <tr>
-              <td>{r['branch_name']}</td>
-              <td>{r['item_name']}</td>
-              <td>{r['item_code']}</td>
+              <td>{_esc(str(r['branch_name'] or ''))}</td>
+              <td>{_esc(str(r['item_name'] or ''))}</td>
+              <td>{_esc(str(r['item_code'] or ''))}</td>
               <td style="font-weight:bold;">{r['quantity']}</td>
               <td>{r['uploaded_at'][:10] if r['uploaded_at'] else '-'}</td>
             </tr>"""
@@ -37395,6 +37397,8 @@ async def raw_upload_redirect(session_token: str = Cookie(default=None)):
 @app.get("/raw-branch", response_class=HTMLResponse)
 async def raw_branch_page(session_token: str = Cookie(default=None)):
     """유비플러스 재고 — 지점 계정: 본인 지점만 업로드/조회, 마스터: 전체 접근 가능 (마스터 전용 화면과 별개로 지점 시점 확인용)"""
+    from html import escape as _esc
+
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -37418,9 +37422,9 @@ async def raw_branch_page(session_token: str = Cookie(default=None)):
         for r in raws:
             rows_html += f"""
             <tr>
-              <td>{r['branch_name']}</td>
-              <td>{r['item_name']}</td>
-              <td>{r['item_code']}</td>
+              <td>{_esc(str(r['branch_name'] or ''))}</td>
+              <td>{_esc(str(r['item_name'] or ''))}</td>
+              <td>{_esc(str(r['item_code'] or ''))}</td>
               <td style="font-weight:bold;">{r['quantity']}</td>
               <td>{r['uploaded_at'][:10] if r['uploaded_at'] else '-'}</td>
             </tr>"""
