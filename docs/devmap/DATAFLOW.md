@@ -126,6 +126,13 @@
 - **모든 발송 시도는 teams_send_log에 기록**(성공/실패+detail, sent_by, device_info). 링크/파일 첨부는 Action.OpenUrl 버튼.
 - 발송 이력/채널/반복 메시지 관리는 `/master/teams-webhook`(지점별 아코디언), 자유 채널·예약 발송은 `/master/custom-channel`(teams_custom_channel/teams_scheduled_message 테이블).
 
+### 결제 마감(closing) 핵심 흐름
+- 비교 구분(`CLOSING_COMPARE_ROWS`, 29944): 카드사 10개 + 현금(CLOSING_CASH_GROUP) + '카드명 누락'. 결제내역은 카드사별로, 영수증 입력은 영수증 인쇄 구분(`CLOSING_RECEIPT_ROWS`)별로 묶어 `_closing_compare`가 건수/금액을 나란히 놓는다. 고정 구분 외 값은 뒤에 알파순 추가. 지점별 행 순서 커스텀은 closing_row_orders(드래그, 순열 검증 — 구성 변경 불가).
+- 마감 저장(`closing_save`, 33219): **영수증 입력 필수 + 불일치 행 메모 필수 + 지점 계정은 마감 담당자명 필수**. 저장 시점 값이 closing_saves에 고정되고, 이후 영수증/현금시재/메모 수정은 전부 잠금(locked 리다이렉트). 마스터/hq는 closing 메뉴 권한 필요, 지점은 `_closing_resolve_branch`가 자기 지점으로 강제.
+- 결제 지문(`_closing_payment_fingerprint`): 화면에 표시된 결제 행의 정렬+sha256. 15분마다 같은 슬롯이 교체 저장돼도 내용이 같으면 지문 불변 — 마감 후 정정 여부 판별의 기준.
+- 현금시재(`closing_cash_save`, 32686): 실제 시재 + 수기 행(기타 입금/시재 사용)을 지점×일자 단위 교체 저장. 전일 시재를 다음날 입력하는 흐름(ret_date) 지원. 실제 시재 미입력 시 오차 경고는 표시하지 않음(의도).
+- `/closing/changes`는 이 마감 스냅샷 vs 현재 payment_records의 읽기 전용 재대조(해소/유지/신규 불일치 추적, 2026-12-11 배포·시연 완료).
+
 ### 검증 자산 (재사용 가능)
 - `_verify_out/_smoke_authz.py`: 운영DB 읽기전용 GET + mock 쓰기 스모크 17종. 권한/렌더링 변경 후 실행 기준선은 TOTAL 17, FAIL 0.
 - `_verify_out/_xss_sweep2.py`: f-string HTML 미이스케이프 DB필드 정적 스캐너. 새 페이지 추가 후 실행 권장(오탐 있음 — escape 래퍼/숫자 필드는 수동 걸러서 해석).
