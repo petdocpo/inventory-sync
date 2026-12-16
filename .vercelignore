@@ -6,3 +6,4 @@ _sql_out/
 *.sqlite
 *.sqlite3
 inventory.db
+.venv-ocr/

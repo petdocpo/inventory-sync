@@ -790,6 +790,8 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
         ("inventory_orphan_cleanup_log", "run_at", _retention_days("public.inventory_orphan_cleanup_log", 7), True),
         ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), True),
+        ("receipt_ocr_jobs", "created_at", _retention_days("public.receipt_ocr_jobs", 30), False),
+        ("receipt_ocr_results", "created_at", _retention_days("public.receipt_ocr_results", 30), False),
     ]
 
     results = {}
@@ -2469,6 +2471,62 @@ def init_db():
             updated_at TEXT
         )
     """)
+
+    # 영수증 사진 메타 — 기존 운영 DB에는 이미 있지만, 신규/로컬 DB에서도
+    # 업로드와 OCR 큐가 동작하도록 최소 스키마를 보장한다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS receipt_images (
+            {pk},
+            branch_key TEXT NOT NULL,
+            branch_name TEXT,
+            pay_date TEXT NOT NULL,
+            storage_path TEXT,
+            original_name TEXT,
+            content_type TEXT,
+            size_bytes INTEGER,
+            uploaded_by TEXT,
+            uploaded_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_images_date ON receipt_images(branch_key, pay_date)")
+
+    # 영수증 OCR 파일럿 — 인식은 외부 API가 아니라 PC/워커의 로컬 모델이 수행하고,
+    # 서버는 작업 큐와 마스킹된 결과만 저장한다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS receipt_ocr_jobs (
+            {pk},
+            receipt_image_id INTEGER NOT NULL UNIQUE,
+            branch_key TEXT NOT NULL,
+            branch_name TEXT,
+            pay_date TEXT NOT NULL,
+            storage_path TEXT,
+            status TEXT DEFAULT 'pending',
+            attempts INTEGER DEFAULT 0,
+            worker_id TEXT,
+            error TEXT,
+            created_at TEXT,
+            started_at TEXT,
+            finished_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_ocr_jobs_status ON receipt_ocr_jobs(status, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_ocr_jobs_date ON receipt_ocr_jobs(branch_key, pay_date)")
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS receipt_ocr_results (
+            {pk},
+            job_id INTEGER NOT NULL UNIQUE,
+            receipt_image_id INTEGER NOT NULL,
+            branch_key TEXT NOT NULL,
+            pay_date TEXT NOT NULL,
+            engine TEXT,
+            confidence REAL,
+            fields_json TEXT,
+            warnings_json TEXT,
+            lines_json TEXT,
+            created_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_ocr_results_date ON receipt_ocr_results(branch_key, pay_date)")
 
     if USE_POSTGRES:
         try:
@@ -27472,6 +27530,11 @@ async def _fetch_and_process_s3_csv():
                           source=excluded.source,
                           uploaded_at=excluded.uploaded_at
                     """, (branch_code, branch_name, item_name, item_code, raw_quantity, now))
+                existing_map[_raw_key] = {
+                    "branch_code": str(branch_code), "branch_name": branch_name,
+                    "item_name": item_name, "item_code": str(item_code),
+                    "quantity": raw_quantity, "source": "auto_s3",
+                }
                 desired_keys.add(_raw_key)
 
                 # 값이 바뀐 경우에만 UPS 변동 이력 기록 (마감 후 반영 시점 추적용)
@@ -27576,6 +27639,11 @@ async def _fetch_and_process_s3_csv():
                 "raw_delta": raw_delta_stats,
                 "synced_at": now}
     except Exception as e:
+        try:
+            conn.rollback()
+            conn.close()
+        except Exception:
+            pass
         err_msg = str(e)[:500]
         report_cron_failure("sync-raw-inventory", err_msg)
         return {"success": 0, "skipped": 0, "errors": [err_msg]}
@@ -31377,6 +31445,59 @@ def _closing_save_receipt_groups(conn, branch_key: str, branch_name: str, pay_da
     return saved
 
 
+def _closing_receipt_ocr_prefill(conn, branch_key: str, pay_date: str):
+    """로컬 OCR 결과를 비교표 입력 보조값으로 집계한다.
+
+    여러 사진에서 서로 다른 값이 같은 카드사에 잡히면 합산하지 않고 제외한다.
+    잘못 자동 입력되는 것보다 수동 입력이 safer한 파일럿 정책이다.
+    """
+    rows = conn.execute("""
+        SELECT fields_json, warnings_json, confidence
+        FROM receipt_ocr_results WHERE branch_key=? AND pay_date=?
+        ORDER BY id DESC LIMIT 20
+    """, (branch_key, pay_date)).fetchall()
+    merged = {}
+    notes = []
+    if not rows:
+        return {}, []
+    for row in rows:
+        try:
+            fields = json.loads(row["fields_json"] or "{}")
+        except Exception:
+            fields = {}
+        try:
+            warns = json.loads(row["warnings_json"] or "[]")
+        except Exception:
+            warns = []
+        notes.extend([str(w)[:180] for w in warns[:3]])
+        for label, val in (fields or {}).items():
+            if label not in CLOSING_COMPARE_ROWS or not isinstance(val, dict):
+                continue
+            try:
+                cnt = int(val.get("count", 0)); amt = int(val.get("amount", 0))
+            except Exception:
+                continue
+            if cnt == 0 and amt == 0:
+                continue
+            cur = dict(val); cur["count"] = cnt; cur["amount"] = amt
+            if label not in merged:
+                merged[label] = cur
+            else:
+                old = merged[label]
+                if int(old.get("count", 0)) == cnt and int(old.get("amount", 0)) == amt:
+                    old["confidence"] = max(float(old.get("confidence", 0) or 0), float(cur.get("confidence", 0) or 0))
+                else:
+                    merged.pop(label, None)
+                    notes.append(label + " 인식값이 사진마다 달라 자동 입력에서 제외했습니다.")
+    if merged:
+        summary = ", ".join(
+            label + " " + str(int(val.get("count", 0))) + "건/" + format(int(val.get("amount", 0)), ",") + "원"
+            for label, val in merged.items()
+        )
+        notes.insert(0, "인식 후보: " + summary[:500])
+    return merged, notes[:8]
+
+
 def _closing_compare_table_html(rows: list, has_receipt: bool, memo_mode=None, memos=None,
                                 receipt_edit: bool = False, drag_cfg=None) -> str:
     """구분별 표: 결제내역(건수/금액) | 영수증 입력 값(건수/금액) | 차이(결제내역−영수증) | (메모)
@@ -31937,6 +32058,18 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 "SELECT COUNT(*) AS c FROM receipt_images WHERE branch_key=? AND pay_date=?", (view_key, date)
             ).fetchone()
             photo_cnt = int(photo_row["c"] or 0) if photo_row else 0
+            ocr_status_txt = ""
+            try:
+                ocr_rows = conn.execute(
+                    "SELECT status, COUNT(*) AS c FROM receipt_ocr_jobs WHERE branch_key=? AND pay_date=? GROUP BY status",
+                    (view_key, date)
+                ).fetchall()
+                label_map = {"pending": "대기", "processing": "처리중", "done": "완료", "failed": "실패"}
+                bits = [label_map.get(r["status"], r["status"]) + " " + str(int(r["c"] or 0)) for r in ocr_rows]
+                if bits:
+                    ocr_status_txt = " · 로컬 OCR " + "/".join(bits)
+            except Exception:
+                pass
 
             def _lbtn(href, label, color):
                 return ('<a class="btn" href="' + _esc(href) + '" style="text-decoration:none;display:inline-block;background:'
@@ -31985,7 +32118,7 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 parts.append(
                     '<div class="card" style="padding:12px 14px;margin-bottom:10px;">'
                     '<div style="font-size:13px;color:#555;margin-bottom:8px;">📷 영수증 사진 올리기 (여러 장 가능 · 올리기 전에 자동으로 크기를 줄여 보냅니다)'
-                    + ((' · 현재 ' + str(photo_cnt) + '장 업로드됨') if photo_cnt else '') + '</div>'
+                    + ((' · 현재 ' + str(photo_cnt) + '장 업로드됨') if photo_cnt else '') + _esc(ocr_status_txt) + '</div>'
                     + '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">'
                     + '<input type="file" id="closing-photo" accept="image/*" multiple style="width:auto;max-width:100%;">'
                     + '<button type="button" class="btn" id="closing-upload-btn" data-date="' + _esc(date)
@@ -32002,13 +32135,28 @@ async def closing_page(session_token: str = Cookie(default=None), branch: str = 
                 if not pay and rc is None:
                     parts.append('<div class="card">해당 일자의 결제내역이 없습니다.</div>')
                 elif rc is None:
+                    cmp_rows_new = _closing_compare(pg, rg, _closing_row_order(conn, view_key))
+                    ocr_fields, ocr_notes = _closing_receipt_ocr_prefill(conn, view_key, date)
+                    if ocr_fields:
+                        prefilled = []
+                        for lb, pc, pa, rc0, ra0 in cmp_rows_new:
+                            ocr_row = ocr_fields.get(lb)
+                            if ocr_row:
+                                prefilled.append((lb, pc, pa, int(ocr_row.get("count", 0)), int(ocr_row.get("amount", 0))))
+                            else:
+                                prefilled.append((lb, pc, pa, rc0, ra0))
+                        cmp_rows_new = prefilled
+                        ocr_lines = ["로컬 OCR 인식값을 입력칸에 미리 채웠습니다. 저장 전에 반드시 사진과 비교해 수정해 주세요."]
+                        ocr_lines.extend(ocr_notes)
+                        parts.append(_closing_box(ocr_lines, "info"))
+
                     parts.append(
                         '<form method="post" action="/closing/receipt-groups" data-closing-draft="1" '
                         'onsubmit="this.querySelectorAll(\'button[type=submit]\').forEach(function(b){b.disabled=true;b.style.opacity=\'.6\';});">'
                         '<input type="hidden" name="date" value="' + _esc(date) + '">'
                         '<input type="hidden" name="branch" value="' + _esc(branch_param) + '">'
                         '<input type="hidden" name="payment_fp" value="' + _esc(payment_fp) + '">'
-                        '<div class="card">' + _closing_compare_table_html(_closing_compare(pg, rg, _closing_row_order(conn, view_key)), False, None, None, True,
+                        '<div class="card">' + _closing_compare_table_html(cmp_rows_new, False, None, None, True,
                                                {"date": date, "branch": branch_param})
                         + '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;"><button class="btn" type="submit">영수증 저장</button>'
                         + '<span id="closing-draft-status" style="font-size:12px;color:#888;">입력하면 자동 저장됩니다</span></div>'
@@ -33740,6 +33888,207 @@ def _closing_storage_headers(content_type: str = "") -> dict:
     return headers
 
 
+def _receipt_ocr_enqueue(conn, image_id: int, branch_key: str, branch_name: str, pay_date: str, storage_path: str):
+    """영수증 이미지를 로컬 OCR 작업 큐에 넣는다. 이미 있으면 상태를 바꾸지 않는다."""
+    now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("""
+        INSERT INTO receipt_ocr_jobs
+          (receipt_image_id, branch_key, branch_name, pay_date, storage_path, status, attempts, created_at)
+        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)
+        ON CONFLICT(receipt_image_id) DO NOTHING
+    """, (int(image_id), branch_key, branch_name, pay_date, storage_path, now_iso))
+
+
+def _receipt_ocr_backfill(conn, days: int = 3) -> int:
+    """파일럿 도입 전의 최근 사진을 소량만 큐에 보강한다."""
+    from datetime import timedelta
+    days = max(0, min(int(days or 0), 14))
+    if days <= 0:
+        return 0
+    cutoff = (_kst_now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    rows = conn.execute("""
+        SELECT r.id, r.branch_key, r.branch_name, r.pay_date, r.storage_path
+        FROM receipt_images r
+        WHERE COALESCE(r.uploaded_at, '') >= ?
+          AND NOT EXISTS (SELECT 1 FROM receipt_ocr_jobs j WHERE j.receipt_image_id = r.id)
+        ORDER BY r.id DESC LIMIT 200
+    """, (cutoff,)).fetchall()
+    for row in rows:
+        _receipt_ocr_enqueue(conn, row["id"], row["branch_key"], row["branch_name"], row["pay_date"], row["storage_path"])
+    return len(rows)
+
+
+def _receipt_ocr_clean_payload(fields, warnings, lines):
+    """워커 결과를 서버 쪽에서 다시 검증/축약한다. 자동 저장값이 아니라 입력 보조 후보다."""
+    from receipt_ocr_parser import mask_sensitive_text
+    clean_fields = {}
+    if isinstance(fields, dict):
+        for label, row in fields.items():
+            if label not in CLOSING_COMPARE_ROWS or not isinstance(row, dict):
+                continue
+            try:
+                cnt = int(row.get("count", 0))
+                amt = int(row.get("amount", 0))
+                if abs(cnt) > 10000 or abs(amt) > 100000000:
+                    continue
+                clean_fields[label] = {
+                    "count": cnt, "amount": amt,
+                    "approve_cnt": int(row.get("approve_cnt", max(cnt, 0))),
+                    "approve_amt": int(row.get("approve_amt", max(amt, 0))),
+                    "cancel_cnt": int(row.get("cancel_cnt", max(-cnt, 0))),
+                    "cancel_amt": int(row.get("cancel_amt", max(-amt, 0))),
+                    "confidence": float(row.get("confidence", 0) or 0),
+                    "evidence": mask_sensitive_text(row.get("evidence", ""))[:300],
+                }
+            except Exception:
+                continue
+    clean_warnings = [mask_sensitive_text(x)[:240] for x in (warnings or []) if str(x).strip()][:20]
+    clean_lines = [mask_sensitive_text(x)[:240] for x in (lines or []) if str(x).strip()][:120]
+    return clean_fields, clean_warnings, clean_lines
+
+
+@app.post("/api/ocr/receipt/claim")
+async def receipt_ocr_claim(request: Request):
+    """로컬 OCR 워커가 처리할 영수증 작업을 가져간다. 외부 OCR API는 사용하지 않는다."""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    worker_id = str(body.get("worker_id") or "local-ocr")[:80]
+    limit = max(1, min(int(body.get("limit") or 1), 5))
+    backfill_days = int(body.get("backfill_days") or 0)
+    now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        backfilled = _receipt_ocr_backfill(conn, backfill_days) if backfill_days else 0
+        # 워커가 다운되면 processing에서 멈출 수 있으므로 15분 경과 작업은 재큐잉한다.
+        from datetime import timedelta
+        stuck_cutoff = (_kst_now() - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute("""
+            UPDATE receipt_ocr_jobs
+            SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
+                error=CASE WHEN attempts>=3 THEN 'worker timeout' ELSE error END
+            WHERE status='processing' AND COALESCE(started_at, '') < ?
+        """, (stuck_cutoff,))
+        rows = conn.execute(
+            "SELECT * FROM receipt_ocr_jobs WHERE status='pending' AND attempts<3 ORDER BY id LIMIT ?", (limit * 3,)
+        ).fetchall()
+        jobs = []
+        for row in rows:
+            if len(jobs) >= limit:
+                break
+            cur = conn.execute(
+                "UPDATE receipt_ocr_jobs SET status='processing', attempts=attempts+1, worker_id=?, started_at=?, error=NULL "
+                "WHERE id=? AND status='pending'",
+                (worker_id, now_iso, row["id"])
+            )
+            if getattr(cur, "rowcount", 1) != 0:
+                row = dict(row)
+                row["status"] = "processing"
+                row["worker_id"] = worker_id
+                jobs.append(row)
+        conn.commit()
+        return {"ok": True, "jobs": jobs, "backfilled": backfilled}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return JSONResponse(status_code=500, content={"ok": False, "detail": str(e)[:300]})
+    finally:
+        conn.close()
+
+
+@app.get("/api/ocr/receipt/image")
+async def receipt_ocr_image(request: Request, job_id: int = 0):
+    """로컬 OCR 워커용 비공개 영수증 이미지 프록시."""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    conn = get_conn()
+    try:
+        row = conn.execute("""
+            SELECT j.id, r.storage_path, r.content_type
+            FROM receipt_ocr_jobs j JOIN receipt_images r ON r.id=j.receipt_image_id
+            WHERE j.id=?
+        """, (job_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse(status_code=404, content={"detail": "job not found"})
+    url = CLOSING_SUPABASE_URL + "/storage/v1/object/authenticated/" + CLOSING_IMG_BUCKET + "/" + row["storage_path"]
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(url, headers=_closing_storage_headers())
+    if resp.status_code != 200:
+        return JSONResponse(status_code=404, content={"detail": "image not found"})
+    return Response(content=resp.content, media_type=row["content_type"] or "image/jpeg",
+                    headers={"Cache-Control": "private, max-age=300"})
+
+
+@app.post("/api/ocr/receipt/result")
+async def receipt_ocr_result(request: Request):
+    """로컬 OCR 워커의 인식 결과를 저장한다. 결과는 입력 보조 후보이며 자동 확정하지 않는다."""
+    if not _cron_authorized(request):
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "detail": "json body required"})
+    try:
+        job_id = int(body.get("job_id") or 0)
+    except Exception:
+        job_id = 0
+    if job_id <= 0:
+        return JSONResponse(status_code=400, content={"ok": False, "detail": "job_id required"})
+    now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    try:
+        job = conn.execute("SELECT * FROM receipt_ocr_jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            return JSONResponse(status_code=404, content={"ok": False, "detail": "job not found"})
+        success = bool(body.get("ok"))
+        error = str(body.get("error") or "")[:500]
+        if success:
+            fields, warnings, lines = _receipt_ocr_clean_payload(
+                body.get("fields") or {}, body.get("warnings") or [], body.get("lines") or [])
+            engine = str(body.get("engine") or "local")[:120]
+            try:
+                confidence = float(body.get("confidence") or 0)
+            except Exception:
+                confidence = 0.0
+            conn.execute("""
+                INSERT INTO receipt_ocr_results
+                  (job_id, receipt_image_id, branch_key, pay_date, engine, confidence, fields_json, warnings_json, lines_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                  engine=excluded.engine, confidence=excluded.confidence, fields_json=excluded.fields_json,
+                  warnings_json=excluded.warnings_json, lines_json=excluded.lines_json, created_at=excluded.created_at
+            """, (job_id, job["receipt_image_id"], job["branch_key"], job["pay_date"], engine, confidence,
+                  json.dumps(fields, ensure_ascii=False), json.dumps(warnings, ensure_ascii=False),
+                  json.dumps(lines, ensure_ascii=False), now_iso))
+            conn.execute(
+                "UPDATE receipt_ocr_jobs SET status='done', finished_at=?, error=NULL WHERE id=?",
+                (now_iso, job_id)
+            )
+        else:
+            retry = int(job["attempts"] or 0) < 3
+            conn.execute(
+                "UPDATE receipt_ocr_jobs SET status=?, finished_at=?, error=? WHERE id=?",
+                ("pending" if retry else "failed", now_iso, error or "ocr failed", job_id)
+            )
+        conn.commit()
+        return {"ok": True}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return JSONResponse(status_code=500, content={"ok": False, "detail": str(e)[:300]})
+    finally:
+        conn.close()
+
+
 @app.post("/closing/upload")
 async def closing_upload(request: Request, session_token: str = Cookie(default=None)):
     """영수증 사진 1장 업로드(브라우저에서 줄여서 보낸 파일). 마감 저장 전에만 가능."""
@@ -33799,6 +34148,9 @@ async def closing_upload(request: Request, session_token: str = Cookie(default=N
             (key, name, pay_date, path, (getattr(file, "filename", "") or "")[:120], ctype, len(raw),
              user["login_id"], now_iso)
         )
+        img_row = conn.execute("SELECT id FROM receipt_images WHERE storage_path=?", (path,)).fetchone()
+        if img_row:
+            _receipt_ocr_enqueue(conn, img_row["id"], key, name, pay_date, path)
         conn.commit()
     finally:
         conn.close()

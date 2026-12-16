@@ -60,3 +60,10 @@
 - 고객 QR `/scan` 흐름은 로그인/기기 인증 대상이 아니며 계속 무로그인으로 동작한다.
 
 **잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log/probe_log 보관은 30일 적용 완료(db_table_catalog.py 기준). QR_REQUIRE_SIGNATURE=1은 인쇄 QR 교체 후 설정.
+
+## raw_inventory 차분 갱신 / 영수증 로컬 OCR 파일럿 (2026-12-17)
+
+- `raw_inventory.uploaded_at`은 이제 **해당 행의 내용이 마지막으로 바뀐 시각**이다. 파일/동기화 수신 성공 시각은 `raw_inventory_sync_state.last_synced_at`을 본다. 자동 S3 동기화는 바뀐 행만 UPSERT하고 파일에서 사라진 행만 삭제한다. 신선도/크론 상태 조회는 sync_state 우선, 수동 업로드 분은 raw_inventory의 uploaded_at을 함께 본다.
+- 영수증 OCR 파일럿은 **외부 OCR API를 사용하지 않는다**. 서버는 `receipt_ocr_jobs`/`receipt_ocr_results` 큐와 결과 저장만 하고, 인식은 PC/워커의 `ocr_agent.py`가 RapidOCR PP-OCRv4 Korean ONNX(CPU)로 수행한다. OCR 결과는 자동 저장하지 않고 `/closing`의 영수증 미입력 화면 입력칸에만 미리 채운다. 사람이 사진과 비교·수정 후 저장해야 한다.
+- OCR 워커 실행은 `run_ocr_agent.bat`를 사용한다. `.env`에 `INVENTORY_SYNC_URL`(배포 도메인)과 `CRON_SECRET`이 필요하다. 의존성은 루트 `requirements.txt`가 아니라 `requirements-ocr.txt`에 분리돼 있으며 `.venv-ocr/`은 git/Vercel에서 제외한다. 첫 실행은 ONNX 모델 다운로드가 있다.
+- OCR 원문 라인은 카드번호/전화번호 패턴을 마스킹해 저장하며 jobs/results는 30일 보관 후 cleanup-old-data 대상이다. 여러 사진의 같은 구분값이 서로 다르면 자동 합산하지 않고 자동 입력에서 제외한다.

@@ -1,0 +1,5 @@
+# 로컬 영수증 OCR 워커 전용 — 메인 Vercel 서버리스 requirements.txt에는 넣지 않는다.
+# 모델 추론은 외부 API가 아니라 PC/워커 CPU에서 실행된다.
+rapidocr==3.10.0
+onnxruntime==1.23.2
+httpx==0.28.1
