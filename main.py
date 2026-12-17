@@ -465,7 +465,7 @@ MENU_DEFINITIONS = {
     "db-admin": "DB 관리",
     "stocktake": "지점 월 재고실사(운영팀장)",
     "stocktake-result": "재고실사(결과)",
-    "daily-stocktake": "지점 재고 실사 결과",
+    "daily-stocktake": "지점 재고실사 결과",
     "notice-manage": "공지사항 관리",
     "qna-manage": "Q&A 게시판 관리",
     "closing": "매출 마감",
@@ -4146,7 +4146,7 @@ _GUIDE_PAGES = [
         "지점은 자기 지점 데이터만, 마스터는 전체 지점을 조회합니다. 미제출·불일치 시 매일 10시 자동 안내가 발송됩니다.",
         "📕 상단 '가이드 보기'에서 운영기획팀 배포 매뉴얼(불일치 사유 예시 포함)을 확인할 수 있습니다.",
     ]),
-    ("/daily-stocktake", "일일 재고 실사", [
+    ("/daily-stocktake", "일일 재고실사", [
         "매일 정해진 품목의 실사 수량을 기록하는 화면입니다.",
         "이전 실사 기록과 비교해 차이가 크면 표시됩니다.",
     ]),
@@ -4254,10 +4254,12 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         "h2 { font-size: 17px !important; }"
         "h3 { font-size: 15px !important; }"
         "input, select, textarea { font-size: 10px !important; }"
-        ".topbar { padding: 6px 10px; flex-wrap: wrap; row-gap: 6px; }"
-        ".topbar > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; }"
-        ".topbar > div { flex:1 1 100%; display:flex; flex-wrap:wrap; align-items:center;"
-        " justify-content:flex-end; gap:2px 6px; }"
+        ".topbar { padding: 6px 10px; flex-wrap: nowrap; row-gap: 6px; }"
+        ".topbar > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; font-size:13px; }"
+        ".topbar .tb-ver { display:none; }"
+        ".topbar .tb-badge { padding:1px 6px !important; font-size:10px !important; margin-left:4px !important; }"
+        ".topbar > div { flex:0 0 auto; display:flex; flex-wrap:nowrap; align-items:center;"
+        " justify-content:flex-end; gap:2px 3px; min-width:0; }"
         ".topbar form { display:flex; align-items:center; gap:4px; }"
         ".topbar button, .topbar a { padding: 4px 6px !important; font-size: 11px !important; flex-shrink:0; margin-right:0 !important; }"
         ".bottomnav { padding: 4px 4px; }"
@@ -4268,7 +4270,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         "}"
     )
     branch_name = user["branch_code"] if user and user["role"] == "branch" else ("마스터" if user else "")
-    role_badge = f'<span style="background:#4FC3F7;color:white;padding:2px 10px;border-radius:12px;font-size:12px;margin-left:8px;">{branch_name}</span>' if user else ""
+    role_badge = f'<span class="tb-badge" style="background:#4FC3F7;color:white;padding:2px 10px;border-radius:12px;font-size:12px;margin-left:8px;">{branch_name}</span>' if user else ""
 
     # 구매관리(smallbiz-app) 버튼 — SMALLBIZ_APP_URL 설정 + 마스터 권한 필요.
     # Vercel 등 배포 환경에서는 localhost/127.0.0.1 주소를 숨긴다(지점 PC에서 깨진 링크 방지).
@@ -4281,15 +4283,6 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             f'<a href="{_sbz_url}" target="_blank" rel="noopener" '
             'style="background:#2E7D32;color:white;padding:5px 12px;border-radius:8px;'
             'font-size:12px;cursor:pointer;margin-right:8px;text-decoration:none;white-space:nowrap;">🛒 구매관리</a>')
-
-    # 임시 — 로컬 smallbiz 서버 바로가기 (개발/테스트용, SMALLBIZ_LOCAL_URL로 주소 변경 가능)
-    sbz_tmp_btn = ""
-    if user and user["role"] == "master":
-        _sbz_tmp_url = os.getenv("SMALLBIZ_LOCAL_URL", "http://10.1.10.85:8003").strip()
-        sbz_tmp_btn = (
-            f'<a href="{_sbz_tmp_url}" target="_blank" rel="noopener" '
-            'style="background:#F59E0B;color:white;padding:5px 12px;border-radius:8px;'
-            'font-size:12px;cursor:pointer;margin-right:8px;text-decoration:none;white-space:nowrap;">🧪 임시</a>')
 
     # 지점 화면 보기(view-as) 배너 — 읽기 전용임을 표시하고 종료 링크 제공
     view_banner_html = ""
@@ -4308,8 +4301,8 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     import html as _html
     guide_link = (
         '<a href="/guide" style="background:rgba(255,255,255,.15);color:white;'
-        'padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;'
-        'margin-right:8px;white-space:nowrap;display:inline-block;">📖 사용자 가이드</a>')
+        'padding:5px 8px;border-radius:8px;font-size:12px;text-decoration:none;'
+        'margin-right:8px;white-space:nowrap;display:inline-block;">📖 가이드</a>')
     inquiry_link = (
         '<a href="/inquiry" style="background:rgba(255,255,255,.15);color:white;'
         'padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;'
@@ -4432,6 +4425,36 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         'style="background:rgba(255,255,255,.15);color:white;border:none;padding:5px 8px;'
         'border-radius:8px;font-size:12px;cursor:pointer;margin-right:8px;">⬇ 설치</button>'
     )
+    # 헤더 설정 드롭다운 — 지점으로 보기/칼럼/폰트/화면 전환 등 보조 기능을 ⚙️ 하나로 묶어
+    # 상단바가 2행으로 넘치지 않게 한다. 패널은 남색 배경이라 기존 버튼 스타일(흰 글자)이 그대로 어울린다.
+    _hdr_rows = []
+    if view_as_top_html:
+        _hdr_rows.append('<div class="hdr-row">' + view_as_top_html + '</div>')
+    if col_settings_btn:
+        _hdr_rows.append('<div class="hdr-row">' + col_settings_btn + '</div>')
+    if col_save_btn:
+        _hdr_rows.append('<div class="hdr-row">' + col_save_btn + '</div>')
+    _hdr_rows.append('<div class="hdr-row">' + ui_mode_btn + orient_btn + pwa_install_btn + '</div>')
+    if smallbiz_btn:
+        _hdr_rows.append('<div class="hdr-row">' + smallbiz_btn + '</div>')
+    hdr_settings_dd = (
+        '<style>'
+        '#hdrSettingsDD button,#hdrSettingsDD a,#hdrSettingsDD form{margin-right:0 !important;}'
+        '#hdrSettingsDD .hdr-row{padding:8px 10px;border-bottom:1px solid rgba(255,255,255,.12);'
+        'display:flex;align-items:center;gap:6px;flex-wrap:wrap;}'
+        '#hdrSettingsDD .hdr-row:last-child{border-bottom:none;}'
+        '#hdrSettingsDD select{max-width:120px;}'
+        '</style>'
+        '<div id="hdrSettingsDD" style="display:none;position:fixed;top:46px;right:8px;'
+        'background:#1E2761;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,0.35);'
+        'min-width:200px;max-width:92vw;z-index:260;padding:2px 0;">'
+        + "".join(_hdr_rows) + '</div>'
+    )
+    hdr_settings_btn = (
+        '<button type="button" onclick="toggleHdrSettings(event)" title="화면·칼럼 설정" '
+        'style="background:rgba(255,255,255,.15);color:white;border:none;'
+        'padding:5px 10px;border-radius:8px;font-size:13px;cursor:pointer;margin-right:8px;">⚙️</button>'
+    )
     col_settings_html = ""
     if col_settings_enabled:
         col_defaults_json = "{}"
@@ -4465,7 +4488,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         ("stock-group", None, "📦", "재고&발주", [
             ("재고현황", "/inventory"),
             ("발주내역", "/purchase-history"),
-            ("재고 실사", daily_stocktake_href),
+            ("재고실사", daily_stocktake_href),
         ]),
         ("qr", "/qr", "📷", "QR생성", None),
         ("adjust", "/adjust", "✏️", "수기조정", None),
@@ -4642,14 +4665,14 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     </head>
     <body>
       <div class="topbar">
-        <span style="font-weight:bold;">📦 재고 관리 시스템 <span style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
+        <span style="font-weight:bold;">📦 재고 관리 시스템 <span class="tb-ver" style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
         <div style="display:flex;align-items:center;">
-          {inquiry_link}{guide_link}{ui_mode_btn}{orient_btn}{col_settings_btn}{view_as_top_html}{col_save_btn}{pwa_install_btn}
-          {smallbiz_btn}{sbz_tmp_btn}
+          {inquiry_link}{guide_link}{hdr_settings_btn}
           <a href="/my-security" style="color:#aaa;font-size:13px;text-decoration:none;margin-right:10px;">🔐 기기</a>
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
       </div>
+      {hdr_settings_dd}
       {view_banner_html}{guide_banner_html}
       <div class="content">{content}</div>
       {desc_edit_html}{guide_panel_html}
@@ -4674,6 +4697,16 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
       {submenu_popups_html}
       <nav class="bottomnav">{menu_html}</nav>
       <script>
+        function toggleHdrSettings(e) {{
+          if (e) {{ e.stopPropagation(); }}
+          var dd = document.getElementById('hdrSettingsDD');
+          if (!dd) return;
+          dd.style.display = (dd.style.display === 'none' || !dd.style.display) ? 'block' : 'none';
+        }}
+        document.addEventListener('click', function(e) {{
+          var dd = document.getElementById('hdrSettingsDD');
+          if (dd && dd.style.display === 'block' && !dd.contains(e.target)) {{ dd.style.display = 'none'; }}
+        }});
         function toggleUiMode() {{
           var pc = !document.documentElement.classList.contains('pc-mode');
           document.documentElement.classList.toggle('pc-mode', pc);
@@ -5004,34 +5037,6 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             handle.addEventListener('touchcancel', endDragTouch);
           }});
         }});
-      }})();
-      (function() {{
-        var PAGE_KEY = 'filter_branch_' + window.location.pathname;
-        var selects = document.querySelectorAll('select[name="filter_branch"]');
-        if (selects.length === 0) return;
-        var saved = localStorage.getItem(PAGE_KEY);
-        var urlParams = new URLSearchParams(window.location.search);
-        var urlHasFilter = urlParams.has('filter_branch');
-        selects.forEach(function(sel) {{
-          if (!urlHasFilter && saved) {{
-            var optionExists = Array.from(sel.options).some(function(o) {{ return o.value === saved; }});
-            if (optionExists && sel.value !== saved) {{
-              sel.value = saved;
-              var form = sel.closest('form');
-              if (form) {{
-                form.submit();
-                return;
-              }}
-            }}
-          }}
-          sel.addEventListener('change', function() {{
-            localStorage.setItem(PAGE_KEY, sel.value);
-          }});
-        }});
-        if (urlHasFilter) {{
-          var urlVal = urlParams.get('filter_branch') || '';
-          localStorage.setItem(PAGE_KEY, urlVal);
-        }}
       }})();
       </script>
       {col_settings_html}
@@ -7075,7 +7080,7 @@ async def stock_closing_save(request: Request, session_token: str = Cookie(defau
     return JSONResponse({"ok": True, "mode": mode, "message": msg})
 
 
-# ── 지점 재고 실사 (daily stocktake — 소모품 제외 전 품목, 거래처/품류 필터) ──
+# ── 지점 재고실사 (daily stocktake — 소모품 제외 전 품목, 거래처/품류 필터) ──
 
 # 거래처명 정규화 매핑 — 비어 있으면 원본 그대로 사용. "펫네스트"(상품명 접두사)와
 # "펫네스트(디자인주권)"(구매내역 vendor)를 후자로 통일.
@@ -7212,7 +7217,7 @@ def _daily_stocktake_items(branch_code: str):
 
 
 def _dst_closer_box(save, can_write: bool) -> str:
-    """재고 실사 화면 맨 위의 '실사 담당자' 입력칸"""
+    """재고실사 화면 맨 위의 '실사 담당자' 입력칸"""
     import html as _html
     name = ""
     if save:
@@ -7247,7 +7252,7 @@ async def daily_stocktake_page(
     sort: str = "",
     diff_only: str = "",
 ):
-    """재고 실사 — 날짜/거래처/품류 선택 후 소모품 제외 품목 실사 수량 입력·저장. 마스터는 지점 선택 후 실사 가능."""
+    """재고실사 — 날짜/거래처/품류 선택 후 소모품 제외 품목 실사 수량 입력·저장. 마스터는 지점 선택 후 실사 가능."""
     import html as _html
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
 
@@ -7287,7 +7292,7 @@ async def daily_stocktake_page(
             )
         picker = (
             '<div class="card" style="max-width:420px;margin:40px auto;text-align:center;">'
-            '<h2 style="margin-bottom:12px;">🧮 재고 실사</h2>'
+            '<h2 style="margin-bottom:12px;">🧮 재고실사</h2>'
             '<p style="color:#888;font-size:13px;margin-bottom:16px;">실사할 지점을 선택하세요.</p>'
             '<form method="get" action="/daily-stocktake">'
             f'<select name="filter_branch" style="margin-bottom:12px;">{branch_options}</select>'
@@ -8579,7 +8584,7 @@ async def daily_stocktake_page(
 
 
     content = (
-        '<h2 style="margin:0 0 8px 0;">🧮 재고 실사</h2>'
+        '<h2 style="margin:0 0 8px 0;">🧮 재고실사</h2>'
         + _dst_closer_box(save, page_can_write)
         + f'<p style="color:#888;font-size:13px;margin-bottom:4px;">{sel_date_str} 기준 · 소모품 제외 품목'
         + (f' · 제외된 품목 {excluded_count}건' if excluded_count else '')
@@ -8672,13 +8677,13 @@ async def daily_stocktake_page(
 
 @app.get("/daily-stocktake/guide", response_class=HTMLResponse)
 async def daily_stocktake_guide(session_token: str = Cookie(default=None)):
-    """재고 실사 온보딩 — 처음 사용하는 지점 직원/관리자용 사용법 안내"""
+    """재고실사 온보딩 — 처음 사용하는 지점 직원/관리자용 사용법 안내"""
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
     content = """
-    <h2 style="margin:0 0 8px 0;">📖 재고 실사 사용법</h2>
+    <h2 style="margin:0 0 8px 0;">📖 재고실사 사용법</h2>
     <p style="color:#888;font-size:13px;margin-bottom:16px;">
       매일 지점의 실제 재고를 세어 시스템 수량과 비교·기록하는 화면입니다.
       처음이면 아래 순서대로 한 번만 따라 해보세요.</p>
@@ -8754,7 +8759,7 @@ async def daily_stocktake_guide(session_token: str = Cookie(default=None)):
 
 @app.get("/daily-stocktake/test", response_class=HTMLResponse)
 async def daily_stocktake_test(session_token: str = Cookie(default=None)):
-    """재고 실사 연습 페이지 — 가짜 데이터로 입력→오차계산→저장/마감 흐름을 실제 저장 없이 체험"""
+    """재고실사 연습 페이지 — 가짜 데이터로 입력→오차계산→저장/마감 흐름을 실제 저장 없이 체험"""
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
@@ -8869,7 +8874,7 @@ async def daily_stocktake_test(session_token: str = Cookie(default=None)):
     """
 
     content = (
-        '<h2 style="margin:0 0 8px 0;">🧪 재고 실사 연습 <span style="font-size:12px;color:#5B21B6;background:#F5F3FF;'
+        '<h2 style="margin:0 0 8px 0;">🧪 재고실사 연습 <span style="font-size:12px;color:#5B21B6;background:#F5F3FF;'
         'border:1px solid #DDD6FE;padding:2px 8px;border-radius:8px;vertical-align:middle;">테스트 모드 — 저장되지 않습니다</span></h2>'
         '<div class="card" style="font-size:12px;margin-bottom:12px;color:#5B21B6;background:#F5F3FF;'
         'border:1px solid #DDD6FE;">'
@@ -9131,7 +9136,7 @@ def _dst_validate_common(request_body: dict, user: dict):
 
 @app.post("/daily-stocktake/save")
 async def daily_stocktake_save(request: Request, session_token: str = Cookie(default=None)):
-    """재고 실사 저장 — 서버에서 품목·재고값 재계산, 실사 수량만 받음. 품목별 upsert라 필터 상태 저장도 안전. 마감된 실사는 거부."""
+    """재고실사 저장 — 서버에서 품목·재고값 재계산, 실사 수량만 받음. 품목별 upsert라 필터 상태 저장도 안전. 마감된 실사는 거부."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     from fastapi import HTTPException
     from fastapi.responses import JSONResponse
@@ -9180,7 +9185,7 @@ async def daily_stocktake_save(request: Request, session_token: str = Cookie(def
 
 @app.post("/daily-stocktake/close")
 async def daily_stocktake_close(request: Request, session_token: str = Cookie(default=None)):
-    """재고 실사 마감 — 제출값 저장 후 미입력 품목이 있으면 확인 요청, confirm_zero 시 0 입력 후 마감.
+    """재고실사 마감 — 제출값 저장 후 미입력 품목이 있으면 확인 요청, confirm_zero 시 0 입력 후 마감.
     전체 대상 품목(_daily_stocktake_items) 기준, 단일 트랜잭션."""
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     from fastapi import HTTPException
@@ -9630,7 +9635,7 @@ async def master_daily_stocktake_page(
     filter_branch: str = "",
     date: str = "",
 ):
-    """마스터 > 지점 재고 실사 결과 목록"""
+    """마스터 > 지점 재고실사 결과 목록"""
     import html as _html
     from datetime import datetime as _dt
 
@@ -9744,8 +9749,8 @@ async def master_daily_stocktake_page(
             )
 
     content = (
-        '<h2 style="margin:0 0 8px 0;">🧮 재고 실사 결과</h2>'
-        '<p style="color:#888;font-size:13px;margin-bottom:16px;">지점별 일일 재고 실사 기록 (소모품 제외)</p>'
+        '<h2 style="margin:0 0 8px 0;">🧮 재고실사 결과</h2>'
+        '<p style="color:#888;font-size:13px;margin-bottom:16px;">지점별 일일 재고실사 기록 (소모품 제외)</p>'
         + filter_html
         + '<div class="card" style="margin-bottom:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">'
         '<button type="button" class="btn" style="background:#166534;" onclick="dstExportSelected()">'
@@ -9812,7 +9817,7 @@ async def master_daily_stocktake_export(
     date: str = "",
     save_ids: str = "",
 ):
-    """재고 실사 결과 엑셀 다운로드 — 저장된 라인 전체 (지점/날짜/선택 save_id 필터 적용)."""
+    """재고실사 결과 엑셀 다운로드 — 저장된 라인 전체 (지점/날짜/선택 save_id 필터 적용)."""
     import io
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
@@ -20235,7 +20240,7 @@ async def master_teams_webhook_page(session_token: str = Cookie(default=None)):
         }});
         const result = await res.json();
         if (res.ok) {{
-          alert('테스트 발송 완료! ' + result.year_month + ' 재고 실사 안내를 ' + result.channel + ' 채널로 발송했습니다.\\nTeams를 확인하세요.');
+          alert('테스트 발송 완료! ' + result.year_month + ' 재고실사 안내를 ' + result.channel + ' 채널로 발송했습니다.\\nTeams를 확인하세요.');
         }} else {{
           alert('오류: ' + (result.detail || '발송 실패'));
         }}
@@ -21846,7 +21851,7 @@ async def master_page(session_token: str = Cookie(default=None)):
       <a href="/master/daily-stocktake" style="text-decoration:none;">
         <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
           <div style="font-size:32px;">🧮</div>
-          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">재고 실사(지점)</div>
+          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">재고실사(지점)</div>
           <div style="color:#888;font-size:12px;margin-top:4px;">지점별 일일 실사 결과/입력</div>
         </div>
       </a>
@@ -27771,7 +27776,7 @@ def _stocktake_send_announce(year_month: str, test: bool = False, target: str = 
     server_url = os.environ.get("PUBLIC_SERVER_URL", "https://inventory-sync-teal.vercel.app")
     link = f"{server_url}/master/stocktake"
     prefix = "[테스트] " if test else ""
-    title = f"{prefix}📦 재고 실사 알림"
+    title = f"{prefix}📦 재고실사 알림"
     message = f"{ym_label} 지점 재고실사 진행 부탁드립니다.\n{link}"
     return send_teams_notification(
         channel,
