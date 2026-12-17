@@ -91,4 +91,4 @@
 ## 후속 작업 (2026-12-17 사용자 인계 — 다음 세션에서 진행)
 
 1. ~~**rollup_dirty_month 2026-12 미처리 확인**~~ — 완료(위 섹션 참조).
-2. **smallbiz 판매 목록 고객 표시 해시화**(smallbiz-app 프로젝트 작업): inventory-sync 개인정보 보호로 sales_records.customer_name 평문이 비어 있으므로, smallbiz의 판매 목록 grouping/고객 검색/화면 표시를 customer_name_hash 기반 익명 고객 표시로 정리. 예산 장례 건수 집계는 이미 해시 사용으로 바로잡힘.
+2. ~~**smallbiz 판매 목록 고객 표시 해시화**~~ — 완료(2026-12-17, smallbiz-app `bfbe3fd`, 운영 배포 `dpl_9ZtVt2Kx1waTAg2K2EfEDVENHwCs` READY). smallbiz는 거래 그룹핑/판매번호/건수 집계를 customer_name_hash로 하고, 화면·CSV에는 해시 앞 8자리 익명 라벨(`고객#XXXXXXXX`)을 표시한다. 고객 검색은 라벨/해시 prefix만 가능(평문 검색은 일치 없음 처리). 카드 결제내역도 같은 라벨이라 교차 대조 가능. smallbiz CHANGELOG 2026-12-17 항목 참조.
