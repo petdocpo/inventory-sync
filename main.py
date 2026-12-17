@@ -4461,11 +4461,11 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             ("재고 마감", "/stock-closing/status" if is_master else "/stock-closing"),
             ("매출 마감", "/closing"),
             *([("현금 장부", "/closing/cash-book")] if is_master else []),
-            ("재고 실사", daily_stocktake_href),
         ]),
         ("stock-group", None, "📦", "재고&발주", [
             ("재고현황", "/inventory"),
             ("발주내역", "/purchase-history"),
+            ("재고 실사", daily_stocktake_href),
         ]),
         ("qr", "/qr", "📷", "QR생성", None),
         ("adjust", "/adjust", "✏️", "수기조정", None),
@@ -8379,7 +8379,7 @@ async def daily_stocktake_page(
         }
         if (!chosen) {
           dstVoiceStatus('상품을 찾지 못했습니다. 상품명을 또박또박 말해주세요.', '#B45309');
-          alert('음성은 인식했지만 일치하는 상품을 찾지 못했습니다.\n\n인식 예시: 키링 양면 액자 5개');
+          alert('음성은 인식했지만 일치하는 상품을 찾지 못했습니다.\\n\\n인식 예시: 키링 양면 액자 5개');
           return;
         }
         var top = chosen.matches[0];
