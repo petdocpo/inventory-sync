@@ -80,3 +80,8 @@
 - 영수증 이미지는 sha256 `content_hash`를 저장하고 같은 지점/날짜의 완전히 동일한 이미지는 OCR을 다시 돌리지 않는다. 업로드는 25MP 초과 이미지를 거부한다. `receipt_ocr_corrections`에는 OCR 미리채움 값과 사람 확정값이 다를 때만 숫자 차이를 기록한다(원문/카드번호 없음, 보관 1년).
 - `ocr_agent.py`는 기본 v4를 유지하면서 `OCR_REC_VERSION=v5`로 PP-OCRv5 Korean ONNX를 시험할 수 있다. 로컬 합성 이미지 1장 기준 v4/v5 모두 카드 3행은 인식하고 현금 행은 오인식해 합계 warning이 발생했으므로 실제 영수증 비교 전까지 기본값을 바꾸지 않는다.
 - 로컬 SQLite 테스트는 `DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q` 형태로 실행해야 한다. 이렇게 하면 외부 DB 없이 빠르게 전체 테스트가 가능하다.
+
+## 후속 작업 (2026-12-17 사용자 인계 — 다음 세션에서 진행)
+
+1. **rollup_dirty_month 2026-12 미처리 확인**: rollup 크론(cleanup/rollup 경로)이 dirty month를 정상 재처리하는지 inventory-sync 쪽에서 점검. smallbiz는 미처리 시 원본 fallback으로 계산하도록 이미 조치됨. 운영 DB에서 rollup_dirty_month 잔여 건 확인 후 크론 로직 검토.
+2. **smallbiz 판매 목록 고객 표시 해시화**(smallbiz-app 프로젝트 작업): inventory-sync 개인정보 보호로 sales_records.customer_name 평문이 비어 있으므로, smallbiz의 판매 목록 grouping/고객 검색/화면 표시를 customer_name_hash 기반 익명 고객 표시로 정리. 예산 장례 건수 집계는 이미 해시 사용으로 바로잡힘.
