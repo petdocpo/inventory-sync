@@ -73,3 +73,10 @@
 - `55da319`, `99c5129`, `eb29adf`를 origin/main에 push했고 Vercel production 배포는 Ready로 확인했다. 현재 production alias 중 `inventory-sync-teal.vercel.app`의 `/api/ocr/receipt/claim`이 앱의 401 JSON을 반환해 OCR endpoint 배포를 확인했다.
 - 1차 기능/보안 점검과 1차 효율화는 완료했지만 “추가 작업 없음” 상태는 아니다. 남은 우선 후보는 QR 서명 강제 전환, 보안 헤더, 공개 `/scan` rate limit, 파일 업로드 리소스 제한, 대형 화면 페이지네이션/lazy loading, pyflakes/중복 FastAPI 객체 정리다.
 - 조사 결과 OCR 다음 유력 후보는 PP-OCRv4 Korean → PP-OCRv5 Korean mobile 전환, KORIE 한국 영수증 데이터셋 기반 평가, 영수증 튜닝 모델(`tls8012/paddleocr_tuned`) 검토다. 개발 전 실제 영수증 표본으로 현재 v4와 v5를 비교 측정해야 한다.
+
+## 무파괴 보안/OCR hardening (2026-12-17 추가)
+
+- 앱 공통 응답에 `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`, `Permissions-Policy`(camera/microphone self, geolocation 차단)를 추가했다. CSP는 inline script가 많은 현재 구조에서 깨질 위험이 있어 아직 적용하지 않았다.
+- 영수증 이미지는 sha256 `content_hash`를 저장하고 같은 지점/날짜의 완전히 동일한 이미지는 OCR을 다시 돌리지 않는다. 업로드는 25MP 초과 이미지를 거부한다. `receipt_ocr_corrections`에는 OCR 미리채움 값과 사람 확정값이 다를 때만 숫자 차이를 기록한다(원문/카드번호 없음, 보관 1년).
+- `ocr_agent.py`는 기본 v4를 유지하면서 `OCR_REC_VERSION=v5`로 PP-OCRv5 Korean ONNX를 시험할 수 있다. 로컬 합성 이미지 1장 기준 v4/v5 모두 카드 3행은 인식하고 현금 행은 오인식해 합계 warning이 발생했으므로 실제 영수증 비교 전까지 기본값을 바꾸지 않는다.
+- 로컬 SQLite 테스트는 `DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q` 형태로 실행해야 한다. 이렇게 하면 외부 DB 없이 빠르게 전체 테스트가 가능하다.

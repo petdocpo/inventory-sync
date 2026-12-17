@@ -41,15 +41,17 @@ def build_engine():
         raise RuntimeError(
             "rapidocr가 없습니다. 먼저 `python -m pip install -r requirements-ocr.txt`를 실행하세요."
         ) from exc
+    rec_version = OCRVersion.PPOCRV5 if os.environ.get("OCR_REC_VERSION", "v4").lower() in ("v5", "5") else OCRVersion.PPOCRV4
+    det_version = OCRVersion.PPOCRV5 if rec_version == OCRVersion.PPOCRV5 else OCRVersion.PPOCRV4
     return RapidOCR(params={
         "Det.engine_type": EngineType.ONNXRUNTIME,
         "Det.lang_type": "ch",
         "Det.model_type": ModelType.MOBILE,
-        "Det.ocr_version": OCRVersion.PPOCRV4,
+        "Det.ocr_version": det_version,
         "Rec.engine_type": EngineType.ONNXRUNTIME,
         "Rec.lang_type": "korean",
         "Rec.model_type": ModelType.MOBILE,
-        "Rec.ocr_version": OCRVersion.PPOCRV4,
+        "Rec.ocr_version": rec_version,
     })
 
 

@@ -8,7 +8,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List
 
-from db import get_conn, pk_column, upsert_suffix
+from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES
 
 # 초기 시딩용 지점 목록 (최초 1회만 사용, 이후로는 accounts 테이블이 정본)
 _INITIAL_BRANCHES = [
@@ -62,7 +62,9 @@ def init_auth_db():
             password TEXT NOT NULL,
             role TEXT NOT NULL,
             branch_code TEXT,
-            branch_name TEXT
+            branch_name TEXT,
+            branch_type TEXT DEFAULT 'branch',
+            team TEXT
         )
     """)
     conn.execute("""
@@ -87,6 +89,20 @@ def init_auth_db():
         " login_id TEXT NOT NULL, client_ip TEXT NOT NULL, fail_count INTEGER DEFAULT 0,"
         " locked_until TEXT, updated_at TEXT, PRIMARY KEY (login_id, client_ip))")
     conn.commit()
+
+    # ── 마이그레이션: accounts.branch_type/team 컬럼 보장 ──
+    for _col, _ddl in (("branch_type", "TEXT DEFAULT 'branch'"), ("team", "TEXT")):
+        try:
+            if USE_POSTGRES:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS {_col} {_ddl}")
+            else:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {_col} {_ddl}")
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     # ── 마이그레이션: sessions.branch_type 컬럼이 없으면 추가 ──
     try:

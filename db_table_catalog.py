@@ -159,6 +159,9 @@ TABLE_ANNOTATIONS = {
     'public.receipt_ocr_results': ('영수증 로컬 OCR 인식 결과',
         'PC/워커 로컬 모델이 인식 후 서버에 결과만 전송', 'OCR 처리 시', '30일',
         '자동 저장하지 않고 마감 입력 보조에 사용. OCR 원문 라인은 카드번호/전화번호 마스킹 후 저장'),
+    'public.receipt_ocr_corrections': ('영수증 OCR 인식값과 사람 확정값의 차이',
+        '사용자가 OCR 미리채움 값을 수정해 영수증 저장할 때만 기록', '마감 입력 시', '1년',
+        'OCR 정확도 평가/모델 개선용 학습 지표. 원문 이미지나 카드번호는 저장하지 않음'),
     'public.daily_stocktake_saves': ('일일 재고실사 저장본',
         '지점 사용자 입력(음성 입력 포함)', '매일', '없음', ''),
     'public.daily_stocktake_lines': ('일일 실사 상세 행',
@@ -404,6 +407,7 @@ RETENTION_OVERRIDES = {
     'public.stock_daily_snapshot': {'label': '임시 보관 — 마감 확정 시 삭제, 미사용분 약 1일', 'days': 1, 'date_column': 'snap_date'},
     'public.receipt_ocr_jobs': {'label': '30일', 'days': 30, 'date_column': 'created_at'},
     'public.receipt_ocr_results': {'label': '30일', 'days': 30, 'date_column': 'created_at'},
+    'public.receipt_ocr_corrections': {'label': '1년', 'days': 365, 'date_column': 'created_at'},
     'public.scan_pending_confirm': {'label': '처리 후 삭제 (확인 토큰 10분)', 'days': None, 'date_column': 'created_at'},
 }
 

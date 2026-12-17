@@ -266,6 +266,16 @@ _GUIDE_PATH_CTX = _ctxvars.ContextVar("guide_path", default="")
 
 
 @app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+    return response
+
+
+@app.middleware("http")
 async def _guide_mode_capture(request: Request, call_next):
     try:
         _GUIDE_MODE_CTX.set(request.cookies.get("guide_mode") == "on")
@@ -792,6 +802,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("payment_slot_state", "pay_date", _retention_days("public.payment_slot_state", 100), True),
         ("receipt_ocr_jobs", "created_at", _retention_days("public.receipt_ocr_jobs", 30), False),
         ("receipt_ocr_results", "created_at", _retention_days("public.receipt_ocr_results", 30), False),
+        ("receipt_ocr_corrections", "created_at", _retention_days("public.receipt_ocr_corrections", 365), False),
     ]
 
     results = {}
@@ -2490,6 +2501,15 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_images_date ON receipt_images(branch_key, pay_date)")
 
+    if USE_POSTGRES:
+        conn.execute("ALTER TABLE IF EXISTS receipt_images ADD COLUMN IF NOT EXISTS content_hash TEXT")
+    else:
+        try:
+            conn.execute("ALTER TABLE receipt_images ADD COLUMN content_hash TEXT")
+        except Exception:
+            pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_images_hash ON receipt_images(branch_key, pay_date, content_hash)")
+
     # 영수증 OCR 파일럿 — 인식은 외부 API가 아니라 PC/워커의 로컬 모델이 수행하고,
     # 서버는 작업 큐와 마스킹된 결과만 저장한다.
     conn.execute(f"""
@@ -2527,6 +2547,22 @@ def init_db():
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_ocr_results_date ON receipt_ocr_results(branch_key, pay_date)")
+
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS receipt_ocr_corrections (
+            {pk},
+            branch_key TEXT NOT NULL,
+            pay_date TEXT NOT NULL,
+            label TEXT NOT NULL,
+            ocr_count INTEGER,
+            ocr_amount INTEGER,
+            final_count INTEGER,
+            final_amount INTEGER,
+            corrected_by TEXT,
+            created_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_ocr_corrections_date ON receipt_ocr_corrections(branch_key, pay_date)")
 
     if USE_POSTGRES:
         try:
@@ -2876,7 +2912,7 @@ def init_db():
             {pk},
             branch_code TEXT NOT NULL,
             item_code TEXT NOT NULL,
-            alerted_at TIMESTAMP DEFAULT NOW()
+            alerted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
     conn.execute("""
@@ -3172,7 +3208,13 @@ def init_db():
             updated_at TEXT
         )
     """)
-    conn.execute("ALTER TABLE sales_item_alias ADD COLUMN IF NOT EXISTS match_keyword TEXT")
+    try:
+        if USE_POSTGRES:
+            conn.execute("ALTER TABLE sales_item_alias ADD COLUMN IF NOT EXISTS match_keyword TEXT")
+        else:
+            conn.execute("ALTER TABLE sales_item_alias ADD COLUMN match_keyword TEXT")
+    except Exception:
+        pass
 
     # purchase_records: created_at=최초등록 시각, updated_at=내용 최종 변경 시각,
     # csv_seen_at=CSV에서 마지막으로 확인된 시각, csv_absent_since=CSV에서 처음 빠진 시각
@@ -31441,6 +31483,21 @@ def _closing_save_receipt_groups(conn, branch_key: str, branch_name: str, pay_da
             (entry_id, lb, ac, cc, aa, ca)
         )
         saved += 1
+    try:
+        ocr_fields, _ocr_notes = _closing_receipt_ocr_prefill(conn, branch_key, pay_date)
+        for lb, (cnt, amt) in groups.items():
+            ocr_row = ocr_fields.get(lb)
+            if not ocr_row:
+                continue
+            oc = int(ocr_row.get("count", 0)); oa = int(ocr_row.get("amount", 0))
+            if oc != cnt or oa != amt:
+                conn.execute("""
+                    INSERT INTO receipt_ocr_corrections
+                      (branch_key, pay_date, label, ocr_count, ocr_amount, final_count, final_amount, corrected_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (branch_key, pay_date, lb, oc, oa, cnt, amt, login_id, now_iso))
+    except Exception:
+        pass
     conn.commit()
     return saved
 
@@ -34118,7 +34175,17 @@ async def closing_upload(request: Request, session_token: str = Cookie(default=N
     if not os.environ.get("PURCHASE_SUPABASE_SERVICE_ROLE_KEY", ""):
         return JSONResponse(status_code=500, content={"detail": "서버 설정 오류: 저장소 키가 없습니다."})
 
+    # 디코딩 픽셀 폭탄만 제한한다. 일반 휴대폰 사진(약 12MP)보다 넉넉한 25MP 상한.
+    try:
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(raw)) as _img:
+            if int(_img.width) * int(_img.height) > 25000000:
+                return JSONResponse(status_code=400, content={"detail": "이미지 해상도가 너무 큽니다. 촬영 사진을 줄여서 올려주세요."})
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "이미지를 해석할 수 없습니다."})
     ext, ctype = kind
+    content_hash = hashlib.sha256(raw).hexdigest()
     conn = get_conn()
     try:
         resolved = _closing_resolve_branch(conn, user, is_all, branch_param)
@@ -34144,13 +34211,18 @@ async def closing_upload(request: Request, session_token: str = Cookie(default=N
         now_iso = _kst_now().strftime("%Y-%m-%d %H:%M:%S")
         conn.execute(
             "INSERT INTO receipt_images (branch_key, branch_name, pay_date, storage_path, original_name, "
-            "content_type, size_bytes, uploaded_by, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "content_type, size_bytes, uploaded_by, uploaded_at, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (key, name, pay_date, path, (getattr(file, "filename", "") or "")[:120], ctype, len(raw),
-             user["login_id"], now_iso)
+             user["login_id"], now_iso, content_hash)
         )
         img_row = conn.execute("SELECT id FROM receipt_images WHERE storage_path=?", (path,)).fetchone()
         if img_row:
-            _receipt_ocr_enqueue(conn, img_row["id"], key, name, pay_date, path)
+            dup = conn.execute("""
+                SELECT j.id FROM receipt_images r JOIN receipt_ocr_jobs j ON j.receipt_image_id=r.id
+                WHERE r.branch_key=? AND r.pay_date=? AND r.content_hash=? AND r.id<>? LIMIT 1
+            """, (key, pay_date, content_hash, img_row["id"])).fetchone()
+            if not dup:
+                _receipt_ocr_enqueue(conn, img_row["id"], key, name, pay_date, path)
         conn.commit()
     finally:
         conn.close()
