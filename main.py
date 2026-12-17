@@ -7161,6 +7161,28 @@ def _daily_stocktake_pm_map() -> dict:
     return pm
 
 
+def _dst_base_version(branch_code: str) -> str:
+    """실사 화면 기초 수치(QR재고+UPS재고) 변경 감지용 해시 — 폴링 비교용."""
+    import hashlib
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT item_code, quantity FROM inventory WHERE branch_code=? ORDER BY item_code",
+            (branch_code,)
+        ).fetchall()
+    finally:
+        conn.close()
+    h = hashlib.md5()
+    for r in rows:
+        h.update((str(r["item_code"]) + "=" + str(r["quantity"] or 0) + ";").encode())
+    try:
+        for r in fetch_raw_inventory(branch_code):
+            h.update(("u" + str(r["item_code"]) + "=" + str(r["quantity"] or 0) + ";").encode())
+    except Exception:
+        pass
+    return h.hexdigest()[:12]
+
+
 def _daily_stocktake_items(branch_code: str):
     """지점의 소모품 제외 품목 + QR재고 + 유비플러스 재고 + 거래처/품류 (inventory 보유 품목만).
     거래처·품류·소모품은 상품 DB(product_master)만 사용 — purchase_records/상품명 접두사 대체 조회 없음.
@@ -8509,6 +8531,7 @@ async def daily_stocktake_page(
       // ── 동시 편집 presence (쓰기 가능 + 미마감일 때만) ──
       var DST_PRESENCE = '__DST_PRESENCE__';
       var DST_SAVE_AT = '__DST_SAVE_AT__';
+      var DST_BASE_VER = '__DST_BASE_VER__';
       var DST_BRANCH = '__DST_BRANCH__';
       function dstPresenceName() {
         var el = document.getElementById('dstCloser');
@@ -8569,6 +8592,19 @@ async def daily_stocktake_page(
             }
             DST_SAVE_AT = remote;
           }
+          var bv = d.base_ver || '';
+          if (bv && DST_BASE_VER && bv !== DST_BASE_VER) {
+            if (!dstDirty) { dstSyncFilterUrl(); location.reload(); return; }
+            var bb = document.getElementById('dstPresence');
+            if (bb && !document.getElementById('dstBaseNote')) {
+              var nb = document.createElement('div');
+              nb.id = 'dstBaseNote';
+              nb.style.cssText = 'margin-top:6px;color:#B45309;font-weight:bold;';
+              nb.innerHTML = '\u26a0\ufe0f QR 스캔 등으로 재고 수치가 변경됐습니다. <a href="javascript:location.reload()" style="color:#1E2761;">새로고침하면 최신 기준으로 오차가 다시 계산됩니다</a> (입력값은 유지됩니다)';
+              bb.appendChild(nb);
+            }
+            DST_BASE_VER = bv;
+          }
         } catch (e) {}
       }
       if (DST_PRESENCE === '1') {
@@ -8580,7 +8616,7 @@ async def daily_stocktake_page(
         setInterval(function() { dstSendDraft(true); }, 30000);
       }
     </script>
-    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch)))
+    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch))).replace("__DST_BASE_VER__", _dst_base_version(str(target_branch)))
 
 
     content = (
@@ -9339,7 +9375,7 @@ async def api_daily_stocktake_status(
     ).fetchone()
     conn.close()
     return {"ok": True, "saved_at": row["saved_at"] if row else None,
-            "status": row["status"] if row else None}
+            "status": row["status"] if row else None, "base_ver": _dst_base_version(bc)}
 
 
 def _dst_draft_scope(user: dict, branch_code: str, date_str: str):
