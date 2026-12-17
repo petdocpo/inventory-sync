@@ -81,7 +81,14 @@
 - `ocr_agent.py`는 기본 v4를 유지하면서 `OCR_REC_VERSION=v5`로 PP-OCRv5 Korean ONNX를 시험할 수 있다. 로컬 합성 이미지 1장 기준 v4/v5 모두 카드 3행은 인식하고 현금 행은 오인식해 합계 warning이 발생했으므로 실제 영수증 비교 전까지 기본값을 바꾸지 않는다.
 - 로컬 SQLite 테스트는 `DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q` 형태로 실행해야 한다. 이렇게 하면 외부 DB 없이 빠르게 전체 테스트가 가능하다.
 
+## rollup dirty 재처리 독립 경로 확보 (2026-12-17 완료)
+
+- 원인: 롤업은 `sync-sales-latest` 성공 시에만 편승 실행되는 구조였고, 판매/결제 수신 크론 4개(`sync-sales-latest`/`sync-sales-records`/`sync-payment-latest`/`sync-payment-records`)가 2026-12-16 17:39 KST에 크론 관리 페이지에서 꺼지면서 롤업 실행 경로 자체가 소멸해 `rollup_dirty_month` 2026-12가 2일간 미처리로 남았었다.
+- 조치: 밀린 2026-12는 로컬에서 `rollup_months`를 직접 실행해 처리 완료(processed_at 2026-12-17). 코드는 `_rollup_dirty_quietly()` 헬퍼를 추가해 ①`sync-raw-inventory`(15분, 실행 검증됨)가 dirty 월만 재처리, ②`cleanup-old-data`(매일, 실행 검증됨)가 dirty+현재/직전 월을 재계산, ③`sync-sales-records` 성공 시에도 편승 실행하도록 바꿨다. 판매 크론이 꺼져 있거나 실패해도 dirty 월이 영구 미처리로 남지 않는다.
+- 참고: 구매 롤업은 dirty 표시 경로가 없어(판매만 `mark_sales_rollup_dirty`) 현재/직전 월 안전망 재계산에 의존한다. 과거 월 구매 원본이 수정되면 수동으로 `/api/cron/rollup-monthly-actuals?months=YYYY-MM` 호출이 필요하다.
+- **미해결 운영 이슈(사용자 확인 필요)**: 판매/결제 수신 크론 4개가 꺼진 상태라 sales_records는 12-15까지, payment_records는 12-16 ~17시까지에서 멈춰 있다. S3는 12-16 14:00 KST경부터 403이 지속 중(파일 미존재/권한 문제 — PC 측 추출 프로그램 중단 추정). 크론을 다시 켤지, PC 수집 경로를 복구할지 사용자 결정이 필요하다.
+
 ## 후속 작업 (2026-12-17 사용자 인계 — 다음 세션에서 진행)
 
-1. **rollup_dirty_month 2026-12 미처리 확인**: rollup 크론(cleanup/rollup 경로)이 dirty month를 정상 재처리하는지 inventory-sync 쪽에서 점검. smallbiz는 미처리 시 원본 fallback으로 계산하도록 이미 조치됨. 운영 DB에서 rollup_dirty_month 잔여 건 확인 후 크론 로직 검토.
+1. ~~**rollup_dirty_month 2026-12 미처리 확인**~~ — 완료(위 섹션 참조).
 2. **smallbiz 판매 목록 고객 표시 해시화**(smallbiz-app 프로젝트 작업): inventory-sync 개인정보 보호로 sales_records.customer_name 평문이 비어 있으므로, smallbiz의 판매 목록 grouping/고객 검색/화면 표시를 customer_name_hash 기반 익명 고객 표시로 정리. 예산 장례 건수 집계는 이미 해시 사용으로 바로잡힘.

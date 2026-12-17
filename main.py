@@ -850,6 +850,14 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         results["fallback_payloads"] = {"deleted_count": 0, "status": "error", "detail": err_msg}
         report_cron_failure("cleanup-old-data", err_msg)
 
+    # 월별 영구 롤업 — 이 크론은 매일 실행이 검증돼 있으므로, 판매 수신 크론과 무관하게
+    # dirty 월+현재/직전 월을 하루 1회 확실히 재계산하는 독립 경로로 사용한다.
+    # (구매 롤업은 dirty 표시가 없어 현재/직전 월 안전망 재계산에 의존한다)
+    rollup_result = _rollup_dirty_quietly(include_safety=True)
+    results["monthly_rollup"] = rollup_result
+    if rollup_result.get("status") not in (None, "ok"):
+        had_error = True
+
     return JSONResponse(content={
         "status": "partial_error" if had_error else "ok",
         "results": results
@@ -36142,6 +36150,25 @@ async def cron_closing_reminder(request: Request):
 
 
 
+def _rollup_dirty_quietly(include_safety: bool = False) -> dict:
+    """dirty로 표시된 월의 롤업을 조용히 재처리한다 — 실패해도 호출한 크론 자체는 막지 않는다.
+
+    include_safety=False이면 dirty 월만 처리한다(미처리 dirty가 없으면 SELECT 1회만 하고 끝).
+    판매 수신 크론이 꺼져 있거나 실패해도 dirty 월이 영구히 미처리로 남지 않도록
+    실행 빈도가 검증된 다른 크론(sync-raw-inventory 15분, cleanup-old-data 매일)에서도 호출한다.
+    """
+    try:
+        from rollup_actuals import rollup_months
+        return rollup_months(None, include_safety=include_safety)
+    except Exception as e:
+        err_msg = str(e)[:300]
+        try:
+            report_cron_failure("rollup-monthly-actuals", err_msg)
+        except Exception:
+            pass
+        return {"status": "error", "error": err_msg, "months": {}}
+
+
 @app.get("/api/cron/sync-sales-records")
 async def cron_sync_sales_records(request: Request, date: str = ""):
     import re
@@ -36156,6 +36183,10 @@ async def cron_sync_sales_records(request: Request, date: str = ""):
 
     result = await _sync_sales_records(date)
     failed = bool(result.get("error") or result.get("retention_error"))
+    # 일별 수신(백업 경로)도 날짜 단위 교체라 dirty를 남긴다 — rolling 수신과 같은 이유로
+    # 성공 시 같은 호출에서 롤업을 갱신한다.
+    if not failed:
+        result["rollup"] = _rollup_dirty_quietly(include_safety=True)
     return JSONResponse(status_code=500 if failed else 200, content=result)
 
 
@@ -36173,14 +36204,9 @@ async def cron_sync_sales_latest(request: Request, end_date: str = ""):
     failed = result.get("status") in ("error", "missing_or_error")
     # cron-job.org에 별도 rollup job을 만들지 않도록, 판매 rolling 수신 성공 시
     # 같은 호출에서 dirty 월+현재/직전 월 롤업을 함께 갱신한다.
+    # (이 경로가 꺼져 있어도 sync-raw-inventory/cleanup-old-data 크론이 dirty 월을 재처리한다)
     if not failed:
-        try:
-            from rollup_actuals import rollup_months
-            result["rollup"] = rollup_months(None)
-        except Exception as e:
-            err_msg = str(e)[:500]
-            result["rollup_error"] = err_msg
-            report_cron_failure("rollup-monthly-actuals", err_msg)
+        result["rollup"] = _rollup_dirty_quietly(include_safety=True)
     return JSONResponse(status_code=500 if failed else 200, content=result)
 
 
@@ -36209,6 +36235,12 @@ async def cron_sync_raw_inventory(request: Request):
         return JSONResponse(content={"status": "disabled", "detail": "크론 관리 페이지에서 자동 실행이 꺼져 있습니다."})
 
     result = await _fetch_and_process_s3_csv()
+    # 이 크론은 15분마다 실행이 검증돼 있으므로, dirty 롤업이 있을 때만 비용이 드는
+    # dirty 전용 재처리를 편승시킨다 — 판매 수신 크론이 꺼져 있거나 실패해도
+    # dirty 월이 영구히 미처리로 남지 않게 하는 경로다. (재고 수신 성공/실패와 무관하게 실행)
+    dirty_rollup = _rollup_dirty_quietly(include_safety=False)
+    if dirty_rollup.get("months") or dirty_rollup.get("status") not in (None, "ok"):
+        result["rollup_dirty"] = dirty_rollup
     return JSONResponse(content=result)
 
 def _norm_purchase_datetime(s) -> str:
@@ -40744,7 +40776,7 @@ CRON_MANAGE_JOBS = [
     ("check-new-purchase", "신규 발주 검사", "새 발주내역 감지 → 알림", "10분마다", "알림/리마인더", "check-new-purchase", False),
     ("check-external-data-freshness", "외부수신 최신성 검사", "재고·결제·판매·구매 데이터가 기준 시간보다 오래되면 Teams/이메일 알림", "15분마다 권장", "알림/리마인더", "external-data-freshness", False),
     # ── 집계/정리 ──
-    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 rolling 수신 성공 시 같은 호출에서 자동 실행", "sync-sales-latest와 함께", "집계/정리", "rollup-monthly-actuals", True),
+    ("rollup-monthly-actuals", "월별 영구 실적 롤업", "판매·구매 원본을 월별 영구 집계 테이블에 저장. 판매 수신 성공 시 같은 호출에서 실행 + sync-raw-inventory(15분)가 dirty 월을, cleanup-old-data(매일)가 dirty+현재/직전 월을 재처리 — 판매 크론이 꺼져도 자동 실행", "여러 크론에 편승", "집계/정리", "rollup-monthly-actuals", True),
     ("compute-purchase-tracking-snapshot", "발주 트래킹 스냅샷", "발주 주기 트래킹 집계", "주기적", "집계/정리", "compute-purchase-tracking-snapshot", False),
     ("snapshot-safety-stock", "안전재고 자동/수동 스냅샷", "자동 계산값과 기존 수동 안전재고를 매일 저장해 불일치 추이 추적", "매일 1회", "집계/정리", "snapshot-safety-stock", True),
     ("select-stocktake-items", "재고실사 품목 선정", "월 재고실사 대상 품목 선정", "월 1회", "집계/정리", "select-stocktake-items", False),
