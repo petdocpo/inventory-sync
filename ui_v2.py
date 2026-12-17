@@ -225,9 +225,9 @@ html.ui-v2 .bottomnav a[style*="background"],html.ui-v2 .bottomnav div[onclick][
   html.ui-v2 input[type="date"],html.ui-v2 input[type="search"],html.ui-v2 input[type="tel"],
   html.ui-v2 input:not([type]),html.ui-v2 select{min-height:40px}
   html.ui-v2 .btn{min-height:40px}
-  html.ui-v2 .dashboard-metrics{flex-wrap:wrap !important;gap:10px !important}
-  html.ui-v2 .dashboard-metrics .card{min-width:calc(50% - 5px);box-sizing:border-box}
-  html.ui-v2 .dashboard-metrics .card:first-child{flex-basis:100%}
+  html.ui-v2 .dashboard-metrics{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px !important}
+  html.ui-v2 .dashboard-metrics .card{min-width:0;box-sizing:border-box;margin-bottom:0}
+  html.ui-v2 .dashboard-metrics .card:first-child{grid-column:1 / -1}
 }
 @media (hover:hover){
   html.ui-v2 .bottomnav a:hover,html.ui-v2 .bottomnav div[onclick]:hover{background:var(--bg-subtle)}
