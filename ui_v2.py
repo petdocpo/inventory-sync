@@ -205,6 +205,35 @@ html.ui-v2 .empty-state .ic{font-size:32px;display:block;margin-bottom:8px}
 /* ===== 모달·팝업 (기존 인라인 스타일 보완) ===== */
 html.ui-v2 #noticePopupModal{border-radius:var(--r-lg);box-shadow:var(--shadow-lg)}
 
+/* ===== 반응형 사용성 보정 — 구조는 유지하고 터치/밀도만 개선 ===== */
+html.ui-v2 .bottomnav a[style*="background"],html.ui-v2 .bottomnav div[onclick][style*="background"]{
+  background:var(--accent) !important;color:#fff !important;
+}
+@media (min-width:900px){
+  html.ui-v2 body{padding-bottom:104px}
+  html.ui-v2 .bottomnav{
+    left:50%;right:auto;bottom:14px;transform:translateX(-50%);
+    width:min(760px,calc(100% - 32px));
+    border:1px solid var(--border);border-radius:20px;
+    padding:6px;box-shadow:0 10px 28px rgba(16,24,40,.16);
+  }
+}
+@media (max-width:640px){
+  html.ui-v2 .content{padding:12px 10px 92px}
+  html.ui-v2 .card{border-radius:var(--r-md);padding:14px;margin-bottom:12px}
+  html.ui-v2 input[type="text"],html.ui-v2 input[type="password"],html.ui-v2 input[type="number"],
+  html.ui-v2 input[type="date"],html.ui-v2 input[type="search"],html.ui-v2 input[type="tel"],
+  html.ui-v2 input:not([type]),html.ui-v2 select{min-height:40px}
+  html.ui-v2 .btn{min-height:40px}
+  html.ui-v2 .dashboard-metrics{flex-wrap:wrap !important;gap:10px !important}
+  html.ui-v2 .dashboard-metrics .card{min-width:calc(50% - 5px);box-sizing:border-box}
+  html.ui-v2 .dashboard-metrics .card:first-child{flex-basis:100%}
+}
+@media (hover:hover){
+  html.ui-v2 .bottomnav a:hover,html.ui-v2 .bottomnav div[onclick]:hover{background:var(--bg-subtle)}
+  html.ui-v2 .bottomnav a[style*="background"]:hover,html.ui-v2 .bottomnav div[onclick][style*="background"]:hover{background:var(--accent-hover) !important}
+}
+
 /* ===== 인쇄 ===== */
 @media print{
   html.ui-v2 .topbar,html.ui-v2 .bottomnav,html.ui-v2 .mockbar{display:none !important}
@@ -335,12 +364,14 @@ def inject(html_str: str, user=None, cookies=None) -> str:
         import re
         d = ui_v2_dir(cookies)
         theme = ui_v2_theme(cookies)
-        out, n1 = re.subn(r"<html(?=[\s>])",
-                          f'<html class="ui-v2" data-ui-dir="{d}" data-theme="{theme}">',
-                          html_str, count=1)
-        out, n2 = re.subn(r"<head(?=[\s>])",
-                          f'<head>\n<link rel="stylesheet" href="/ui-v2.css?v={CSS_HASH}">',
-                          out, count=1)
+        out, n1 = re.subn(
+            r"<html(?=[\s>])([^>]*)>",
+            lambda m: f'<html class="ui-v2" data-ui-dir="{d}" data-theme="{theme}"' + (m.group(1) or "") + '>',
+            html_str, count=1)
+        out, n2 = re.subn(
+            r"<head(?=[\s>])([^>]*)>",
+            lambda m: '<head' + (m.group(1) or "") + f'>\n<link rel="stylesheet" href="/ui-v2.css?v={CSS_HASH}">',
+            out, count=1)
         if n1 == 0 or n2 == 0:  # 패턴이 없으면 원문
             return html_str
         return out

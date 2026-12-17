@@ -11231,7 +11231,7 @@ async def dashboard(
       }}
 
     </script>
-    <div style="display:flex;gap:12px;margin-bottom:16px;">
+    <div class="dashboard-metrics" style="display:flex;gap:12px;margin-bottom:16px;">
       <div class="card" style="flex:1;text-align:center;padding:16px;">
         <div style="color:#888;font-size:12px;">불일치 품목</div>
         <div style="font-size:28px;font-weight:bold;color:#EF4444;">{disc_count}</div>
@@ -12040,7 +12040,7 @@ def _scan_attach_cid(response, request: Request, cid: str, is_new: bool):
             key="scan_cid", value=cid, max_age=31536000, httponly=True,
             samesite="lax", secure=(request.url.scheme == "https"), path="/"
         )
-    return response
+    return _scan_no_store(response)
 
 
 def _scan_log_view(request: Request, request_id: str, branch_code: str, item_code: str,
@@ -12085,6 +12085,42 @@ def _scan_log_view(request: Request, request_id: str, branch_code: str, item_cod
                 conn.close()
         except Exception:
             pass
+
+
+def _scan_no_store(response):
+    """스캔 주소는 상태를 바꾸거나 1회성이므로 브라우저/프록시 캐시를 막는다."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+def _scan_redirect_with_fallback(url: str) -> HTMLResponse:
+    """리다이렉트를 따르지 못하는 인앱/QR 브라우저를 위한 302 fallback 본문.
+
+    Location 헤더만 있는 빈 302/303 응답은 일부 모바일 QR 브라우저에서 빈 화면으로
+    멈출 수 있다. 목적지는 읽기 전용 화면이므로 meta/script/링크 fallback을 함께 둔다.
+    """
+    import html as _html
+    import json as _json
+    safe_url = _html.escape(url, quote=True)
+    js_url = _json.dumps(url, ensure_ascii=False)
+    body = f"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={safe_url}"><title>스캔 처리 중</title></head>
+<body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px 20px;background:#f5f7fa;">
+  <div style="font-size:16px;font-weight:bold;color:#1E2761;margin-bottom:16px;">스캔 처리 화면으로 이동 중입니다</div>
+  <a href="{safe_url}" style="display:inline-block;background:#1E2761;color:white;text-decoration:none;padding:14px 22px;border-radius:12px;font-weight:bold;">화면이 열리지 않으면 여기를 눌러주세요</a>
+  <script>window.location.replace({js_url});</script>
+</body></html>"""
+    return HTMLResponse(
+        content=body,
+        status_code=302,
+        headers={
+            "Location": url,
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 def _scan_reject_page(title: str, message: str) -> HTMLResponse:
@@ -12211,7 +12247,7 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         conn2.commit()
         conn2.close()
         _scan_log_view(request, request_id, branch_code, item_code, scan_type, "DUP_PROMPT", scan_cid)
-        return RedirectResponse(url=f"/scan/dup?token={token}", status_code=303)
+        return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
 
     # 5) 정상 처리. 품번만 items에 없으면 기존처럼 반영하되 경고로 기록
     outcome = "APPLY" if item else "WARN_UNKNOWN_ITEM"
@@ -12389,7 +12425,7 @@ def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_ty
     conn.commit()
     conn.close()
 
-    return RedirectResponse(url=f"/scan/done?rid={request_id}&sv={SCAN_SERVICE_MARKER}", status_code=303)
+    return _scan_redirect_with_fallback(f"/scan/done?rid={request_id}&sv={SCAN_SERVICE_MARKER}")
 
 
 @app.get("/scan/done", response_class=HTMLResponse)
@@ -21132,6 +21168,11 @@ self.addEventListener('activate', function(event) {
   self.clients.claim();
 });
 self.addEventListener('fetch', function(event) {
+  var url = new URL(event.request.url);
+  // QR 스캔은 1회성 상태 변경/리다이렉트 흐름이므로 서비스워커를 거치지 않고 브라우저 기본 네트워크를 사용한다.
+  if (url.pathname.indexOf('/scan') === 0) {
+    return;
+  }
   // 네트워크 우선, 실패 시 아무 것도 안 함 (재고 데이터는 항상 최신이어야 하므로 캐시 저장 안 함)
   event.respondWith(
     fetch(event.request).catch(function() {
@@ -21164,7 +21205,7 @@ self.addEventListener('notificationclick', function(event) {
   );
 });
 """
-    return Response(content=js, media_type="application/javascript")
+    return Response(content=js, media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/icon-192.png")
