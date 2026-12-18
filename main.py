@@ -8695,15 +8695,18 @@ async def daily_stocktake_page(
         + filter_html
         + notices_html
         + '<div id="dstPresence" style="margin-bottom:12px;"></div>'
-        + '<div class="card"><div class="table-scroll-wrap"><table data-colver="2026-11-17">'
+        + '<div class="card"><div class="table-scroll-wrap"><table data-colkey="dst-main" data-colw data-colver="2026-11-17" style="table-layout:fixed;min-width:1184px;"><colgroup>'
+        '<col style="width:83px"><col style="width:225px"><col style="width:107px"><col style="width:95px">'
+        '<col style="width:118px"><col style="width:59px"><col style="width:59px"><col style="width:59px">'
+        '<col style="width:130px"><col style="width:83px"><col style="width:166px"></colgroup>'
         "<thead><tr>"
-        '<th style="width:7%">지점</th>'
-        '<th style="width:19%;cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'name\')">상품명 <span class="dst-sm" data-for="name"></span></th>'
-        '<th style="width:9%;cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'code\')">상품코드 <span class="dst-sm" data-for="code"></span></th>'
-        '<th style="width:8%;cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'qr\')">QR 재고 수량 <span class="dst-sm" data-for="qr"></span></th>'
-        '<th style="width:10%;cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'ups\')">판매등록 후 재고 수량 <span class="dst-sm" data-for="ups"></span></th>'
-        '<th style="width:5%">위치1</th><th style="width:5%">위치2</th><th style="width:5%">위치3</th>'
-        '<th style="width:11%">실사 수량</th><th style="width:7%">오차</th><th style="width:14%">QR 수정</th>'
+        '<th>지점</th>'
+        '<th style="cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'name\')">상품명 <span class="dst-sm" data-for="name"></span></th>'
+        '<th style="cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'code\')">상품코드 <span class="dst-sm" data-for="code"></span></th>'
+        '<th style="cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'qr\')">QR 재고 수량 <span class="dst-sm" data-for="qr"></span></th>'
+        '<th style="cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'ups\')">판매등록 후 재고 수량 <span class="dst-sm" data-for="ups"></span></th>'
+        '<th>위치1</th><th>위치2</th><th>위치3</th>'
+        '<th>실사 수량</th><th>오차</th><th>QR 수정</th>'
         "</tr></thead><tbody>"
         + rows_html
         + "</tbody></table></div>"
