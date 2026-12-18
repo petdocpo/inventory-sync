@@ -96,5 +96,14 @@
 ## 2026-12-17 2차 점검 세션 인계
 
 - 코드 개발은 사용자의 “최종 보고 후 이행” 지시 때문에 이번 세션에서는 적용하지 않았다. 검증 결과와 외부 조사 상세는 `C:/Users/PETDOC/Downloads/inventory_sync_deep_research_report_20261217.html`에 저장했다.
-- **1차 무파괴 hardening 완료(8a55876, 전체 264 passed)**: auto-login은 사용자 지시에 따라 제거가 아니라 매장 IP 락+지점당 1토큰 rotation으로 강화. QR urlencode(`_build_scan_url`), docs 비공개, HSTS, ui-fonts/_mock commonpath 적용. 남은 후보는 CSRF Origin 방어, scan rate limit, 업로드 리소스 제한, hq 메뉴 정책, scan_probe_log 다이어트. (정정: cleanup `payment_slot_state` cast는 3887b5a에서 이미 True로 수정돼 12-16 배포됐고 실패도 12-15에 멈췄다 — 잔여 작업 아님)
+- **1차 무파괴 hardening 완료(8a55876, 전체 264 passed)**: auto-login은 사용자 지시에 따라 제거가 아니라 매장 IP 락+지점당 1토큰 rotation으로 강화. QR urlencode(`_build_scan_url`), docs 비공개, HSTS, ui-fonts/_mock commonpath 적용. (정정: cleanup `payment_slot_state` cast는 3887b5a에서 이미 True로 수정돼 12-16 배포됐고 실패도 12-15에 멈췄다 — 잔여 작업 아님)
+
+## 2차 보안·안정성 hardening (2026-12-18 완료, 전체 283 passed)
+
+- **유령 스캔 방어**: 심야(00~06시 KST) 스캔과 1분 내 중복 스캔은 즉시 반영 대신 `scan_pending_confirm` 확인 화면(`/scan/dup?token=`, reason=night/dup)으로 유도. 원인은 브라우저 탭 복원/미리보기 재요청 + dup 체크 레이스(커밋 전 동시 요청 통과, 40일간 0~2초 간격 이중반영 250건). `scan_pending_confirm.reason` 컬럼 추가. 회귀: test_scan_ghost_guard.py.
+- **CSRF Origin 가드**: `_csrf_origin_guard` 미들웨어 — 세션 쿠키를 쓰는 POST/PUT/DELETE/PATCH에서 Origin(없으면 Referer) host와 요청 Host가 다르면 403. 둘 다 없으면 허용(SameSite 의존). Bearer 인증 크론/포포즈/OCR은 무관.
+- **업로드 리소스 제한**: 업로드 상수를 파일 상단으로 이동. 명세서 ZIP은 해제 후 크기/파일수 제한(ZIP bomb 방어), 각 xlsx 업로드 헬퍼에 크기 제한 적용.
+- **hq 메뉴 정책(중요 — 동작 변화)**: master 전용 /master 엔드포인트 145개가 strict role 검사 대신 `_master_menu_user(user, key)`를 쓴다. master는 종전대로 전부 접근. hq는 `menu_permission`에 enabled=1 행이 명시적으로 있을 때만 해당 메뉴 접근·표시. **운영에 이미 admin_ops에 부여된 data/survey/branch-manage/notification-settings/webhook-send-log/login-history가 이제 실제로 열린다**(이전엔 엔드포인트가 막고 있어 부여가 작동하지 않았음). 권한 편집 API(`/master/branch-manage/permissions/*`)와 기기 등록코드 발급/폐기(`/master/security/issue-code`, `revoke-device`)는 escalation 방지로 master 전용 유지. hq 공용 메뉴는 `HQ_OPEN_MASTER_MENUS`(preview/statement-check/stocktake/stocktake-result/daily-stocktake/security)로 종전과 동일. 권한 편집 UI는 master 전용 메뉴를 행 없으면 enabled=False로 표시(템플릿 적용 시 대량 부여 방지). `/purchase-history/delete`, `/scan-log/delete*` 등 /master 밖 파괴적 엔드포인트는 master 전용 유지. 회귀: test_master_menu_policy.py.
+- **scan 보관 정책 정리**: scan_probe_log는 7일(db_table_catalog 기준 실제 적용), scan_view_log는 포렌식 가치(유령 스캔 조사의 유일한 출처)와 슬림한 행 크기(6.7MB/30일)를 고려해 30일 유지로 결정 — 카탈로그 문구 정정.
+- **scan rate limit은 구현 보류**: 매장 고정 IP를 직원들이 공유해 정상 최대 61건/일/IP(경기일산점) 관측 — IP 기준 제한은 정상 스캔 차단 위험. 물리적 QR 접근 필요 + 이번 중복/심야 방어로 오남용 대부분 차단됨. QR HMAC 서명 강제(QR_REQUIRE_SIGNATURE=1, 인쇄 QR 교체 후)가 더 효과적인 방어.
 - 현재 작업트리에는 이전 세션의 미커밋 변경(UI v2 현대화/접근성, 양주점 IP 추가, OCR 워커 pythonw 변경 등)과 main 기준 미push 커밋 3개가 있다. 배포 규칙상 push/vercel 실행은 사용자 결정.

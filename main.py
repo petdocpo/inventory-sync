@@ -220,6 +220,16 @@ def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
 SERVER_PORT = int(os.getenv("SERVER_PORT", "28000"))
 QR_DIR = "./qr_codes"
 
+
+# ── 업로드 리소스 제한 (2차 hardening, 2026-12-18) ──
+# Vercel 요청 본문 상한(~4.5MB) 아래에서도 ZIP은 압축 해제 후 수백 배로 부풀 수 있어
+# 압축 해제 후 크기/파일 수를 별도로 제한한다 (zip bomb 차단).
+UPLOAD_MAX_SINGLE_BYTES = 30 * 1024 * 1024        # 단일 파일 업로드 원본 상한(xlsx/csv 등)
+ZIP_UPLOAD_MAX_BYTES = 40 * 1024 * 1024           # ZIP 원본 상한
+ZIP_MAX_ENTRIES = 200                             # ZIP 내 파일 수 상한
+ZIP_MAX_TOTAL_UNCOMPRESSED = 200 * 1024 * 1024    # 압축 해제 후 전체 합계 상한
+ZIP_MAX_FILE_UNCOMPRESSED = 50 * 1024 * 1024      # 압축 해제 후 파일당 상한
+
 app = FastAPI(title="포포즈 발주_재고", version="1.2.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -273,6 +283,40 @@ async def _security_headers(request: Request, call_next):
     # HSTS는 브라우저가 HTTP 수신분을 무시하므로(RFC 6797) 무조건 보낸다 — 프록시 뒤 scheme 판별 오류 방지.
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+def _origin_host(value: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+        return (urlsplit(value).netloc or "").lower()
+    except Exception:
+        return ""
+
+
+@app.middleware("http")
+async def _csrf_origin_guard(request: Request, call_next):
+    """쿠키 세션 인증 상태 변경 요청의 CSRF 방어.
+
+    SameSite=Lax 쿠키만으로는 구형 브라우저/서브도메인 경유 공격을 못 막는 경우가 있어
+    Origin(없으면 Referer)이 있을 때 요청 Host와 일치하는지 검증한다.
+    브라우저는 교차 사이트 POST에 항상 Origin을 보내므로 불일치 = 공격 또는 비정상 클라이언트.
+    헤더가 둘 다 없는 경우(비브라우저 클라이언트, 일부 구형 환경)는 허용하고 SameSite에 의존한다.
+    Bearer 인증(크론/포포즈/OCR 워커)은 쿠키를 안 쓰므로 이 검사와 무관하다."""
+    if request.method in ("POST", "PUT", "DELETE", "PATCH") and request.cookies.get("session_token"):
+        host = (request.headers.get("host") or "").lower()
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        bad = False
+        if origin:
+            bad = _origin_host(origin) != host
+        elif referer:
+            bad = _origin_host(referer) != host
+        if bad:
+            return JSONResponse(
+                {"detail": "요청 출처가 올바르지 않습니다. 페이지를 새로고침해서 다시 시도해주세요."},
+                status_code=403,
+            )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -1163,7 +1207,7 @@ async def notice_popup_dismiss(notice_id: int, request: Request, session_token: 
 @app.get("/master/notice", response_class=HTMLResponse)
 async def master_notice_list(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return RedirectResponse(url="/login")
 
     conn = get_conn()
@@ -1209,7 +1253,7 @@ async def master_notice_list(request: Request, session_token: str = Cookie(defau
 @app.get("/master/notice/create", response_class=HTMLResponse)
 async def master_notice_create_form(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return RedirectResponse(url="/login")
 
     script_block = """
@@ -1362,7 +1406,7 @@ async def master_notice_create_form(request: Request, session_token: str = Cooki
 @app.post("/master/notice/create")
 async def master_notice_create(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -1386,7 +1430,7 @@ async def master_notice_create(request: Request, session_token: str = Cookie(def
 @app.get("/master/notice/{notice_id}", response_class=HTMLResponse)
 async def master_notice_detail(notice_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return RedirectResponse(url="/login")
 
     conn = get_conn()
@@ -1578,7 +1622,7 @@ async def master_notice_detail(notice_id: int, request: Request, session_token: 
 @app.post("/master/notice/{notice_id}/update")
 async def master_notice_update(notice_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -1603,7 +1647,7 @@ async def master_notice_update(notice_id: int, request: Request, session_token: 
 @app.post("/master/notice/{notice_id}/delete")
 async def master_notice_delete(notice_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -1990,7 +2034,7 @@ async def qna_delete(post_id: int, session_token: str = Cookie(default=None)):
 @app.get("/master/qna", response_class=HTMLResponse)
 async def master_qna_list(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qna-manage"):
         return RedirectResponse(url="/login")
 
     conn = get_conn()
@@ -2029,7 +2073,7 @@ async def master_qna_list(request: Request, session_token: str = Cookie(default=
 @app.get("/master/qna/{post_id}", response_class=HTMLResponse)
 async def master_qna_detail(post_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qna-manage"):
         return RedirectResponse(url="/login")
 
     conn = get_conn()
@@ -2116,7 +2160,7 @@ async def master_qna_detail(post_id: int, request: Request, session_token: str =
 @app.post("/master/qna/{post_id}/delete")
 async def master_qna_delete(post_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qna-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -2129,7 +2173,7 @@ async def master_qna_delete(post_id: int, session_token: str = Cookie(default=No
 @app.post("/master/qna/{post_id}/answer")
 async def master_qna_answer(post_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qna-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -2717,6 +2761,38 @@ def init_db():
             deleted_at TEXT
         )
     """)
+
+    # 스캔 확인 토큰 — 운영은 수작업 생성 테이블이라 신규 환경 대비 CREATE를 둔다.
+    # reason: 'dup'(1분 내 중복) / 'night'(심야 확인 게이트) — 확인 화면 문구 분기용.
+    if USE_POSTGRES:
+        conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS scan_pending_confirm (
+                {pk},
+                token TEXT UNIQUE,
+                branch_code TEXT,
+                item_code TEXT,
+                scan_type TEXT,
+                reason TEXT DEFAULT 'dup',
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        conn.execute("ALTER TABLE IF EXISTS scan_pending_confirm ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT 'dup'")
+    else:
+        conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS scan_pending_confirm (
+                {pk},
+                token TEXT UNIQUE,
+                branch_code TEXT,
+                item_code TEXT,
+                scan_type TEXT,
+                reason TEXT DEFAULT 'dup',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("ALTER TABLE scan_pending_confirm ADD COLUMN reason TEXT DEFAULT 'dup'")
+        except Exception:
+            pass
 
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS login_history (
@@ -11601,6 +11677,42 @@ def _user_is_master_or_hq(user: Optional[dict]) -> bool:
     return bool(user and (user.get("role") == "master" or user.get("branch_type") == "hq"))
 
 
+# 마스터+본사(hq) 공용 메뉴 — hq 계정은 별도 권한 행 없이도 접근 가능한 /master 메뉴.
+# 여기 없는 master 메뉴는 master 전용이며, hq는 menu_permission에 enabled=1 행이
+# 명시적으로 존재할 때만 접근할 수 있다(계정별 권한 부여).
+HQ_OPEN_MASTER_MENUS = frozenset({
+    "purchase-order-preview",
+    "statement-check",
+    "stocktake",
+    "stocktake-result",
+    "daily-stocktake",
+    "security",
+})
+
+
+def _hq_menu_explicitly_granted(login_id: str, menu_key: str) -> bool:
+    """hq 계정의 master 전용 메뉴 명시적 부여 여부 — menu_permission에 enabled=1 행이
+    존재해야 한다. 행이 없으면(한 번도 부여된 적 없으면) False."""
+    try:
+        perms = get_menu_permissions(login_id)
+    except Exception:
+        return False
+    return menu_key in perms and bool(perms[menu_key])
+
+
+def _master_menu_user(user: Optional[dict], menu_key: str) -> bool:
+    """master 전용 엔드포인트 접근 판정.
+    master는 항상 허용. hq는 해당 메뉴가 명시적으로 부여된 경우에만 허용.
+    일반 지점 계정은 항상 차단."""
+    if not user:
+        return False
+    if user.get("role") == "master":
+        return True
+    if user.get("branch_type") != "hq":
+        return False
+    return _hq_menu_explicitly_granted(user.get("login_id", ""), menu_key)
+
+
 def _user_can_access_branch(user: Optional[dict], branch_code: str) -> bool:
     if _user_is_master_or_hq(user):
         return True
@@ -12066,10 +12178,9 @@ async def qr_generate(
 
 # ── QR 스캔 / 재고 조정 로직 ─────────────────────────────
 
-def adjust_quantity(branch_code: str, item_code: str, delta: int, absolute: bool = False) -> int:
-    if _is_inventory_excluded_branch(branch_code=branch_code):
-        return 0
-    conn = get_conn()
+def _adjust_quantity_with_conn(conn, branch_code: str, item_code: str, delta: int, absolute: bool = False) -> int:
+    """adjust_quantity의 conn 재사용 버전 — 커밋/클로즈는 호출자 책임.
+    스캔 임계구역(advisory lock 보호) 안에서 재고 갱신이 같은 트랜잭션에 들어가도록 한다."""
     item = conn.execute(
         "SELECT * FROM items WHERE branch_code=? AND item_code=?",
         (branch_code, item_code)
@@ -12096,6 +12207,14 @@ def adjust_quantity(branch_code: str, item_code: str, delta: int, absolute: bool
             "UPDATE inventory SET quantity=?, item_name=?, last_updated=? WHERE branch_code=? AND item_code=?",
             (new_qty, item_name, now, branch_code, item_code)
         )
+    return new_qty
+
+
+def adjust_quantity(branch_code: str, item_code: str, delta: int, absolute: bool = False) -> int:
+    if _is_inventory_excluded_branch(branch_code=branch_code):
+        return 0
+    conn = get_conn()
+    new_qty = _adjust_quantity_with_conn(conn, branch_code, item_code, delta, absolute)
     conn.commit()
     conn.close()
     return new_qty
@@ -12331,33 +12450,63 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         (branch_code, item_code)
     ).fetchone()
 
-    # 4) 1분 내 동일 지점+품번+구분 중복 여부 (기존 로직 그대로)
+    # 4) 1분 내 동일 지점+품번+구분 중복 검사와 반영을 하나의 임계구역에서 실행한다.
+    #    탭 복원/미리보기 재요청은 같은 순간에 여러 건이 동시에 들어와 예전 방식(검사→반영 분리)에서는
+    #    서로의 기록을 보지 못하고 전부 통과했다(운영 scan_log에 0.0초 간격 중복 반영 다수).
+    #    postgres는 advisory lock으로 지점+품번+구분 단위 직렬화, sqlite는 단일 writer라 별도 락 불필요.
+    #    (conn은 3) 지점/품목 조회에서 연 커넥션을 그대로 사용 — 이제 커밋/롤백까지 닫지 않는다)
+    from datetime import timedelta as _scan_td
+    if USE_POSTGRES:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"scanq|{branch_code}|{item_code}|{scan_type}",)
+        )
+    dup_cutoff = (datetime.now() - _scan_td(minutes=1)).isoformat()
     recent_dup = conn.execute(
         "SELECT id, scanned_at FROM scan_log "
         "WHERE branch_code=? AND item_code=? AND scan_type=? "
-        "AND scanned_at::timestamp > (NOW() - INTERVAL '1 minute') "
+        "AND scanned_at > ? "
         "ORDER BY scanned_at DESC LIMIT 1",
-        (branch_code, item_code, scan_type)
+        (branch_code, item_code, scan_type, dup_cutoff)
     ).fetchone()
-    conn.close()
 
     if recent_dup:
+        conn.rollback()
+        conn.close()
         # 중복 확인 화면은 읽기 전용 주소(/scan/dup)로 넘긴다 (새로고침/복원이 새 스캔이 되지 않도록)
         token = uuid.uuid4().hex
         conn2 = get_conn()
         conn2.execute(
-            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type) VALUES (?, ?, ?, ?)",
-            (token, branch_code, item_code, scan_type)
+            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, 'dup', ?)",
+            (token, branch_code, item_code, scan_type, datetime.now().isoformat())
         )
         conn2.commit()
         conn2.close()
         _scan_log_view(request, request_id, branch_code, item_code, scan_type, "DUP_PROMPT", scan_cid)
         return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
 
-    # 5) 정상 처리. 품번만 items에 없으면 기존처럼 반영하되 경고로 기록
+    # 4-1) 심야 확인 게이트 — KST 00~05시대에는 자동 반영하지 않고 확인 화면으로 넘긴다.
+    #      지점 마감 후 아무도 없는 시간에 탭 복원/미리보기가 스캔 주소를 재요청하는 유령 스캔 차단용.
+    #      실제 심야 스캔이 필요하면 확인 화면에서 한 번만 누르면 반영된다.
+    if _scan_night_gate_active():
+        conn.rollback()
+        conn.close()
+        token = uuid.uuid4().hex
+        conn2 = get_conn()
+        conn2.execute(
+            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, 'night', ?)",
+            (token, branch_code, item_code, scan_type, datetime.now().isoformat())
+        )
+        conn2.commit()
+        conn2.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "NIGHT_PROMPT", scan_cid)
+        return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
+
+    # 5) 정상 처리. 품번만 items에 없으면 기존처럼 반영하되 경고로 기록.
+    #    conn을 그대로 반영에 사용 — 커밋 시 advisory lock이 해제되고 중복검사~반영이 원자화된다.
     outcome = "APPLY" if item else "WARN_UNKNOWN_ITEM"
     _scan_log_view(request, request_id, branch_code, item_code, scan_type, outcome, scan_cid)
-    return _do_scan_and_log(request, branch_code, item_code, scan_type, request_id)
+    return _do_scan_and_log(request, branch_code, item_code, scan_type, request_id, conn=conn)
 
 
 @app.get("/scan/dup", response_class=HTMLResponse)
@@ -12365,6 +12514,7 @@ async def scan_dup(request: Request, token: str):
     """중복 확인 화면 (읽기 전용). 이 주소를 새로고침해도 재고는 변경되지 않는다."""
     import uuid
     import html as _html
+    from datetime import timedelta as _dup_td
     request_id = uuid.uuid4().hex
     scan_cid, is_new_cid = _scan_get_or_make_cid(request)
 
@@ -12373,9 +12523,9 @@ async def scan_dup(request: Request, token: str):
     if len(token) == 32 and token.isalnum():
         conn = get_conn()
         pending = conn.execute(
-            "SELECT branch_code, item_code, scan_type FROM scan_pending_confirm "
-            "WHERE token=? AND created_at > (NOW() - INTERVAL '10 minutes')",
-            (token,)
+            "SELECT branch_code, item_code, scan_type, reason FROM scan_pending_confirm "
+            "WHERE token=? AND created_at > ?",
+            (token, (datetime.now() - _dup_td(minutes=10)).isoformat())
         ).fetchone()
         if pending:
             item = conn.execute(
@@ -12395,16 +12545,48 @@ async def scan_dup(request: Request, token: str):
     branch_code = pending["branch_code"]
     item_code = pending["item_code"]
     scan_type = pending["scan_type"]
+    reason = ""
+    try:
+        reason = str(pending["reason"] or "")
+    except Exception:
+        reason = ""
     item_name = _html.escape(item["item_name"] if item else item_code)
     branch_name = _html.escape(item["branch_name"] if item else branch_code)
     action_label = "입고" if scan_type == "IN" else "출고"
     _scan_log_view(request, request_id, branch_code, item_code, scan_type, "DUP_VIEW", scan_cid)
 
+    if reason == "night":
+        # 심야 확인 게이트 — 유령 스캔(탭 복원/미리보기 재요청) 차단이 목적이므로
+        # 지금 실제로 스캔한 것이 맞는지 묻는 문구를 보여준다.
+        head_title = "심야 시간 스캔 확인"
+        head_icon = "🌙"
+        question_html = (
+            f"지금은 심야 시간대(00~06시)입니다.<br>"
+            f"휴대폰 화면 복원 등으로 스캔이 저절로 다시 실행되는 경우가 있어<br>"
+            f"한 번 더 확인합니다.<br>"
+            f"<b>방금 실제로 QR을 스캔해 {action_label} 처리하는 것이 맞습니까?</b>"
+        )
+        yes_label = "맞습니다"
+        yes_sub = f"{action_label} 처리"
+        no_label = "아니요"
+        no_sub = "처리하지 않음"
+    else:
+        head_title = "중복 제출 의심"
+        head_icon = "⚠️"
+        question_html = (
+            f"1분 이내 같은 상품을 이미 {action_label} 처리하셨습니다.<br>"
+            f"<b>정말 또 {action_label} 처리하시겠습니까?</b>"
+        )
+        yes_label = "맞습니다"
+        yes_sub = "2개(중복) 제출"
+        no_label = "아니요"
+        no_sub = "1개만 제출"
+
     resp = HTMLResponse(content=f"""
     <html><head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>중복 확인</title>
+      <title>{head_title}</title>
     </head>
     <body style="font-family:-apple-system,sans-serif;background:#f5f7fa;
                  display:flex;justify-content:center;align-items:center;
@@ -12414,9 +12596,9 @@ async def scan_dup(request: Request, token: str):
                   text-align:center;">
         <div style="background:#FEF3C7;border-radius:12px;padding:16px;
                     margin-bottom:20px;">
-          <div style="font-size:36px;margin-bottom:4px;">⚠️</div>
+          <div style="font-size:36px;margin-bottom:4px;">{head_icon}</div>
           <div style="font-size:18px;font-weight:bold;color:#92400E;">
-            중복 제출 의심
+            {head_title}
           </div>
         </div>
         <div style="text-align:left;background:#f8fafc;border-radius:10px;
@@ -12435,16 +12617,15 @@ async def scan_dup(request: Request, token: str):
           </div>
         </div>
         <p style="font-size:14px;color:#555;margin-bottom:20px;line-height:1.5;">
-          1분 이내 같은 상품을 이미 {action_label} 처리하셨습니다.<br>
-          <b>정말 또 {action_label} 처리하시겠습니까?</b>
+          {question_html}
         </p>
         <div id="choiceButtons" style="display:flex;gap:8px;">
           <button onclick="chooseOne()" style="flex:1;background:#f0f0f0;color:#555;
                   border:none;padding:14px;border-radius:12px;font-size:13px;
-                  font-weight:bold;cursor:pointer;">아니요<br><span style="font-weight:normal;font-size:11px;">1개만 제출</span></button>
+                  font-weight:bold;cursor:pointer;">{no_label}<br><span style="font-weight:normal;font-size:11px;">{no_sub}</span></button>
           <button onclick="chooseTwo()" id="confirmBtn" style="flex:1;background:#1E2761;color:white;
                   border:none;padding:14px;border-radius:12px;font-size:13px;
-                  font-weight:bold;cursor:pointer;">맞습니다<br><span style="font-weight:normal;font-size:11px;">2개(중복) 제출</span></button>
+                  font-weight:bold;cursor:pointer;">{yes_label}<br><span style="font-weight:normal;font-size:11px;">{yes_sub}</span></button>
         </div>
         <div id="closingMsg" style="display:none;font-size:14px;color:#888;padding:10px 0;">
           처리되었습니다. 창을 닫아주세요.
@@ -12470,6 +12651,7 @@ async def scan_dup(request: Request, token: str):
 @app.get("/scan/confirm", response_class=HTMLResponse)
 async def scan_confirm(request: Request, token: str):
     import uuid
+    from datetime import timedelta
     request_id = uuid.uuid4().hex
     scan_cid, is_new_cid = _scan_get_or_make_cid(request)
 
@@ -12479,9 +12661,9 @@ async def scan_confirm(request: Request, token: str):
         # 토큰은 1회용: DELETE ... RETURNING으로 원자적으로 소진한다 (동시 요청이 와도 1건만 통과)
         pending = conn.execute(
             "DELETE FROM scan_pending_confirm "
-            "WHERE token=? AND created_at > (NOW() - INTERVAL '10 minutes') "
+            "WHERE token=? AND created_at > ? "
             "RETURNING branch_code, item_code, scan_type",
-            (token,)
+            (token, (datetime.now() - timedelta(minutes=10)).isoformat())
         ).fetchone()
         conn.commit()
         conn.close()
@@ -12503,19 +12685,27 @@ async def scan_confirm(request: Request, token: str):
     return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
 
-def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_type: str, request_id: str = ""):
-    """실제 재고 반영 + scan_log 기록. 결과 화면은 /scan/done(읽기 전용)으로 리다이렉트한다."""
+def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_type: str, request_id: str = "", conn=None):
+    """실제 재고 반영 + scan_log 기록. 결과 화면은 /scan/done(읽기 전용)으로 리다이렉트한다.
+    conn을 넘기면 그 커넥션으로 커밋까지 수행한다(스캔 임계구역 — advisory lock은 커밋 시 해제).
+    커넥션을 넘기지 않으면 내부에서 새로 연다."""
     import uuid
     if not request_id:
         request_id = uuid.uuid4().hex
 
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+
     delta = 1 if scan_type == "IN" else -1
-    new_qty = adjust_quantity(branch_code, item_code, delta)
+    if _is_inventory_excluded_branch(branch_code=branch_code):
+        new_qty = 0
+    else:
+        new_qty = _adjust_quantity_with_conn(conn, branch_code, item_code, delta)
 
     device_info = request.headers.get("user-agent", "")[:255]
     client_ip = request.client.host if request.client else ""
 
-    conn = get_conn()
     item = conn.execute(
         "SELECT item_name, branch_name FROM items WHERE branch_code=? AND item_code=?",
         (branch_code, item_code)
@@ -12531,6 +12721,18 @@ def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_ty
     conn.close()
 
     return _scan_redirect_with_fallback(f"/scan/done?rid={request_id}&sv={SCAN_SERVICE_MARKER}")
+
+
+# 심야 스캔 확인 게이트 — KST 기준 이 시간대의 스캔은 자동 반영하지 않고 확인 화면을 거친다.
+# 배경(2026-12-18): 마감 후 심야 시간대에 브라우저 탭 복원/미리보기가 스캔 주소를 재요청해
+# 아무도 없는 시간에 재고가 빠지는 유령 스캔이 다수 관측됐다(김해점 05:56 4건/4초 연속 반영 등).
+# 확인 화면은 읽기 전용이라 사람이 직접 '맞습니다'를 눌러야만 반영된다.
+SCAN_NIGHT_GATE_HOURS = (0, 1, 2, 3, 4, 5)
+
+
+def _scan_night_gate_active() -> bool:
+    """지금(KST)이 심야 확인 게이트 시간대인지."""
+    return _kst_now().hour in SCAN_NIGHT_GATE_HOURS
 
 
 @app.get("/scan/done", response_class=HTMLResponse)
@@ -13971,7 +14173,7 @@ async def vendor_eval_reeval_next(evaluation_id: int, eval_month: str, session_t
 @app.get("/master/vendor-eval/status", response_class=HTMLResponse)
 async def master_vendor_eval_status(session_token: str = Cookie(default=None), month: str = ""):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "vendor-eval-status"):
         return RedirectResponse(url="/master", status_code=303)
@@ -14046,7 +14248,7 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -14234,7 +14436,7 @@ async def master_vendor_eval_page(session_token: str = Cookie(default=None), bra
 @app.post("/master/vendor-eval/request-resubmit")
 async def master_vendor_eval_request_resubmit(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -14251,7 +14453,7 @@ async def master_vendor_eval_request_resubmit(request: Request, session_token: s
 @app.post("/master/vendor-eval/delete")
 async def master_vendor_eval_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -14269,7 +14471,7 @@ async def master_vendor_eval_delete(request: Request, session_token: str = Cooki
 @app.post("/master/vendor-eval/delete-all")
 async def master_vendor_eval_delete_all(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     branch = form.get("branch", "")
@@ -14294,7 +14496,7 @@ async def master_vendor_eval_delete_all(request: Request, session_token: str = C
 @app.get("/master/vendor-eval/export")
 async def master_vendor_eval_export(session_token: str = Cookie(default=None), branch: str = "", month: str = ""):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
 
     query = "SELECT * FROM vendor_evaluation_v2 WHERE 1=1"
@@ -14358,7 +14560,7 @@ async def master_vendor_eval_export(session_token: str = Cookie(default=None), b
 @app.get("/master/vendor-eval/summary", response_class=HTMLResponse)
 async def master_vendor_eval_summary(session_token: str = Cookie(default=None), branch: str = "", month: str = ""):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-eval-status"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -14473,7 +14675,7 @@ async def master_vendor_eval_summary(session_token: str = Cookie(default=None), 
 @app.get("/master/vendor-master", response_class=HTMLResponse)
 async def vendor_master_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-master"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "vendor-master"):
         return RedirectResponse(url="/master", status_code=303)
@@ -14569,7 +14771,7 @@ async def vendor_master_page(session_token: str = Cookie(default=None)):
 @app.post("/master/vendor-master/add")
 async def vendor_master_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-master"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -14593,7 +14795,7 @@ async def vendor_master_add(request: Request, session_token: str = Cookie(defaul
 @app.post("/master/vendor-master/delete")
 async def vendor_master_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "vendor-master"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -15630,7 +15832,7 @@ async def survey_edit_submit(response_id: int, request: Request, session_token: 
 @app.get("/master/survey", response_class=HTMLResponse)
 async def master_survey_list_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "survey"):
         return RedirectResponse(url="/master", status_code=303)
@@ -15941,7 +16143,7 @@ async def master_survey_list_page(session_token: str = Cookie(default=None)):
 @app.post("/master/survey/{survey_id}/answer-key-link")
 async def master_survey_answer_key_link(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -15965,7 +16167,7 @@ async def master_survey_answer_key_link(survey_id: int, session_token: str = Coo
 async def master_survey_qr(survey_id: int, session_token: str = Cookie(default=None)):
     """설문 응답 링크의 QR 코드 PNG 반환."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -16068,7 +16270,7 @@ async def survey_answer_key_page(token: str):
 @app.post("/master/survey/create")
 async def master_survey_create(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -16105,7 +16307,7 @@ async def master_survey_create(request: Request, session_token: str = Cookie(def
 @app.post("/master/survey/{survey_id}/toggle")
 async def master_survey_toggle(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     active = data.get("active", True)
@@ -16118,7 +16320,7 @@ async def master_survey_toggle(survey_id: int, request: Request, session_token: 
 @app.post("/master/survey/{survey_id}/update-info")
 async def master_survey_update_info(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -16150,7 +16352,7 @@ async def master_survey_update_info(survey_id: int, request: Request, session_to
 @app.post("/master/survey/{survey_id}/delete")
 async def master_survey_delete(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     conn = get_conn()
     conn.execute("DELETE FROM survey WHERE id=?", (survey_id,))
@@ -16161,7 +16363,7 @@ async def master_survey_delete(survey_id: int, session_token: str = Cookie(defau
 @app.post("/master/survey/{survey_id}/duplicate")
 async def master_survey_duplicate(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -16242,7 +16444,7 @@ async def master_survey_duplicate(survey_id: int, session_token: str = Cookie(de
 @app.get("/master/survey/{survey_id}/questions", response_class=HTMLResponse)
 async def master_survey_questions_page(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -16789,7 +16991,7 @@ async def master_survey_questions_page(survey_id: int, session_token: str = Cook
 @app.post("/master/survey/{survey_id}/question/save")
 async def master_survey_question_save(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
   user = get_session(session_token)
-  if not user or user["role"] != "master":
+  if not user or not _master_menu_user(user, "survey"):
       return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
   data = await request.json()
@@ -16865,7 +17067,7 @@ async def master_survey_question_save(survey_id: int, request: Request, session_
 @app.post("/master/survey/{survey_id}/question/reorder")
 async def master_survey_question_reorder(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -16911,7 +17113,7 @@ async def master_survey_question_reorder(survey_id: int, request: Request, sessi
 @app.post("/master/survey/{survey_id}/section/save")
 async def master_survey_section_save(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -16943,7 +17145,7 @@ async def master_survey_section_save(survey_id: int, request: Request, session_t
 @app.post("/master/survey/{survey_id}/section/{section_id}/delete")
 async def master_survey_section_delete(survey_id: int, section_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -16956,7 +17158,7 @@ async def master_survey_section_delete(survey_id: int, section_id: int, session_
 @app.post("/master/survey/{survey_id}/question/{question_id}/toggle")
 async def master_survey_question_toggle(survey_id: int, question_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     active = data.get("active", True)
@@ -16970,7 +17172,7 @@ async def master_survey_question_toggle(survey_id: int, question_id: int, reques
 @app.post("/master/survey/{survey_id}/question/{question_id}/delete")
 async def master_survey_question_delete(survey_id: int, question_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -16996,7 +17198,7 @@ async def master_survey_responses_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -17290,7 +17492,7 @@ async def master_survey_responses_request_resubmit(
     survey_id: int, request: Request, session_token: str = Cookie(default=None)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -17308,7 +17510,7 @@ async def master_survey_responses_request_resubmit(
 @app.post("/master/survey/{survey_id}/target-list/upload")
 async def master_survey_target_list_upload(survey_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     form = await request.form()
@@ -17366,7 +17568,7 @@ async def master_survey_target_list_upload(survey_id: int, request: Request, ses
 @app.post("/master/survey/upload-image")
 async def master_survey_upload_image(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     form = await request.form()
@@ -17427,7 +17629,7 @@ async def master_survey_upload_image(request: Request, session_token: str = Cook
 @app.post("/master/notice/upload-image")
 async def master_notice_upload_image(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notice-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
  
     form = await request.form()
@@ -17488,7 +17690,7 @@ async def master_notice_upload_image(request: Request, session_token: str = Cook
 @app.post("/master/survey/{survey_id}/target-list/clear")
 async def master_survey_target_list_clear(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
     conn = get_conn()
     conn.execute("DELETE FROM survey_target_list WHERE survey_id=?", (survey_id,))
@@ -17501,7 +17703,7 @@ async def master_survey_responses_delete(
     survey_id: int, request: Request, session_token: str = Cookie(default=None)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -17520,7 +17722,7 @@ async def master_survey_responses_export(
     survey_id: int, session_token: str = Cookie(default=None), filter_branch: str = ""
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "survey"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -17693,7 +17895,7 @@ async def master_webhook_send_log_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "webhook-send-log"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "webhook-send-log"):
         return RedirectResponse(url="/master", status_code=303)
@@ -17799,7 +18001,7 @@ async def master_login_history_page(
     date_filter: str = ""
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "login-history"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "login-history"):
         return RedirectResponse(url="/master", status_code=303)
@@ -17920,7 +18122,7 @@ async def master_login_history_page(
 @app.get("/master/branch-manage", response_class=HTMLResponse)
 async def master_branch_manage_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-manage"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "branch-manage"):
         return RedirectResponse(url="/master", status_code=303)
@@ -18184,7 +18386,7 @@ async def master_branch_manage_page(session_token: str = Cookie(default=None)):
 @app.post("/master/branch-manage/add")
 async def master_branch_manage_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     branch_name = data.get("branch_name", "").strip()
@@ -18213,7 +18415,7 @@ async def master_branch_manage_add(request: Request, session_token: str = Cookie
 @app.post("/master/branch-manage/delete")
 async def master_branch_manage_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     branch_code = data.get("branch_code", "").strip()
@@ -18228,7 +18430,7 @@ async def master_branch_manage_delete(request: Request, session_token: str = Coo
 @app.post("/master/branch-manage/update")
 async def master_branch_manage_update(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     branch_code = data.get("branch_code", "").strip()
@@ -18260,7 +18462,10 @@ async def master_branch_manage_permissions_get(login_id: str, session_token: str
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     current_perms = get_menu_permissions(login_id)
-    menus = [{"key": k, "label": v, "enabled": current_perms.get(k, True)} for k, v in MENU_DEFINITIONS.items()]
+    menus = [{"key": k, "label": v,
+              "enabled": (current_perms.get(k, True) if k in HQ_OPEN_MASTER_MENUS
+                          else bool(current_perms.get(k, False)))}
+             for k, v in MENU_DEFINITIONS.items()]
     templates = get_permission_templates()
 
     return JSONResponse(content={"menus": menus, "templates": templates})
@@ -18273,7 +18478,10 @@ async def master_branch_manage_permission_template_get(template_id: int, session
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     items = get_template_items(template_id)
-    menus = [{"key": k, "label": v, "enabled": items.get(k, True)} for k, v in MENU_DEFINITIONS.items()]
+    menus = [{"key": k, "label": v,
+              "enabled": (items.get(k, True) if k in HQ_OPEN_MASTER_MENUS
+                          else bool(items.get(k, False)))}
+             for k, v in MENU_DEFINITIONS.items()]
     return JSONResponse(content={"menus": menus})
 
 
@@ -18306,7 +18514,7 @@ async def master_branch_manage_permissions_save(request: Request, session_token:
 @app.get("/master/custom-channel", response_class=HTMLResponse)
 async def master_custom_channel_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -18550,7 +18758,7 @@ async def master_custom_channel_page(session_token: str = Cookie(default=None)):
 @app.post("/master/custom-channel/add")
 async def master_custom_channel_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     channel_name = data.get("channel_name", "").strip()
@@ -18570,7 +18778,7 @@ async def master_custom_channel_add(request: Request, session_token: str = Cooki
 @app.post("/master/custom-channel/delete")
 async def master_custom_channel_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     channel_id = data.get("channel_id")
@@ -18586,7 +18794,7 @@ async def master_custom_channel_delete(request: Request, session_token: str = Co
 @app.post("/master/custom-channel/broadcast")
 async def master_custom_channel_broadcast(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     channel_ids = data.get("channel_ids", [])
@@ -18616,7 +18824,7 @@ async def master_custom_channel_broadcast(request: Request, session_token: str =
 @app.post("/master/custom-channel/schedule/add")
 async def master_schedule_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     targets = data.get("targets", [])
@@ -18650,7 +18858,7 @@ async def master_schedule_add(request: Request, session_token: str = Cookie(defa
 @app.post("/master/custom-channel/schedule/toggle")
 async def master_schedule_toggle(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     schedule_id = data.get("schedule_id")
@@ -18665,7 +18873,7 @@ async def master_schedule_toggle(request: Request, session_token: str = Cookie(d
 @app.post("/master/custom-channel/schedule/delete")
 async def master_schedule_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     schedule_id = data.get("schedule_id")
@@ -19168,7 +19376,7 @@ def _eod_alert_candidates(lookback_days: int = 56) -> dict:
 async def master_test_eod_alert(request: Request, session_token: str = Cookie(default=None)):
     """긴급발주 알럿 테스트 발송 — 실제 계산 결과를 선택 채널로만 전송."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
@@ -19223,7 +19431,7 @@ async def master_test_eod_alert(request: Request, session_token: str = Cookie(de
 async def master_test_stocktake_announce(request: Request, session_token: str = Cookie(default=None)):
     """재고실사 진행 안내 테스트 — 선택 채널로 [테스트] 메시지 1건 발송."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
@@ -19244,7 +19452,7 @@ async def master_test_stocktake_announce(request: Request, session_token: str = 
 @app.post("/master/toggle-eod-alert")
 async def master_toggle_eod_alert(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19273,7 +19481,7 @@ async def master_toggle_eod_alert(session_token: str = Cookie(default=None)):
 async def master_toggle_eod_alert_test(session_token: str = Cookie(default=None)):
     """긴급발주 알림 테스트 모드 — ON이면 크론 발송이 지점 채널 대신 테스트 채널로 감."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19302,7 +19510,7 @@ async def master_toggle_eod_alert_test(session_token: str = Cookie(default=None)
 async def master_toggle_scan_probe(session_token: str = Cookie(default=None)):
     """스캔 화면 진단 로깅(scan_probe_log) on/off — system_settings['scan_probe_enabled']."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19331,7 +19539,7 @@ async def master_toggle_scan_probe(session_token: str = Cookie(default=None)):
 async def master_toggle_stocktake_notify(session_token: str = Cookie(default=None)):
     """재고실사 품목 선정 알림 on/off — system_settings['stocktake_notify_enabled']."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19479,7 +19687,7 @@ async def cron_send_eod_alert(authorization: str = Header(default="")):
 @app.post("/master/teams-webhook/test-unsubmitted-reminder")
 async def master_test_unsubmitted_reminder(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
@@ -19543,7 +19751,7 @@ async def master_test_unsubmitted_reminder(request: Request, session_token: str 
 @app.post("/master/teams-webhook/test-qr-raw-mismatch")
 async def master_test_qr_raw_mismatch(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
@@ -19595,7 +19803,7 @@ async def master_test_qr_raw_mismatch(request: Request, session_token: str = Coo
 @app.post("/master/teams-webhook/test-purchase-new")
 async def master_test_purchase_new(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=401, content={"detail": "인증 실패"})
 
     data = await request.json()
@@ -19637,7 +19845,7 @@ async def master_test_purchase_new(request: Request, session_token: str = Cookie
 @app.post("/master/toggle-unsubmitted-reminder")
 async def master_toggle_unsubmitted_reminder(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19664,7 +19872,7 @@ async def master_toggle_unsubmitted_reminder(session_token: str = Cookie(default
 @app.post("/master/toggle-qr-raw-mismatch-teams")
 async def master_toggle_qr_raw_mismatch_teams(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19691,7 +19899,7 @@ async def master_toggle_qr_raw_mismatch_teams(session_token: str = Cookie(defaul
 @app.post("/master/toggle-purchase-new-teams")
 async def master_toggle_purchase_new_teams(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -19718,7 +19926,7 @@ async def master_toggle_purchase_new_teams(session_token: str = Cookie(default=N
 @app.get("/master/notification-settings", response_class=HTMLResponse)
 async def master_notification_settings_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "notification-settings"):
         return RedirectResponse(url="/master", status_code=303)
@@ -19904,7 +20112,7 @@ async def master_notification_settings_page(session_token: str = Cookie(default=
 @app.get("/master/teams-webhook", response_class=HTMLResponse)
 async def master_teams_webhook_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
@@ -20556,7 +20764,7 @@ async def master_teams_webhook_page(session_token: str = Cookie(default=None)):
 @app.post("/master/teams-webhook/save")
 async def master_teams_webhook_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -20635,7 +20843,7 @@ async def master_teams_webhook_upload_file(request: Request, session_token: str 
     """메시지 첨부용 파일을 Supabase Storage 공개 버킷에 업로드하고 공개 URL 반환.
     Teams 웹훅은 실제 파일 첨부를 지원하지 않아 다운로드 링크 방식으로 제공한다."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     form = await request.form()
@@ -20693,7 +20901,7 @@ async def master_teams_webhook_upload_file(request: Request, session_token: str 
 @app.post("/master/teams-webhook/broadcast")
 async def master_teams_webhook_broadcast(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -20736,7 +20944,7 @@ async def master_teams_webhook_broadcast(request: Request, session_token: str = 
 @app.post("/master/teams-webhook/schedule/add")
 async def master_branch_schedule_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     branch_code = data.get("branch_code", "").strip()
@@ -20761,7 +20969,7 @@ async def master_branch_schedule_add(request: Request, session_token: str = Cook
 @app.get("/master/teams-webhook/schedule/list")
 async def master_branch_schedule_list(branch_code: str, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     conn = get_conn()
     rows = conn.execute(
@@ -20774,7 +20982,7 @@ async def master_branch_schedule_list(branch_code: str, session_token: str = Coo
 @app.post("/master/teams-webhook/schedule/toggle")
 async def master_branch_schedule_toggle(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     conn = get_conn()
@@ -20786,7 +20994,7 @@ async def master_branch_schedule_toggle(request: Request, session_token: str = C
 @app.post("/master/teams-webhook/schedule/edit")
 async def master_branch_schedule_edit(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     schedule_id = data.get("schedule_id")
@@ -20811,7 +21019,7 @@ async def master_branch_schedule_edit(request: Request, session_token: str = Coo
 @app.post("/master/teams-webhook/schedule/delete")
 async def master_branch_schedule_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     conn = get_conn()
@@ -20824,7 +21032,7 @@ async def master_branch_schedule_delete(request: Request, session_token: str = C
 @app.get("/master/teams-webhook/draft/list")
 async def master_draft_list(branch_code: str, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     conn = get_conn()
     rows = conn.execute(
@@ -20838,7 +21046,7 @@ async def master_draft_list(branch_code: str, session_token: str = Cookie(defaul
 @app.post("/master/teams-webhook/draft/save")
 async def master_draft_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     branch_code = data.get("branch_code", "").strip()
@@ -20866,7 +21074,7 @@ async def master_draft_save(request: Request, session_token: str = Cookie(defaul
 @app.post("/master/teams-webhook/draft/delete")
 async def master_draft_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "notification-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     draft_id = data.get("draft_id")
@@ -20882,7 +21090,7 @@ async def master_draft_delete(request: Request, session_token: str = Cookie(defa
 @app.get("/master/eval-criteria", response_class=HTMLResponse)
 async def eval_criteria_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "eval-criteria"):
         return RedirectResponse(url="/master", status_code=303)
@@ -21042,7 +21250,7 @@ async def eval_criteria_page(session_token: str = Cookie(default=None)):
 @app.post("/master/eval-criteria/add")
 async def eval_criteria_add(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     label = data.get("label", "").strip()
@@ -21066,7 +21274,7 @@ async def eval_criteria_add(request: Request, session_token: str = Cookie(defaul
 @app.post("/master/eval-criteria/{criteria_id}/info")
 async def eval_criteria_update_info(criteria_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     label = data.get("label", "").strip()
@@ -21087,7 +21295,7 @@ async def eval_criteria_update_info(criteria_id: int, request: Request, session_
 @app.post("/master/eval-criteria/{criteria_id}/delete")
 async def eval_criteria_delete(criteria_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -21110,7 +21318,7 @@ async def eval_criteria_delete(criteria_id: int, session_token: str = Cookie(def
 @app.post("/master/eval-criteria/{criteria_id}/toggle")
 async def eval_criteria_toggle(criteria_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     active = data.get("active", True)
@@ -21124,7 +21332,7 @@ async def eval_criteria_toggle(criteria_id: int, request: Request, session_token
 @app.post("/master/eval-criteria/{criteria_id}/option/add")
 async def eval_criteria_option_add(criteria_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     label = data.get("label", "").strip()
@@ -21150,7 +21358,7 @@ async def eval_criteria_option_add(criteria_id: int, request: Request, session_t
 @app.post("/master/eval-criteria/option/{option_id}/delete")
 async def eval_criteria_option_delete(option_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -21176,7 +21384,7 @@ async def eval_criteria_option_delete(option_id: int, session_token: str = Cooki
 @app.post("/master/eval-criteria/option/{option_id}/edit")
 async def eval_criteria_option_edit(option_id: int, request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "eval-criteria"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     label = data.get("label", "").strip()
@@ -21803,7 +22011,10 @@ async def master_page(session_token: str = Cookie(default=None)):
     def menu_allowed(key: str) -> bool:
         if user["role"] == "master":
             return True
-        return perms.get(key, True)
+        if key in HQ_OPEN_MASTER_MENUS:
+            return perms.get(key, True)
+        # master 전용 메뉴 — hq는 명시적 부여(enabled=1 행 존재) 시에만 표시
+        return key in perms and bool(perms[key])
 
     conn = get_conn()
     raw_count = conn.execute("SELECT COUNT(*) AS cnt FROM raw_inventory").fetchone()["cnt"]
@@ -22651,7 +22862,7 @@ async def master_db_admin_page(
     sort: str = "size",
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "db-admin"):
         return RedirectResponse(url="/login", status_code=303)
 
     import asyncio
@@ -22891,7 +23102,7 @@ async def master_data_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "data"):
         return RedirectResponse(url="/master", status_code=303)
@@ -23062,7 +23273,7 @@ async def master_data_add(
     init_quantity: int = Form(0)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return RedirectResponse(url="/login", status_code=303)
     branch_name = next(
         (b["branch_name"] for b in get_branches() if b["branch_code"] == branch_code), branch_code)
@@ -23107,9 +23318,11 @@ async def master_data_upload(
     file: UploadFile = File(...)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return RedirectResponse(url="/login", status_code=303)
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return RedirectResponse(url="/master/data?err=too_large", status_code=303)
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -23171,7 +23384,7 @@ async def master_data_delete_selected(
     session_token: str = Cookie(default=None)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return RedirectResponse(url="/login", status_code=303)
     form = await request.form()
     ids = form.getlist("selected_ids")
@@ -23189,7 +23402,7 @@ async def master_data_delete_selected(
 @app.post("/master/data/delete-all")
 async def master_data_delete_all(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return RedirectResponse(url="/login", status_code=303)
     conn = get_conn()
     conn.execute("DELETE FROM items")
@@ -23201,7 +23414,7 @@ async def master_data_delete_all(session_token: str = Cookie(default=None)):
 @app.get("/master/purchase-tracking", response_class=HTMLResponse)
 async def purchase_tracking_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "purchase-tracking"):
         return RedirectResponse(url="/master", status_code=303)
@@ -23380,7 +23593,7 @@ async def purchase_tracking_upload_records(
     file: UploadFile = File(...)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return {"success": 0, "skipped": 0, "errors": ["로그인이 필요합니다"]}
     return await _process_purchase_records_upload(file)
 
@@ -24282,7 +24495,7 @@ async def cron_snapshot_safety_stock(authorization: str = Header(default="")):
 @app.post("/master/purchase-order/safety-stock/tracking/capture")
 async def safety_stock_tracking_capture(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -24295,7 +24508,7 @@ async def safety_stock_tracking_capture(session_token: str = Cookie(default=None
 @app.post("/master/purchase-order/safety-stock/tracking/backfill-december")
 async def safety_stock_tracking_backfill_december(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -24337,7 +24550,7 @@ async def safety_stock_tracking_page(
     import html as _html
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -24485,7 +24698,7 @@ async def safety_stock_tracking_export(
     show: str = "order",
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -24660,7 +24873,7 @@ async def raw_upload_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-    if user["role"] != "master":
+    if not _master_menu_user(user, "data"):
         return RedirectResponse(url="/raw-branch", status_code=303)
 
     conn = get_conn()
@@ -24764,7 +24977,7 @@ async def purchase_tracking_upload_leadtime(
     file: UploadFile = File(...)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return {"success": 0, "skipped": 0, "errors": ["로그인이 필요합니다"]}
     return await _process_lead_time_upload(file)
 
@@ -24794,7 +25007,7 @@ async def purchase_order_product_settings_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "product-settings"):
         return RedirectResponse(url="/master", status_code=303)
@@ -25457,7 +25670,7 @@ async def purchase_order_product_settings_page(
 async def purchase_order_new_product_guide(session_token: str = Cookie(default=None)):
     """신규 상품 온보딩 — 유비플러스 동기화로 새 상품이 들어왔을 때 확인·설정할 항목 안내"""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "product-settings"):
         return RedirectResponse(url="/master", status_code=303)
@@ -25571,7 +25784,7 @@ async def purchase_order_settings_guide(
     """발주 규칙 설명 페이지 — 품번별로 실제 적용되는 예외 변수(소모품/미발주/리드타임/MOQ/월예외 등)를 시각화."""
     from html import escape as _esc
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "product-settings"):
         return RedirectResponse(url="/master", status_code=303)
@@ -25971,7 +26184,7 @@ def _po_unregistered_banner_html() -> str:
 async def purchase_order_product_master_register_new(request: Request, session_token: str = Cookie(default=None)):
     """미등록 상품 신규 등록 (필수값 서버 검증, 지점은 '본사' 고정, 이미 있는 품번은 거부)"""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -26164,7 +26377,7 @@ def _set_order_cycle(conn, row_ids, value, now):
 @app.post("/master/purchase-order/product-master/save")
 async def purchase_order_product_master_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -26266,7 +26479,7 @@ async def purchase_order_product_master_save(request: Request, session_token: st
 @app.post("/master/purchase-order/product-master/bulk-save")
 async def purchase_order_product_master_bulk_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -26363,7 +26576,7 @@ async def purchase_order_product_master_bulk_save(request: Request, session_toke
 async def purchase_order_product_master_bulk_apply(request: Request, session_token: str = Cookie(default=None)):
     """체크된 품목들에 리드타임/MOQ/최소 안전재고 값을 일괄 적용"""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -26424,7 +26637,7 @@ async def purchase_order_product_master_bulk_apply(request: Request, session_tok
 @app.post("/master/purchase-order/product-master/hide")
 async def purchase_order_product_master_hide(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -26448,7 +26661,7 @@ async def purchase_order_product_master_hide(request: Request, session_token: st
 async def purchase_order_product_master_unhide_item(request: Request, session_token: str = Cookie(default=None)):
     """품번 단위 숨김 해제 — 해당 item_code의 모든 product_master 행에 적용 (발주서 생성 전 검토용)."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -26472,7 +26685,7 @@ async def purchase_order_product_master_unhide_item(request: Request, session_to
 async def purchase_order_vendor_rule_save(request: Request, session_token: str = Cookie(default=None)):
     """거래처별 발주 방식 규칙 추가/수정 (신 모드 order_cycle_mode='new'에서만 적용)."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     vendor_name = (data.get("vendor_name") or "").strip()
@@ -26520,7 +26733,7 @@ async def purchase_order_vendor_rule_save(request: Request, session_token: str =
 @app.post("/master/purchase-order/vendor-rule/delete")
 async def purchase_order_vendor_rule_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     rule_id = data.get("id")
@@ -26536,7 +26749,7 @@ async def purchase_order_vendor_rule_delete(request: Request, session_token: str
 @app.post("/master/purchase-order/product-master/upload")
 async def purchase_order_product_master_upload(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "product-settings"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     form = await request.form()
@@ -26647,7 +26860,7 @@ def _po_resolve_item_code(conn, item_name: str) -> str:
 @app.get("/master/purchase-order/monthly-exception/list")
 async def purchase_order_monthly_exception_list(item_name: str, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-exceptions"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     conn = get_conn()
     item_code = _po_resolve_item_code(conn, item_name)
@@ -26667,7 +26880,7 @@ async def purchase_order_monthly_exception_list(item_name: str, session_token: s
 @app.post("/master/purchase-order/monthly-exception/save")
 async def purchase_order_monthly_exception_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-exceptions"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     item_name = (data.get("item_name") or "").strip()
@@ -26702,7 +26915,7 @@ async def purchase_order_monthly_exception_save(request: Request, session_token:
 async def purchase_order_eod_exception_list(item_code: str, session_token: str = Cookie(default=None)):
     """긴급발주 제외 지점 목록 — 마스터 전용"""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-exceptions"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     conn = get_conn()
     rows = conn.execute(
@@ -26716,7 +26929,7 @@ async def purchase_order_eod_exception_list(item_code: str, session_token: str =
 async def purchase_order_eod_exception_save(request: Request, session_token: str = Cookie(default=None)):
     """긴급발주 제외 지점 저장 — 마스터 전용. item_code 기준 전체 교체."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "branch-exceptions"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     data = await request.json()
     item_code = (data.get("item_code") or "").strip()
@@ -26749,7 +26962,7 @@ async def purchase_tracking_status_page(
     sort_dir: str = "desc"
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return RedirectResponse(url="/login", status_code=303)
     if _legacy_snapshots_retired():
         return HTMLResponse(content=render_page(_legacy_snapshot_retired_html("발주 추적"), user, "purchase-tracking"))
@@ -27080,7 +27293,7 @@ async def purchase_tracking_status_export(
     filter_deviation: str = ""
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return RedirectResponse(url="/login", status_code=303)
     if _legacy_snapshots_retired():
         return JSONResponse(status_code=410, content={"detail": "발주 추적 스냅샷 기능은 2026년 12월에 종료했습니다."})
@@ -27193,7 +27406,7 @@ async def purchase_tracking_history_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return RedirectResponse(url="/login", status_code=303)
     if _legacy_snapshots_retired():
         return HTMLResponse(content=render_page(_legacy_snapshot_retired_html("발주 추적 이력"), user, "purchase-tracking"))
@@ -27288,7 +27501,7 @@ async def raw_upload_ajax(
     file: UploadFile = File(...)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "data"):
         return {"success": 0, "skipped": 0, "errors": ["마스터 계정만 업로드할 수 있습니다"]}
     upload_result = await _process_raw_upload_master(file)
     _sync_item_names_by_code()
@@ -29404,7 +29617,7 @@ def _parse_sales_xlsx(contents: bytes):
 async def purchase_tracking_upload_sales(session_token: str = Cookie(default=None), file: UploadFile = File(...)):
     from datetime import timedelta
     user = get_session(session_token)
-    if not user or user["role"] != "master" or not has_menu_permission(user["login_id"], "purchase-tracking"):
+    if not user or not _master_menu_user(user, "purchase-tracking"):
         return JSONResponse(status_code=403, content={"success": 0, "skipped": 0, "errors": ["권한이 없습니다."]})
 
     filename = (file.filename or "").lower()
@@ -29413,6 +29626,8 @@ async def purchase_tracking_upload_sales(session_token: str = Cookie(default=Non
 
     try:
         contents = await file.read()
+        if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+            return JSONResponse(status_code=413, content={"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]})
         rows, skipped, header_row = _parse_sales_xlsx(contents)
         kst_now = _kst_now()
         cutoff = (kst_now - timedelta(days=SALES_RETENTION_DAYS)).strftime("%Y-%m-%d")
@@ -36349,6 +36564,8 @@ def _norm_purchase_datetime(s) -> str:
 async def _process_purchase_records_upload(file: UploadFile):
     """구매내역 엑셀 업로드 처리 — 헤더 2행, dedup UPSERT, 3개월 이전 데이터 자동 삭제"""
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return {"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]}
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -36555,6 +36772,8 @@ async def _process_lead_time_upload(file: UploadFile):
     ⚠️ 2026-08-07 확장: 기존 리드타임 전용 업로드에 단위(MOQ)/소모품종류 파싱 추가 (같은 상품내역 파일 재사용)
     """
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return {"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]}
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -37751,6 +37970,8 @@ async def _process_raw_upload_master(file: UploadFile):
        (기존 버그: source='master' 전체를 지워서 다른 지점 데이터가 0으로 변함)
     """
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return {"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]}
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -37924,6 +38145,8 @@ async def _process_raw_upload_master(file: UploadFile):
 
 async def _process_raw_upload(file: UploadFile, restrict_branch: Optional[str] = None):
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return {"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]}
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -38100,7 +38323,7 @@ async def raw_upload_clear(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
-    if user["role"] != "master":
+    if not _master_menu_user(user, "data"):
         return RedirectResponse(url="/raw-branch", status_code=303)
     conn = get_conn()
     conn.execute("DELETE FROM raw_inventory")
@@ -38303,7 +38526,7 @@ def _qr_init_data_rows(ws):
 @app.get("/master/qr-init", response_class=HTMLResponse)
 async def qr_init_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qr-init"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "qr-init"):
         return RedirectResponse(url="/master", status_code=303)
@@ -38373,10 +38596,12 @@ async def qr_init_upload_ajax(
     file: UploadFile = File(...)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qr-init"):
         return {"success": 0, "skipped": 0, "errors": ["로그인이 필요합니다"]}
 
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return {"success": 0, "skipped": 0, "errors": ["파일이 너무 큽니다(30MB 초과)."]}
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -38440,10 +38665,12 @@ async def qr_init_upload(
 ):
     """구버전 호환용 - 폼 제출 방식 (리다이렉트만)"""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "qr-init"):
         return RedirectResponse(url="/login", status_code=303)
 
     contents = await file.read()
+    if len(contents) > UPLOAD_MAX_SINGLE_BYTES:
+        return RedirectResponse(url="/master/qr-init", status_code=303)
     import io
     wb = openpyxl.load_workbook(io.BytesIO(contents), data_only=True)
     ws = wb.active
@@ -39252,13 +39479,15 @@ async def _po_verify_read_upload(f):
     if not getattr(f, "filename", ""):
         return None
     data = await f.read()
+    if len(data) > UPLOAD_MAX_SINGLE_BYTES:
+        raise ValueError("파일이 너무 큽니다(30MB 초과).")
     return data or None
 
 
 @app.get("/master/purchase-order/verify", response_class=HTMLResponse)
 async def purchase_order_verify_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-order-verify"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "purchase-order-verify"):
         return RedirectResponse(url="/master", status_code=303)
@@ -39272,7 +39501,7 @@ async def purchase_order_verify_run(
     monthly_file: UploadFile = File(None)
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-order-verify"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "purchase-order-verify"):
         return RedirectResponse(url="/master", status_code=303)
@@ -39332,7 +39561,7 @@ async def purchase_order_verify_export(
     from urllib.parse import quote
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "purchase-order-verify"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "purchase-order-verify"):
         return RedirectResponse(url="/master", status_code=303)
@@ -39365,7 +39594,7 @@ async def master_qr_generate_bulk(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
-    if user["role"] != "master":
+    if not _master_menu_user(user, "qr-init"):
         branch_code = user["branch_code"]  # 지점 계정은 본인 지점 QR만 생성 가능
 
     conn = get_conn()
@@ -39716,7 +39945,7 @@ async def safety_stock_compare_page(
     import json as _json
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -39905,7 +40134,7 @@ async def safety_stock_compare_apply(request: Request, session_token: str = Cook
     from datetime import date as _date
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -40061,7 +40290,7 @@ async def safety_stock_compare_export(
     from openpyxl.utils import get_column_letter
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -40155,7 +40384,7 @@ async def safety_stock_page(
     from html import escape as _esc
 
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "safety-stock"):
         return RedirectResponse(url="/master", status_code=303)
@@ -40471,7 +40700,7 @@ async def safety_stock_page(
 @app.post("/master/purchase-order/safety-stock/save")
 async def safety_stock_save(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -40510,7 +40739,7 @@ async def safety_stock_upload(request: Request, session_token: str = Cookie(defa
     """고정 컬럼 위치 기반 파싱: B=지점(idx1) D=상품명(idx3) E=품번(idx4) J=지점설정재고(idx9)
     1행=제목, 2행=헤더, 3행부터 데이터."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     form = await request.form()
@@ -40571,7 +40800,7 @@ async def safety_stock_upload(request: Request, session_token: str = Cookie(defa
 @app.post("/master/purchase-order/safety-stock/delete")
 async def safety_stock_delete(request: Request, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     data = await request.json()
@@ -40592,7 +40821,7 @@ async def safety_stock_delete(request: Request, session_token: str = Cookie(defa
 @app.post("/master/purchase-order/safety-stock/delete-all")
 async def safety_stock_delete_all(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "safety-stock"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
 
     conn = get_conn()
@@ -40708,7 +40937,7 @@ async def cron_failure_log_page(
     date_filter: str = ""
 ):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "cron-failure-log"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "cron-failure-log"):
         return RedirectResponse(url="/master", status_code=303)
@@ -40896,7 +41125,7 @@ def _hours_ago(ts):
 @app.get("/master/cron-manage", response_class=HTMLResponse)
 async def master_cron_manage_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "cron-manage"):
         return RedirectResponse(url="/login", status_code=303)
     if not has_menu_permission(user["login_id"], "cron-manage"):
         return RedirectResponse(url="/master", status_code=303)
@@ -41225,7 +41454,7 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
 async def master_cron_manage_run(request: Request, session_token: str = Cookie(default=None)):
     """외부 데이터 수신 크론 수동 실행 (마스터 전용). 실제 크론과 동일한 함수를 직접 호출한다."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -41339,7 +41568,7 @@ CRON_TOGGLEABLE_JOBS = tuple(j[0] for j in CRON_MANAGE_JOBS)
 async def master_cron_manage_toggle(request: Request, session_token: str = Cookie(default=None)):
     """외부 데이터 수신 크론의 자동 실행 on/off (마스터 전용). system_settings에 저장."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -41374,7 +41603,7 @@ CRON_SOURCE_JOBS = ("sync-payment-records", "sync-payment-latest", "sync-sales-r
 async def master_cron_manage_source_url(request: Request, session_token: str = Cookie(default=None)):
     """외부 데이터 수신 주소 변경 (마스터 전용). url이 비어 있으면 기본값으로 초기화."""
     user = get_session(session_token)
-    if not user or user["role"] != "master":
+    if not user or not _master_menu_user(user, "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
     if not has_menu_permission(user["login_id"], "cron-manage"):
         return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
@@ -43051,6 +43280,8 @@ async def statement_check_upload(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
     data = await file.read()
+    if len(data) > UPLOAD_MAX_SINGLE_BYTES:
+        return RedirectResponse(url="/master/statement-check?err=" + _stmt_esc("파일이 너무 큽니다(30MB 초과). 파일을 나눠서 올려주세요."), status_code=303)
     fname = file.filename or ""
     uid, err, n = _stmt_import_file(
         fname, data, vendor, month,
@@ -43076,10 +43307,22 @@ async def statement_check_upload_zip(
     if not user:
         return RedirectResponse(url="/login", status_code=303)
     data = await file.read()
+    if len(data) > ZIP_UPLOAD_MAX_BYTES:
+        return RedirectResponse(url="/master/statement-check?err=" + _stmt_esc("ZIP 파일이 너무 큽니다(40MB 초과). 나눠서 올려주세요."), status_code=303)
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except Exception as e:
         return RedirectResponse(url="/master/statement-check?err=" + _stmt_esc(f"ZIP 열기 실패: {e}"), status_code=303)
+    # zip bomb 차단 — 압축 해제 후 크기/파일 수는 읽기 전에 헤더만으로 검사한다
+    entries = [i for i in zf.infolist() if not i.is_dir()]
+    if len(entries) > ZIP_MAX_ENTRIES:
+        zf.close()
+        return RedirectResponse(url="/master/statement-check?err=" + _stmt_esc(f"ZIP 안 파일이 너무 많습니다({len(entries)}개 — {ZIP_MAX_ENTRIES}개 이하로 나눠주세요)."), status_code=303)
+    total_unc = sum(int(i.file_size or 0) for i in entries)
+    biggest = max((int(i.file_size or 0) for i in entries), default=0)
+    if total_unc > ZIP_MAX_TOTAL_UNCOMPRESSED or biggest > ZIP_MAX_FILE_UNCOMPRESSED:
+        zf.close()
+        return RedirectResponse(url="/master/statement-check?err=" + _stmt_esc("ZIP 압축 해제 크기가 허용 범위를 초과합니다(비정상 압축 파일 가능)."), status_code=303)
     branch_names = [b["branch_name"] for b in get_branches(branch_type=None) if b.get("branch_name")]
     products = _stmt_products()
     ok = skipped = failed = dup = 0
