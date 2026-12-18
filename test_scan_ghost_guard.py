@@ -242,6 +242,90 @@ class ScanGhostGuardTest(unittest.TestCase):
                 self.assertEqual(main._scan_night_gate_active(), expected, f"hour={hour}")
 
 
+    # ---- 연속 스캔 속도 제한 (2026-12-18) ----
+    # 유령 실측 근거: 김해점 05:56 서로 다른 4개 품목이 1초 간격 연속 OUT — 사람은 물리적으로 불가능.
+
+    def _insert_other_item(self):
+        conn = self._connect()
+        conn.execute("INSERT INTO items (branch_code, branch_name, item_name, item_code) VALUES ('김해점', '김해점', '다른수의', 'TEST01-000002')")
+        conn.execute("INSERT INTO inventory (branch_code, item_name, item_code, quantity, last_updated) VALUES ('김해점', '다른수의', 'TEST01-000002', 5, '2026-12-18T00:00:00')")
+        conn.commit()
+        conn.close()
+
+    def _insert_scan_log_row(self, item_code, seconds_ago, client_ip="testclient"):
+        conn = self._connect()
+        conn.execute(
+            "INSERT INTO scan_log (branch_code, branch_name, item_name, item_code, scan_type, result_quantity, scanned_at, client_ip, request_id) VALUES (?, ?, ?, ?, 'OUT', 9, ?, ?, ?)",
+            ("김해점", "김해점", "수의", item_code, (datetime.now() - timedelta(seconds=seconds_ago)).isoformat(), client_ip, "g" * 32),
+        )
+        conn.commit()
+        conn.close()
+
+    def test_speed_burst_prompts_without_apply(self):
+        """다른 품목이 1초 전 같은 IP에서 반영됐으면 속도 확인으로만 넘기고 반영하지 않는다."""
+        self._insert_other_item()
+        self._insert_scan_log_row("TEST01-000002", seconds_ago=1)
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp.headers.get("location", "").startswith("/scan/dup?token="), resp.headers.get("location"))
+        pendings = self._query("SELECT * FROM scan_pending_confirm")
+        self.assertEqual(len(pendings), 1)
+        self.assertEqual(pendings[0]["reason"], "speed")
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE item_code='TEST01-000001'")), 0)
+
+    def test_normal_pace_is_not_speed(self):
+        """다른 품목이라도 5초 전이면 정상 반영 — 속도 제한은 정상 작업 속도를 막지 않는다."""
+        self._insert_other_item()
+        self._insert_scan_log_row("TEST01-000002", seconds_ago=5)
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+        pendings = self._query("SELECT * FROM scan_pending_confirm")
+        self.assertEqual(pendings[0]["reason"], "apply")
+
+    def test_same_item_rapid_is_dup_not_speed(self):
+        """같은 품목 빠른 연속은 속도가 아니라 중복 사유가 우선 — 문구가 정확해야 운영자가 판단 가능."""
+        self._insert_scan_log_row("TEST01-000001", seconds_ago=1)
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+        pendings = self._query("SELECT * FROM scan_pending_confirm")
+        self.assertEqual(pendings[0]["reason"], "dup")
+
+    def test_speed_not_triggered_by_other_ip(self):
+        """다른 IP의 빠른 스캔은 속도 제한에 걸리지 않는다 — 같은 매장 여러 직원 폰 오탐 방지."""
+        self._insert_other_item()
+        self._insert_scan_log_row("TEST01-000002", seconds_ago=1, client_ip="1.2.3.4")
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+        pendings = self._query("SELECT * FROM scan_pending_confirm")
+        self.assertEqual(pendings[0]["reason"], "apply")
+
+    def test_confirm_auto_skips_speed_race(self):
+        """토큰 발급 후 다른 품목이 먼저 반영되면 auto confirm은 반영하지 않는다(버스트 유령 차단)."""
+        self._insert_other_item()
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+            self._insert_scan_log_row("TEST01-000002", seconds_ago=0)
+            resp2 = self._confirm(token, auto="1")
+        self.assertIn("연속 스캔 건너뜀", resp2.text)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE item_code='TEST01-000001'")), 0)
+        # 토큰은 소진 — 재시도 루프 방지
+        self.assertEqual(len(self._query("SELECT * FROM scan_pending_confirm")), 0)
+
+    def test_confirm_manual_speed_applies(self):
+        """사람이 직접 확인(auto=0)하면 속도 사유여도 반영 — 빠른 정상 작업은 계속 가능."""
+        self._insert_other_item()
+        self._insert_scan_log_row("TEST01-000002", seconds_ago=1)
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+            resp2 = self._confirm(token, auto="0")
+        self.assertTrue(resp2.headers.get("location", "").startswith("/scan/done?rid="), resp2.headers.get("location"))
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE item_code='TEST01-000001'")), 1)
+
+
 class ScanDupPageTest(unittest.TestCase):
     """확인 화면(/scan/dup)의 사유별 문구 분기 — 토큰을 직접 심고 화면을 열어 검증."""
 
@@ -307,6 +391,20 @@ class ScanDupPageTest(unittest.TestCase):
         resp = self.client.get(f"/scan/dup?token={token}")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("만료된 요청", resp.text)
+
+
+
+    def test_speed_reason_shows_speed_wording(self):
+        """속도 사유 확인 화면은 연속 스캔 문구를 보여준다."""
+        conn = self._connect()
+        conn.execute(
+            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("s" * 32, "김해점", "TEST01-000001", "OUT", "speed", datetime.now().isoformat()),
+        )
+        conn.commit()
+        conn.close()
+        resp = self.client.get("/scan/dup?token=" + "s" * 32)
+        self.assertIn("연속 스캔 확인", resp.text)
 
 
 if __name__ == "__main__":

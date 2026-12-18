@@ -12488,8 +12488,11 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         (branch_code, item_code, scan_type, dup_cutoff)
     ).fetchone()
 
+    scan_client_ip = request.client.host if request.client else ""
     if recent_dup:
         reason, outcome = "dup", "DUP_PROMPT"
+    elif _scan_speed_hit(conn, branch_code, item_code, scan_client_ip):
+        reason, outcome = "speed", "SPEED_PROMPT"
     elif _scan_night_gate_active():
         reason, outcome = "night", "NIGHT_PROMPT"
     else:
@@ -12605,6 +12608,19 @@ async def scan_dup(request: Request, token: str, manual: str = ""):
             f"휴대폰 화면 복원 등으로 스캔이 저절로 다시 실행되는 경우가 있어<br>"
             f"한 번 더 확인합니다.<br>"
             f"<b>방금 실제로 QR을 스캔해 {action_label} 처리하는 것이 맞습니까?</b>"
+        )
+        yes_label = "맞습니다"
+        yes_sub = f"{action_label} 처리"
+        no_label = "아니요"
+        no_sub = "처리하지 않음"
+    elif reason == "speed":
+        # 연속 스캔 속도 제한 — 기계 재생(탭 일괄 복원)은 사람이 탭하지 않으므로 여기서 멈춘다.
+        head_title = "연속 스캔 확인"
+        head_icon = "⚡"
+        question_html = (
+            f"다른 상품을 스캔한 지 2초도 되지 않았습니다.<br>"
+            f"휴대폰 화면 복원 등으로 스캔이 저절로 연속 실행되는 경우가 있어 확인합니다.<br>"
+            f"<b>방금 실제로 QR을 연속으로 스캔한 것이 맞습니까?</b>"
         )
         yes_label = "맞습니다"
         yes_sub = f"{action_label} 처리"
@@ -12740,11 +12756,14 @@ def _scan_confirm_core(request: Request, request_id: str, scan_cid: str, is_new_
     scan_type = row["scan_type"]
     reason = str(row["reason"] or "")
 
-    # 지점+품번+구분 단위 직렬화 — 같은 상품의 동시 반영은 lock 뒤에서 순서대로 중복 재검사를 받는다.
+    # 지점 단위 직렬화 — 같은 지점의 동시 반영은 lock 뒤에서 순서대로 중복/속도 재검사를 받는다.
+    # 품목 단위로 잡으면 서로 다른 품목의 유령 버스트(1초 간격 연속)가 동시에 검사를 통과할 수 있어
+    # 지점 단위로 잡는다. 지점당 하루 최대 수십 건이라 직렬화 비용은 무시할 수준이고,
+    # 트랜잭션당 lock 1개라 데드락은 없다.
     if USE_POSTGRES:
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(?))",
-            (f"scanq|{branch_code}|{item_code}|{scan_type}",)
+            (f"scanq|{branch_code}",)
         )
 
     dup_cutoff = (datetime.now() - timedelta(minutes=1)).isoformat()
@@ -12766,6 +12785,20 @@ def _scan_confirm_core(request: Request, request_id: str, scan_cid: str, is_new_
         resp = _scan_reject_page(
             "이미 반영된 스캔",
             "같은 상품이 방금 이미 처리되었습니다.<br>2개를 처리하려면 QR을 다시 스캔하고 확인을 눌러주세요."
+        )
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
+
+    scan_client_ip = request.client.host if request.client else ""
+    if auto and (reason == "speed" or _scan_speed_hit(conn, branch_code, item_code, scan_client_ip)):
+        # 자동 진행인데 다른 품목이 막 반영됐거나 속도 사유 토큰 — 사람이 물리적으로 불가능한
+        # 속도라 기계 재생으로 간주. speed 토큰은 사람 확인(auto=0) 전용이라 auto는 무조건 차단.
+        conn.execute("DELETE FROM scan_pending_confirm WHERE token=?", (token,))
+        conn.commit()
+        conn.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "CONFIRM_SPEED_SKIP", scan_cid)
+        resp = _scan_reject_page(
+            "연속 스캔 건너뜀",
+            "다른 상품이 방금 처리되어 이번 스캔은 반영하지 않았습니다.<br>실제 스캔이라면 QR을 다시 스캔하고 확인을 눌러주세요."
         )
         return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
@@ -12857,6 +12890,27 @@ def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_ty
 # 배경(2026-12-18): 마감 후 심야 시간대에 브라우저 탭 복원/미리보기가 스캔 주소를 재요청해
 # 아무도 없는 시간에 재고가 빠지는 유령 스캔이 다수 관측됐다(김해점 05:56 4건/4초 연속 반영 등).
 # 확인 화면은 읽기 전용이라 사람이 직접 '맞습니다'를 눌러야만 반영된다.
+# 연속 스캔 속도 제한 — 같은 지점+IP에서 '서로 다른' 품목이 이 시간(초) 안에 연속 반영되면
+# 기계 재생(탭 일괄 복원/미리보기) 의심. 사람은 다른 상품의 QR을 조준·인식하는 데 물리적으로
+# 2~3초 이상 걸리므로 2초 미만 연속은 사실상 불가능하다. 같은 품목 연속은 중복 검사가 별도로 담당.
+# 유령 실측 근거: 2026-12-18 05:56 김해점 서로 다른 4개 품목이 1초 간격 연속 OUT 반영.
+SCAN_SPEED_LIMIT_SECONDS = 2
+
+
+def _scan_speed_hit(conn, branch_code: str, item_code: str, client_ip: str) -> bool:
+    """같은 지점+IP에서 다른 품목이 SCAN_SPEED_LIMIT_SECONDS 초 안에 반영된 적이 있는지.
+    문자열 ISO 타임스탬프 비교는 같은 형식끼리는 사전순=시간순이라 그대로 쓴다."""
+    from datetime import timedelta as _td
+    cutoff = (datetime.now() - _td(seconds=SCAN_SPEED_LIMIT_SECONDS)).isoformat()
+    row = conn.execute(
+        "SELECT id FROM scan_log "
+        "WHERE branch_code=? AND client_ip=? AND item_code<>? AND scanned_at > ? "
+        "ORDER BY scanned_at DESC LIMIT 1",
+        (branch_code, client_ip or "", item_code, cutoff)
+    ).fetchone()
+    return bool(row)
+
+
 SCAN_NIGHT_GATE_HOURS = (0, 1, 2, 3, 4, 5)
 
 

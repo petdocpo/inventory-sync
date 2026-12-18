@@ -88,6 +88,15 @@
 - 참고: 구매 롤업은 dirty 표시 경로가 없어(판매만 `mark_sales_rollup_dirty`) 현재/직전 월 안전망 재계산에 의존한다. 과거 월 구매 원본이 수정되면 수동으로 `/api/cron/rollup-monthly-actuals?months=YYYY-MM` 호출이 필요하다.
 - **미해결 운영 이슈(사용자 확인 필요)**: 판매/결제 수신 크론 4개가 꺼진 상태라 sales_records는 12-15까지, payment_records는 12-16 ~17시까지에서 멈춰 있다. S3는 12-16 14:00 KST경부터 403이 지속 중(파일 미존재/권한 문제 — PC 측 추출 프로그램 중단 추정). 크론을 다시 켤지, PC 수집 경로를 복구할지 사용자 결정이 필요하다.
 
+## 유령 스캔 구조적 차단 + 연속 스캔 속도 제한 (2026-12-18, 0ded46a/b33f593 계열 — push 보류)
+
+- `/scan` GET은 절대 재고를 바꾸지 않는다. 1회용 토큰만 발급하고, 실제 반영은 `POST /scan/confirm`에서 토큰 원자 소진(DELETE...RETURNING) + pg advisory lock(`scanq|{branch_code}` 지점 단위) + 반영 직전 중복/속도/심야 재검사를 통과해야 한다.
+- 프리페치/미리보기 헤더(Sec-Purpose/Purpose/X-Purpose/X-moz)는 503 거부. 확인 화면은 reason='apply'일 때만 JS 자동 POST하고 dup/night/speed는 사람 확인(탭) 화면이다.
+- `SCAN_SPEED_LIMIT_SECONDS = 2`: 같은 지점+IP에서 서로 다른 품목이 2초 안에 연속 반영되면 기계 재생(탭 일괄 복원) 의심 — 사람은 다른 QR 조준에 물리적으로 2초 이상 걸린다. 근거: 김해점 05:56 서로 다른 4개 품목 1초 간격 유령 버스트. 같은 품목 연속은 중복 검사(1분)가 담당하고 dup 사유가 우선한다. QR 시트 고속 입고 운영이 생기면 이 값/로직 재검토 필요.
+- reason 값: apply(정상 자동) / dup(1분 내 동일 품목) / speed(연속 속도) / night(심야 00~06시). scan_view_log outcome도 SPEED_PROMPT/CONFIRM_SPEED_SKIP 추가.
+- 레거시 POST /scan은 `LEGACY_POST_SCAN_ENABLED=True` + 서명 필수로 잠겨 있고, scan_view_log에 LEGACY_UNSIGNED_SCAN 실사용이 14일간 0건이면 False로 바꿔 410 처리 예정. SCAN_SERVICE_MARKER="2"로 신/구 트래픽 구분.
+- scan_pending_confirm 고아 토큰은 cleanup-old-data가 1일 후 삭제한다.
+
 ## 후속 작업 (2026-12-17 사용자 인계 — 다음 세션에서 진행)
 
 1. ~~**rollup_dirty_month 2026-12 미처리 확인**~~ — 완료(위 섹션 참조).
