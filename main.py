@@ -4531,22 +4531,25 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     menu_html = ""
     submenu_popups_html = ""
     for key, href, icon, label, submenu in menus:
-        is_active = "background:#1E2761;color:white;" if (active == key or active in menu_active_keys.get(key, ())) else "color:#555;"
+        active_item = active == key or active in menu_active_keys.get(key, ())
+        is_active = "background:#1E2761;color:white;" if active_item else "color:#555;"
         if submenu:
             menu_html += f"""
-        <div onclick="toggleSubmenu('{key}')" style="flex:1;text-align:center;padding:8px 0;
-           cursor:pointer;font-size:12px;{is_active}border-radius:8px;position:relative;">
-          <div style="font-size:20px;">{icon}</div>
+        <button type="button" data-submenu-trigger="{key}" onclick="toggleSubmenu('{key}')"
+           aria-haspopup="true" aria-expanded="false" aria-controls="submenu-{key}"
+           style="flex:1;text-align:center;padding:8px 0;
+           cursor:pointer;font-size:12px;{is_active}border-radius:8px;position:relative;border:none;font-family:inherit;">
+          <div style="font-size:20px;" aria-hidden="true">{icon}</div>
           <div>{label}</div>
-        </div>
+        </button>
             """
             sub_items_html = "".join(
-                f'<a href="{sub_href}" style="display:block;padding:10px 16px;color:white;'
+                f'<a href="{sub_href}" role="menuitem" style="display:block;padding:10px 16px;color:white;'
                 f'text-decoration:none;font-size:13px;border-bottom:1px solid rgba(255,255,255,0.15);">{sub_label}</a>'
                 for sub_label, sub_href in submenu
             )
             submenu_popups_html += f"""
-        <div id="submenu-{key}" style="display:none;position:fixed;bottom:64px;
+        <div id="submenu-{key}" role="menu" aria-label="{label}" style="display:none;position:fixed;bottom:64px;
              left:50%;transform:translateX(-50%);background:#1E2761;border-radius:10px;
              box-shadow:0 2px 12px rgba(0,0,0,0.25);min-width:160px;z-index:200;overflow:hidden;">
           {sub_items_html}
@@ -4554,10 +4557,11 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             """
         else:
             ext_attr = ' target="_blank" rel="noopener"' if str(href).startswith("http") else ""
+            current_attr = ' aria-current="page"' if active_item else ""
             menu_html += f"""
-        <a href="{href}"{ext_attr} style="flex:1;text-align:center;padding:8px 0;
+        <a href="{href}"{ext_attr}{current_attr} style="flex:1;text-align:center;padding:8px 0;
            text-decoration:none;font-size:12px;{is_active}border-radius:8px;">
-          <div style="font-size:20px;">{icon}</div>
+          <div style="font-size:20px;" aria-hidden="true">{icon}</div>
           <div>{label}</div>
         </a>
             """
@@ -4567,7 +4571,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     desc_edit_html = _PAGE_DESC_EDIT_HTML if (is_master and _desc_keys) else ""
 
     _page_html = f"""
-    <html><head>
+    <html lang="ko"><head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>재고 관리 시스템</title>
@@ -4669,20 +4673,25 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         .bottomnav {{ position:fixed;bottom:0;left:0;right:0;
                      background:white;border-top:1px solid #eee;
                      display:flex;padding:6px 8px;z-index:100; }}
+        .bottomnav button {{ font:inherit;background:transparent;border:none; }}
+        .skip-link {{ position:fixed;left:12px;top:-48px;z-index:500;background:#1E2761;color:white;
+                      padding:8px 12px;border-radius:8px;text-decoration:none;transition:top .15s ease; }}
+        .skip-link:focus {{ top:8px; }}
       </style>
     </head>
     <body>
-      <div class="topbar">
+      <a class="skip-link" href="#mainContent">본문 바로가기</a>
+      <header class="topbar">
         <span style="font-weight:bold;">📦 재고 관리 시스템 <span class="tb-ver" style="font-size:10px;font-weight:normal;opacity:.75;">v{app.version}</span>{role_badge}</span>
         <div style="display:flex;align-items:center;">
           {inquiry_link}{guide_link}{hdr_settings_btn}
           <a href="/my-security" style="color:#aaa;font-size:13px;text-decoration:none;margin-right:10px;">🔐 기기</a>
           <a href="/logout" style="color:#aaa;font-size:13px;text-decoration:none;">로그아웃</a>
         </div>
-      </div>
+      </header>
       {hdr_settings_dd}
       {view_banner_html}{guide_banner_html}
-      <div class="content">{content}</div>
+      <main class="content" id="mainContent" tabindex="-1">{content}</main>
       {desc_edit_html}{guide_panel_html}
       <div id="noticePopupOverlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;
            background:rgba(0,0,0,0.5);z-index:300;"></div>
@@ -4703,7 +4712,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
       <div id="submenuOverlay" onclick="closeAllSubmenus()" style="display:none;position:fixed;
            top:0;left:0;right:0;bottom:0;z-index:150;"></div>
       {submenu_popups_html}
-      <nav class="bottomnav">{menu_html}</nav>
+      <nav class="bottomnav" aria-label="주요 메뉴">{menu_html}</nav>
       <script>
         function toggleHdrSettings(e) {{
           if (e) {{ e.stopPropagation(); }}
@@ -4741,7 +4750,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         function toggleSubmenu(key) {{
           var target = document.getElementById('submenu-' + key);
           var overlay = document.getElementById('submenuOverlay');
-          var trigger = document.querySelector('[onclick="toggleSubmenu(\\'' + key + '\\')"]');
+          var trigger = document.querySelector('[data-submenu-trigger="' + key + '"]');
           var isOpen = target.style.display === 'block';
           closeAllSubmenus();
           if (!isOpen && trigger) {{
@@ -4749,13 +4758,22 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             target.style.left = (rect.left + rect.width / 2) + 'px';
             target.style.transform = 'translateX(-50%)';
             target.style.display = 'block';
+            trigger.setAttribute('aria-expanded', 'true');
             overlay.style.display = 'block';
           }}
         }}
         function closeAllSubmenus() {{
           document.querySelectorAll('[id^="submenu-"]').forEach(function(el) {{ el.style.display = 'none'; }});
+          document.querySelectorAll('[data-submenu-trigger]').forEach(function(el) {{ el.setAttribute('aria-expanded', 'false'); }});
           document.getElementById('submenuOverlay').style.display = 'none';
         }}
+        document.addEventListener('keydown', function(e) {{
+          if (e.key === 'Escape') {{
+            closeAllSubmenus();
+            var dd = document.getElementById('hdrSettingsDD');
+            if (dd) dd.style.display = 'none';
+          }}
+        }});
 
         var noticePopupQueue = [];
         async function checkNoticePopup() {{
@@ -4802,8 +4820,23 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
       </script>
       <script>
       (function() {{
+        var nav = document.querySelector('.bottomnav');
+        var current = nav && nav.querySelector('[aria-current="page"],[style*="background:#1E2761"]');
+        if (current) {{
+          requestAnimationFrame(function() {{
+            try {{ current.scrollIntoView({{block:'nearest', inline:'center'}}); }} catch(e) {{}}
+          }});
+        }}
+      }})();
+      (function() {{
         // 모바일 가로스크롤을 위해 모든 table을 스크롤 컨테이너로 자동 래핑
         document.querySelectorAll('table').forEach(function(table) {{
+          var mobileWide = window.matchMedia('(max-width: 768px)').matches;
+          var colCount = table.querySelectorAll('thead tr:first-child th, thead tr:first-child td').length;
+          if (mobileWide && colCount >= 6 && !table.style.minWidth) {{
+            table.style.minWidth = Math.max(560, colCount * 88) + 'px';
+            if (!table.style.tableLayout) table.style.tableLayout = 'fixed';
+          }}
           if (table.parentElement && table.parentElement.classList.contains('table-scroll-wrap')) return;
           var wrap = document.createElement('div');
           wrap.className = 'table-scroll-wrap';
@@ -21341,7 +21374,7 @@ async def ui_preview(request: Request, on: str = "", off: str = "", d: str = "",
     from fastapi.responses import HTMLResponse as _HR
     resp = _HR(content=ui_v2.preview_page_html(
         ui_v2.ui_v2_enabled(cookies=request.cookies),
-        os.getenv("UI_V2_MODE", "off")))
+        os.getenv("UI_V2_MODE", "on")))
     secure = request.url.scheme == "https"
     if on == "1":
         resp.set_cookie("ui_v2_preview", "1", max_age=30 * 86400, path="/", samesite="lax", secure=secure)
@@ -21482,6 +21515,15 @@ ACCORDION_CSS_JS = """
       body.classList.add('open');
       header.classList.add('open');
     }
+  }
+  function setAllAccordions(open) {
+    document.querySelectorAll('.accordion-group').forEach(function(group) {
+      const header = group.querySelector('.accordion-header');
+      const body = group.querySelector('.accordion-body');
+      if (!header || !body) return;
+      header.classList.toggle('open', open);
+      body.classList.toggle('open', open);
+    });
   }
 </script>
 """
@@ -22056,13 +22098,14 @@ async def master_page(session_token: str = Cookie(default=None)):
         if not cards:
             return ""
         cards_html = "".join(cards)
+        open_cls = " open" if group_id == "shortcut" else ""
         return f"""
     <div class="accordion-group">
-      <div class="accordion-header" id="acc-header-{group_id}" onclick="toggleAccordion('{group_id}')">
+      <div class="accordion-header{open_cls}" id="acc-header-{group_id}" onclick="toggleAccordion('{group_id}')">
         <span>{title}</span>
         <span class="accordion-arrow">▶</span>
       </div>
-      <div class="accordion-body" id="acc-body-{group_id}">
+      <div class="accordion-body{open_cls}" id="acc-body-{group_id}">
         <div class="accordion-cards-grid">
           {cards_html}
         </div>
@@ -22081,7 +22124,13 @@ async def master_page(session_token: str = Cookie(default=None)):
 
     content = f"""
     {ACCORDION_CSS_JS}
-    <h2 style="margin-bottom:16px;">⚙️ 마스터 관리</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+      <h2 style="margin:0;">⚙️ 마스터 관리</h2>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn" style="font-size:12px;padding:6px 11px;" onclick="setAllAccordions(true)">모두 열기</button>
+        <button type="button" class="btn" style="font-size:12px;padding:6px 11px;background:#EEF1F5;color:#445064;" onclick="setAllAccordions(false)">모두 닫기</button>
+      </div>
+    </div>
     {groups_html}
     """
     return HTMLResponse(content=render_page(content, user, "master"))
@@ -35876,7 +35925,7 @@ def _cl_notify_panel(date_str: str) -> str:
         '지점 채널 발송은 "지점 발송" 스위치와 해당 지점 "알림" 체크가 모두 켜져 있을 때만 나갑니다. '
         '"테스트 발송" 스위치가 켜져 있으면 테스트 채널·테스트 메일 사본도 함께 발송됩니다. '
         '"자동 알림 테스트" 버튼은 스위치와 무관하게 테스트 채널·테스트 메일로만 발송됩니다.</div>'
-        '<div style="display:grid;grid-template-columns:minmax(340px,1fr) 1.6fr;gap:14px;align-items:start;">'
+        '<div class="closing-notify-grid" style="display:grid;grid-template-columns:minmax(340px,1fr) 1.6fr;gap:14px;align-items:start;">'
         '<div>'
         + _row("missing", "미제출 발송", "결제내역은 있으나 마감 저장이 없는 지점", _cl_setting_on("closing_notify_missing"))
         + _row("mismatch", "불일치 발송", "마감 저장됐으나 영수증과 불일치가 있는 지점 — 테스트 채널·메일 + 지점별 알림 체크된 지점 팀즈 채널로 발송", _cl_setting_on("closing_notify_mismatch"))

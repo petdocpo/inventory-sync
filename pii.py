@@ -63,6 +63,7 @@ def effective_customer_key(name: Any = "", name_hash: Any = "") -> str:
 
 
 def payment_row_customer_key(row: Dict[str, Any]) -> str:
+    row = dict(row or {})
     return effective_customer_key(row.get("customer_name"), row.get("customer_name_hash"))
 
 
