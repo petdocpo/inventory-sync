@@ -840,6 +840,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("purchase_tracking_snapshot", "created_at", _retention_days("public.purchase_tracking_snapshot", 180), True),
         ("raw_inventory_history", "synced_at", _retention_days("public.raw_inventory_history", 90), True),
         ("scan_view_log", "viewed_at", _retention_days("public.scan_view_log", 7), False),
+        ("scan_pending_confirm", "created_at", _retention_days("public.scan_pending_confirm", 1), True),
         ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
         ("login_history", "logged_in_at", _retention_days("public.login_history", 90), True),
         ("safety_stock_daily_snapshot", "snapshot_date", _retention_days("public.safety_stock_daily_snapshot", 60), True),
@@ -12244,6 +12245,21 @@ SCAN_VIEW_HEADER_KEYS = [
 ]
 
 
+def _scan_is_prefetch(request: Request) -> bool:
+    """브라우저 추측 로딩(prefetch/prerender/preview) 요청 감지.
+
+    Chrome/Edge는 Sec-Purpose: prefetch 또는 prefetch;prerender, Firefox는 X-moz: prefetch,
+    구 Safari는 X-Purpose: preview 헤더를 보낸다. 2xx가 아닌 응답을 돌려주면 브라우저가
+    추측 결과를 폐기하고 실제 탐색 시 새로 요청하므로(MDN), 스캔처럼 부수효과가 있는 주소는
+    이 요청들을 거부해야 미리보기만으로 재고가 바뀌는 것을 막을 수 있다.
+    """
+    for header in ("sec-purpose", "purpose", "x-purpose", "x-moz"):
+        value = request.headers.get(header, "").lower()
+        if any(token in value for token in ("prefetch", "prerender", "preview")):
+            return True
+    return False
+
+
 def _scan_clean(value, max_len: int) -> str:
     """Postgres가 거부하는 NUL 문자를 제거하고 길이를 제한한다."""
     return (value or "").replace("\x00", "")[:max_len]
@@ -12393,6 +12409,12 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
     import uuid
     user_agent = request.headers.get("user-agent", "")
 
+    # 0) 추측 로딩(prefetch/prerender/preview) 거부 — 실제 탐색이 아니므로 재고 변경은 물론
+    #    확인 토큰 발급도 하지 않는다. 503을 돌려주면 브라우저가 추측 결과를 폐기한다.
+    if _scan_is_prefetch(request):
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "PREFETCH_BLOCK", scan_cid)
+        return HTMLResponse(content="prefetch not allowed", status_code=503)
+
     # 1) 알려진 미리보기/봇 UA: 기존 동작 유지(OK만 반환) + 관측 기록
     if is_bot_user_agent(user_agent):
         _scan_log_view(request, request_id, branch_code, item_code, scan_type, "BOT_UA", scan_cid)
@@ -12450,17 +12472,13 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         (branch_code, item_code)
     ).fetchone()
 
-    # 4) 1분 내 동일 지점+품번+구분 중복 검사와 반영을 하나의 임계구역에서 실행한다.
-    #    탭 복원/미리보기 재요청은 같은 순간에 여러 건이 동시에 들어와 예전 방식(검사→반영 분리)에서는
-    #    서로의 기록을 보지 못하고 전부 통과했다(운영 scan_log에 0.0초 간격 중복 반영 다수).
-    #    postgres는 advisory lock으로 지점+품번+구분 단위 직렬화, sqlite는 단일 writer라 별도 락 불필요.
-    #    (conn은 3) 지점/품목 조회에서 연 커넥션을 그대로 사용 — 이제 커밋/롤백까지 닫지 않는다)
+    # 4) 중복/심야 여부를 '읽기 전용'으로 평가해 확인 토큰의 사유만 정한다.
+    #    GET /scan은 어떤 재고 변경도 하지 않는다 — 미리보기/프리페치/탭 복원/알림 재탭이
+    #    이 주소를 재요청해도 무해해야 한다(커뮤니티 표준: GET은 읽기 전용,
+    #    부수효과는 activation 단계로 — Sentry/Chrome speculation 가이드).
+    #    실제 반영은 POST /scan/confirm에서 1회용 토큰 원자 소진 + advisory lock 아래
+    #    중복/심야 재검사를 거쳐 이뤄진다. 확인 화면(/scan/dup)도 읽기 전용이다.
     from datetime import timedelta as _scan_td
-    if USE_POSTGRES:
-        conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtext(?))",
-            (f"scanq|{branch_code}|{item_code}|{scan_type}",)
-        )
     dup_cutoff = (datetime.now() - _scan_td(minutes=1)).isoformat()
     recent_dup = conn.execute(
         "SELECT id, scanned_at FROM scan_log "
@@ -12471,47 +12489,29 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
     ).fetchone()
 
     if recent_dup:
-        conn.rollback()
-        conn.close()
-        # 중복 확인 화면은 읽기 전용 주소(/scan/dup)로 넘긴다 (새로고침/복원이 새 스캔이 되지 않도록)
-        token = uuid.uuid4().hex
-        conn2 = get_conn()
-        conn2.execute(
-            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, 'dup', ?)",
-            (token, branch_code, item_code, scan_type, datetime.now().isoformat())
-        )
-        conn2.commit()
-        conn2.close()
-        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "DUP_PROMPT", scan_cid)
-        return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
+        reason, outcome = "dup", "DUP_PROMPT"
+    elif _scan_night_gate_active():
+        reason, outcome = "night", "NIGHT_PROMPT"
+    else:
+        reason = "apply"
+        outcome = "APPLY_PROMPT" if item else "WARN_UNKNOWN_ITEM"
 
-    # 4-1) 심야 확인 게이트 — KST 00~05시대에는 자동 반영하지 않고 확인 화면으로 넘긴다.
-    #      지점 마감 후 아무도 없는 시간에 탭 복원/미리보기가 스캔 주소를 재요청하는 유령 스캔 차단용.
-    #      실제 심야 스캔이 필요하면 확인 화면에서 한 번만 누르면 반영된다.
-    if _scan_night_gate_active():
-        conn.rollback()
-        conn.close()
-        token = uuid.uuid4().hex
-        conn2 = get_conn()
-        conn2.execute(
-            "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, 'night', ?)",
-            (token, branch_code, item_code, scan_type, datetime.now().isoformat())
-        )
-        conn2.commit()
-        conn2.close()
-        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "NIGHT_PROMPT", scan_cid)
-        return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
-
-    # 5) 정상 처리. 품번만 items에 없으면 기존처럼 반영하되 경고로 기록.
-    #    conn을 그대로 반영에 사용 — 커밋 시 advisory lock이 해제되고 중복검사~반영이 원자화된다.
-    outcome = "APPLY" if item else "WARN_UNKNOWN_ITEM"
+    token = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO scan_pending_confirm (token, branch_code, item_code, scan_type, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (token, branch_code, item_code, scan_type, reason, datetime.now().isoformat())
+    )
+    conn.commit()
+    conn.close()
     _scan_log_view(request, request_id, branch_code, item_code, scan_type, outcome, scan_cid)
-    return _do_scan_and_log(request, branch_code, item_code, scan_type, request_id, conn=conn)
+    return _scan_redirect_with_fallback(f"/scan/dup?token={token}")
 
 
 @app.get("/scan/dup", response_class=HTMLResponse)
-async def scan_dup(request: Request, token: str):
-    """중복 확인 화면 (읽기 전용). 이 주소를 새로고침해도 재고는 변경되지 않는다."""
+async def scan_dup(request: Request, token: str, manual: str = ""):
+    """중복/심야/자동진행 확인 화면 (읽기 전용). 이 주소를 새로고침해도 재고는 변경되지 않는다.
+    manual=night이면 토큰 사유와 무관하게 심야 수동 확인 화면을 보여준다(자동 진행이 심야 게이트에
+    걸려 되돌아온 경우)."""
     import uuid
     import html as _html
     from datetime import timedelta as _dup_td
@@ -12550,10 +12550,50 @@ async def scan_dup(request: Request, token: str):
         reason = str(pending["reason"] or "")
     except Exception:
         reason = ""
+    if manual == "night" and reason == "apply":
+        reason = "night"
     item_name = _html.escape(item["item_name"] if item else item_code)
     branch_name = _html.escape(item["branch_name"] if item else branch_code)
     action_label = "입고" if scan_type == "IN" else "출고"
     _scan_log_view(request, request_id, branch_code, item_code, scan_type, "DUP_VIEW", scan_cid)
+
+    if reason == "apply":
+        # 정상 스캔 자동 진행 — 이 화면 자체는 읽기 전용이며, 실제 반영은 아래 POST /scan/confirm
+        # 안에서 1회용 토큰 소진 + 재검사를 통과해야만 일어난다. 미리보기/프리페치는 JS를 실행하지
+        # 않으므로 여기서 멈추고, 탭 복원으로 다시 열려도 토큰이 이미 소진됐으면 반영되지 않는다.
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "APPLY_VIEW", scan_cid)
+        resp = HTMLResponse(content=f"""
+        <html><head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta http-equiv="Cache-Control" content="no-store">
+          <title>스캔 처리 중</title>
+        </head>
+        <body style="font-family:-apple-system,sans-serif;background:#f5f7fa;
+                     display:flex;justify-content:center;align-items:center;
+                     min-height:100vh;margin:0;">
+          <div style="background:white;max-width:340px;width:90%;padding:32px;
+                      border-radius:20px;box-shadow:0 4px 20px rgba(0,0,0,0.1);
+                      text-align:center;">
+            <div style="font-size:15px;font-weight:bold;color:#1E2761;margin-bottom:6px;">
+              {branch_name} · {item_name}
+            </div>
+            <div style="font-size:13px;color:#666;margin-bottom:18px;">{action_label} 처리 중입니다…</div>
+            <form id="cf" method="post" action="/scan/confirm">
+              <input type="hidden" name="token" value="{token}">
+              <input type="hidden" name="auto" id="autoF" value="0">
+              <button type="submit" style="background:#1E2761;color:white;border:none;
+                      padding:12px 24px;border-radius:12px;font-size:14px;font-weight:bold;
+                      cursor:pointer;">자동으로 진행되지 않으면 눌러주세요</button>
+            </form>
+          </div>
+          <script>
+            document.getElementById('autoF').value = '1';
+            document.getElementById('cf').submit();
+          </script>
+        </body></html>
+        """)
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
     if reason == "night":
         # 심야 확인 게이트 — 유령 스캔(탭 복원/미리보기 재요청) 차단이 목적이므로
@@ -12631,6 +12671,10 @@ async def scan_dup(request: Request, token: str):
           처리되었습니다. 창을 닫아주세요.
         </div>
       </div>
+      <form id="cf" method="post" action="/scan/confirm" style="display:none;">
+        <input type="hidden" name="token" value="{token}">
+        <input type="hidden" name="auto" value="0">
+      </form>
       <script>
         function chooseOne() {{
           document.getElementById('choiceButtons').style.display = 'none';
@@ -12640,7 +12684,7 @@ async def scan_dup(request: Request, token: str):
         function chooseTwo() {{
           document.getElementById('confirmBtn').disabled = true;
           document.getElementById('confirmBtn').innerText = '처리 중...';
-          window.location.replace('/scan/confirm?token={token}');
+          document.getElementById('cf').submit();
         }}
       </script>
     </body></html>
@@ -12648,27 +12692,26 @@ async def scan_dup(request: Request, token: str):
     return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
 
-@app.get("/scan/confirm", response_class=HTMLResponse)
-async def scan_confirm(request: Request, token: str):
-    import uuid
+def _scan_confirm_core(request: Request, request_id: str, scan_cid: str, is_new_cid: bool,
+                       token: str, auto: bool):
+    """스캔 반영 확정 — 실제로 재고를 변경하는 유일한 경로.
+
+    커뮤니티/창고 시스템 표준을 따른다:
+    - 토큰 1회용 원자 소진(DELETE ... RETURNING) — 재생/이중 제출은 '이미 처리됨'
+    - advisory lock으로 지점+품번+구분 직렬화 — 확인~반영 사이 레이스 제거
+    - 반영 직전 중복/심야 재검사 — 토큰 발급 후 시간이 흘러 조건이 바뀐 경우도 방어
+      · auto(자동 진행) 요청이 중복이면 반영하지 않고 토큰만 소진 (유령 재생 차단)
+      · auto 요청이 심야 게이트에 걸리면 토큰을 살려두고 수동 확인 화면으로 전환
+      · 사람이 직접 누른(auto=False) 확인은 중복/심야여도 반영 — 기존 확인 플로우와 동일
+    """
     from datetime import timedelta
-    request_id = uuid.uuid4().hex
-    scan_cid, is_new_cid = _scan_get_or_make_cid(request)
+    import uuid as _uuid
 
-    pending = None
-    if len(token) == 32 and token.isalnum():
-        conn = get_conn()
-        # 토큰은 1회용: DELETE ... RETURNING으로 원자적으로 소진한다 (동시 요청이 와도 1건만 통과)
-        pending = conn.execute(
-            "DELETE FROM scan_pending_confirm "
-            "WHERE token=? AND created_at > ? "
-            "RETURNING branch_code, item_code, scan_type",
-            (token, (datetime.now() - timedelta(minutes=10)).isoformat())
-        ).fetchone()
-        conn.commit()
-        conn.close()
+    if _scan_is_prefetch(request):
+        return HTMLResponse(content="prefetch not allowed", status_code=503)
 
-    if not pending:
+    token = _scan_clean(token, 64)
+    if len(token) != 32 or not token.isalnum():
         _scan_log_view(request, request_id, "", "", "", "CONFIRM_INVALID_TOKEN", scan_cid)
         resp = _scan_reject_page(
             "만료된 요청",
@@ -12676,13 +12719,100 @@ async def scan_confirm(request: Request, token: str):
         )
         return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
-    branch_code = pending["branch_code"]
-    item_code = pending["item_code"]
-    scan_type = pending["scan_type"]
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT branch_code, item_code, scan_type, reason FROM scan_pending_confirm "
+        "WHERE token=? AND created_at > ?",
+        (token, (datetime.now() - timedelta(minutes=10)).isoformat())
+    ).fetchone()
+    if not row:
+        conn.rollback()
+        conn.close()
+        _scan_log_view(request, request_id, "", "", "", "CONFIRM_INVALID_TOKEN", scan_cid)
+        resp = _scan_reject_page(
+            "만료된 요청",
+            "이미 처리되었거나 만료된 요청입니다.<br>다시 처리하려면 QR을 기본 카메라로 다시 인식해주세요."
+        )
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
+
+    branch_code = row["branch_code"]
+    item_code = row["item_code"]
+    scan_type = row["scan_type"]
+    reason = str(row["reason"] or "")
+
+    # 지점+품번+구분 단위 직렬화 — 같은 상품의 동시 반영은 lock 뒤에서 순서대로 중복 재검사를 받는다.
+    if USE_POSTGRES:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"scanq|{branch_code}|{item_code}|{scan_type}",)
+        )
+
+    dup_cutoff = (datetime.now() - timedelta(minutes=1)).isoformat()
+    recent_dup = conn.execute(
+        "SELECT id FROM scan_log "
+        "WHERE branch_code=? AND item_code=? AND scan_type=? AND scanned_at > ? "
+        "ORDER BY scanned_at DESC LIMIT 1",
+        (branch_code, item_code, scan_type, dup_cutoff)
+    ).fetchone()
+
+    # ── 게이트 재검사 ──
+    if auto and recent_dup:
+        # 자동 진행인데 직전 1분 내 반영이 있음 — 유령 재생/경합으로 간주하고 반영하지 않는다.
+        # 토큰은 소진해 재시도 루프를 막고, 재고는 이미 반영돼 있으므로 결과적으로 정합하다.
+        conn.execute("DELETE FROM scan_pending_confirm WHERE token=?", (token,))
+        conn.commit()
+        conn.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "CONFIRM_DUP_SKIP", scan_cid)
+        resp = _scan_reject_page(
+            "이미 반영된 스캔",
+            "같은 상품이 방금 이미 처리되었습니다.<br>2개를 처리하려면 QR을 다시 스캔하고 확인을 눌러주세요."
+        )
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
+
+    if auto and _scan_night_gate_active():
+        # 자동 진행이 심야에 실행됨(탭 복원 등) — 사유 무관하게 사람 확인이 없으면 반영하지 않는다.
+        # 토큰은 살려두고 수동 확인으로 전환.
+        conn.rollback()
+        conn.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "CONFIRM_NIGHT_REPROMPT", scan_cid)
+        resp = _scan_redirect_with_fallback(f"/scan/dup?token={token}&manual=night")
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
+
+    # ── 토큰 원자 소진 + 반영 (같은 트랜잭션 — 커밋 시 lock 해제) ──
+    pending = conn.execute(
+        "DELETE FROM scan_pending_confirm WHERE token=? RETURNING branch_code",
+        (token,)
+    ).fetchone()
+    if not pending:
+        conn.rollback()
+        conn.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "CONFIRM_INVALID_TOKEN", scan_cid)
+        resp = _scan_reject_page(
+            "만료된 요청",
+            "이미 처리되었거나 만료된 요청입니다.<br>다시 처리하려면 QR을 기본 카메라로 다시 인식해주세요."
+        )
+        return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
 
     _scan_log_view(request, request_id, branch_code, item_code, scan_type, "CONFIRM_APPLY", scan_cid)
-    resp = _do_scan_and_log(request, branch_code, item_code, scan_type, request_id)
+    resp = _do_scan_and_log(request, branch_code, item_code, scan_type, request_id, conn=conn)
     return _scan_attach_cid(resp, request, scan_cid, is_new_cid)
+
+
+@app.post("/scan/confirm", response_class=HTMLResponse)
+async def scan_confirm_post(request: Request, token: str = Form(default=""), auto: str = Form(default="0")):
+    import uuid
+    request_id = uuid.uuid4().hex
+    scan_cid, is_new_cid = _scan_get_or_make_cid(request)
+    return _scan_confirm_core(request, request_id, scan_cid, is_new_cid, token, auto == "1")
+
+
+@app.get("/scan/confirm", response_class=HTMLResponse)
+async def scan_confirm_get_legacy(request: Request, token: str):
+    """구형 확인 링크(배포 전 열려 있던 확인 화면) 호환 — 사람이 누른 것으로 간주."""
+    import uuid
+    request_id = uuid.uuid4().hex
+    scan_cid, is_new_cid = _scan_get_or_make_cid(request)
+    return _scan_confirm_core(request, request_id, scan_cid, is_new_cid, token, False)
 
 
 def _do_scan_and_log(request: Request, branch_code: str, item_code: str, scan_type: str, request_id: str = "", conn=None):

@@ -64,21 +64,123 @@ class ScanGhostGuardTest(unittest.TestCase):
             follow_redirects=False,
         )
 
+    def _token_from_redirect(self, resp):
+        loc = resp.headers.get("location", "")
+        assert loc.startswith("/scan/dup?token="), loc
+        return loc.split("token=")[1].split("&")[0]
+
+    def _confirm(self, token, auto="1"):
+        return self.client.post(
+            "/scan/confirm",
+            data={"token": token, "auto": auto},
+            follow_redirects=False,
+        )
+
+    def _full_scan(self, auto="1"):
+        """새 2단계 플로우 전체 — GET /scan(토큰 발급) → POST /scan/confirm(실제 반영)."""
+        resp = self._scan()
+        token = self._token_from_redirect(resp)
+        return self._confirm(token, auto)
+
     def _query(self, sql, params=()):
         conn = self._connect()
         rows = conn.execute(sql, params).fetchall()
         conn.close()
         return rows
 
-    def test_normal_scan_applies_and_redirects_done(self):
+    def test_normal_scan_get_is_harmless(self):
+        """GET /scan은 재고를 바꾸지 않고 확인 토큰만 발급한다 — 미리보기/탭 복원 무해화의 핵심."""
         with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
             resp = self._scan()
+        self.assertEqual(resp.status_code, 302)
+        self.assertTrue(resp.headers.get("location", "").startswith("/scan/dup?token="), resp.headers.get("location"))
+        qty = self._query("SELECT quantity FROM inventory WHERE branch_code='김해점' AND item_code='TEST01-000001'")[0]["quantity"]
+        self.assertEqual(qty, 10)  # 불변
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 0)
+        pendings = self._query("SELECT * FROM scan_pending_confirm")
+        self.assertEqual(len(pendings), 1)
+        self.assertEqual(pendings[0]["reason"], "apply")
+
+    def test_full_scan_flow_applies_once(self):
+        """전체 플로우 — GET(토큰) → POST confirm → done 리다이렉트 + 재고 1 감소."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._full_scan()
         self.assertEqual(resp.status_code, 302)
         self.assertTrue(resp.headers.get("location", "").startswith("/scan/done?rid="), resp.headers.get("location"))
         qty = self._query("SELECT quantity FROM inventory WHERE branch_code='김해점' AND item_code='TEST01-000001'")[0]["quantity"]
         self.assertEqual(qty, 9)
-        logs = self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")
-        self.assertEqual(len(logs), 1)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 1)
+
+    def test_confirm_token_is_one_time(self):
+        """토큰 재사용/이중 제출 — 두 번째 confirm은 반영하지 않는다."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+            first = self._confirm(token)
+            self.assertTrue(first.headers.get("location", "").startswith("/scan/done?rid="))
+            second = self._confirm(token)
+        self.assertNotIn("/scan/done", second.headers.get("location", "") or second.text)
+        self.assertIn("만료된 요청", second.text)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 1)
+
+    def test_prefetch_rejected_without_side_effects(self):
+        """Sec-Purpose prefetch 요청 — 503, 토큰 발급도 재고 변경도 없다."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self.client.get(
+                "/scan?branch_code=김해점&item_code=TEST01-000001&scan_type=OUT",
+                headers={"Sec-Purpose": "prefetch;prerender"},
+                follow_redirects=False,
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(len(self._query("SELECT * FROM scan_pending_confirm")), 0)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 0)
+
+    def test_confirm_auto_skips_when_raced(self):
+        """토큰 발급 후 다른 스캔이 먼저 반영되면 auto confirm은 반영하지 않는다(레이스 유령 차단)."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+            conn = self._connect()
+            conn.execute(
+                "INSERT INTO scan_log (branch_code, branch_name, item_name, item_code, scan_type, result_quantity, scanned_at, request_id) VALUES (?, ?, ?, ?, 'OUT', 9, ?, ?)",
+                ("김해점", "김해점", "테스트수의", "TEST01-000001", datetime.now().isoformat(), "e" * 32),
+            )
+            conn.commit()
+            conn.close()
+            resp2 = self._confirm(token, auto="1")
+        self.assertIn("이미 반영된 스캔", resp2.text)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 1)
+        qty = self._query("SELECT quantity FROM inventory WHERE branch_code='김해점'")[0]["quantity"]
+        self.assertEqual(qty, 10)
+
+    def test_confirm_manual_applies_despite_race(self):
+        """사람이 직접 확인(auto=0)하면 중복이어도 반영 — 기존 확인 플로우와 동일."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+            conn = self._connect()
+            conn.execute(
+                "INSERT INTO scan_log (branch_code, branch_name, item_name, item_code, scan_type, result_quantity, scanned_at, request_id) VALUES (?, ?, ?, ?, 'OUT', 9, ?, ?)",
+                ("김해점", "김해점", "테스트수의", "TEST01-000001", datetime.now().isoformat(), "f" * 32),
+            )
+            conn.commit()
+            conn.close()
+            resp2 = self._confirm(token, auto="0")
+        self.assertTrue(resp2.headers.get("location", "").startswith("/scan/done?rid="), resp2.headers.get("location"))
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 2)
+
+    def test_confirm_auto_reprompts_at_night(self):
+        """낮에 발급된 토큰이 심야에 실행되면 수동 확인으로 전환하고 토큰은 살아 있다."""
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            resp = self._scan()
+            token = self._token_from_redirect(resp)
+        with mock.patch.object(main, "_scan_night_gate_active", return_value=True):
+            resp2 = self._confirm(token, auto="1")
+        loc = resp2.headers.get("location", "")
+        self.assertIn("/scan/dup?token=", loc)
+        self.assertIn("manual=night", loc)
+        self.assertEqual(len(self._query("SELECT * FROM scan_pending_confirm")), 1)
+        self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 0)
 
     def test_dup_within_minute_prompts_without_apply(self):
         # 30초 전 같은 품목 OUT 스캔이 이미 있으면 중복 확인으로만 넘기고 반영하지 않는다
@@ -115,7 +217,7 @@ class ScanGhostGuardTest(unittest.TestCase):
         conn.close()
 
         with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
-            resp = self._scan()
+            resp = self._full_scan()
         self.assertTrue(resp.headers.get("location", "").startswith("/scan/done?rid="), resp.headers.get("location"))
         self.assertEqual(len(self._query("SELECT * FROM scan_log WHERE branch_code='김해점'")), 2)
 

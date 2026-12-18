@@ -408,7 +408,7 @@ RETENTION_OVERRIDES = {
     'public.receipt_ocr_jobs': {'label': '30일', 'days': 30, 'date_column': 'created_at'},
     'public.receipt_ocr_results': {'label': '30일', 'days': 30, 'date_column': 'created_at'},
     'public.receipt_ocr_corrections': {'label': '1년', 'days': 365, 'date_column': 'created_at'},
-    'public.scan_pending_confirm': {'label': '처리 후 삭제 (확인 토큰 10분)', 'days': None, 'date_column': 'created_at'},
+    'public.scan_pending_confirm': {'label': '1일 (토큰 10분 만료, 고아 행 정리)', 'days': 1, 'date_column': 'created_at'},
 }
 
 MEASURE_SKIP_REASONS = {

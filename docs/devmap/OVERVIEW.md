@@ -1,7 +1,7 @@
 # inventory-sync 코드 맵 (자동생성 — `python devmap.py build`)
 
-- 라우트 360개 / 함수 890개
-- 크론 엔드포인트 39개, 인증없음/검토 라우트 24개
+- 라우트 361개 / 함수 893개
+- 크론 엔드포인트 39개, 인증없음/검토 라우트 25개
 
 ## 파일
 
@@ -23,46 +23,46 @@
 | /api/debug/check-service-key | debug_check_service_key | main.py:720 |
 | /api/cron/parse-order-mails | cron_parse_order_mails | main.py:776 |
 | /api/cron/cleanup-old-data | cron_cleanup_old_data | main.py:820 |
-| /api/cron/backfill-payment-snapshots | cron_backfill_payment_snapshots | main.py:916 |
-| /api/popose/po-candidates | api_popose_po_candidates | main.py:10096 |
-| /api/popose/eod-candidates | api_popose_eod_candidates | main.py:10108 |
-| /api/popose/po-export | api_popose_po_export | main.py:10119 |
-| /api/cron/stock-closing-reminder | cron_stock_closing_reminder | main.py:10938 |
-| /api/cron/send-scheduled-messages | cron_send_scheduled_messages | main.py:18888 |
-| /api/cron/send-unsubmitted-reminder | cron_send_unsubmitted_reminder | main.py:18934 |
-| /api/cron/send-survey-unsubmitted-reminder | cron_send_survey_unsubmitted_reminder | main.py:19007 |
-| /api/cron/check-qr-raw-mismatch | cron_check_qr_raw_mismatch | main.py:19086 |
-| /api/cron/check-new-purchase | cron_check_new_purchase | main.py:19148 |
-| /api/cron/send-eod-alert | cron_send_eod_alert | main.py:19568 |
-| /api/cron/snapshot-safety-stock | cron_snapshot_safety_stock | main.py:24478 |
-| /api/cron/compute-purchase-tracking-snapshot | cron_compute_purchase_tracking_snapshot | main.py:28079 |
-| /api/cron/select-stocktake-items | cron_select_stocktake_items | main.py:28131 |
-| /api/cron/sync-payment-latest | cron_sync_payment_latest | main.py:30358 |
-| /api/cron/sync-payment-records | cron_sync_payment_records | main.py:30483 |
-| /api/ocr/receipt/claim | receipt_ocr_claim | main.py:34395 |
-| /api/ocr/receipt/image | receipt_ocr_image | main.py:34449 |
-| /api/ocr/receipt/result | receipt_ocr_result | main.py:34474 |
-| /api/cron/closing-changes-capture | cron_closing_changes_capture | main.py:36350 |
-| /api/cron/closing-reminder | cron_closing_reminder | main.py:36397 |
-| /api/cron/sync-sales-records | cron_sync_sales_records | main.py:36470 |
-| /api/cron/sync-sales-latest | cron_sync_sales_latest | main.py:36491 |
-| /api/cron/rollup-monthly-actuals | cron_rollup_monthly_actuals | main.py:36511 |
-| /api/cron/sync-raw-inventory | cron_sync_raw_inventory | main.py:36527 |
-| /api/cron/sync-purchase-records | cron_sync_purchase_records | main.py:37040 |
-| /api/cron/fallback-ingest | cron_fallback_ingest | main.py:37051 |
-| /api/cron/pull-request | cron_pull_request | main.py:37157 |
-| /api/cron/pull-request/pending | cron_pull_request_pending | main.py:37173 |
-| /api/cron/pull-request/complete | cron_pull_request_complete | main.py:37204 |
-| /api/cron/upload-purchase-approvals | cron_upload_purchase_approvals | main.py:37231 |
-| /api/cron/check-external-data-freshness | cron_check_external_data_freshness | main.py:37340 |
-| /api/cron/fallback-status | cron_fallback_status | main.py:37396 |
-| /api/cron/sync-product-master | cron_sync_product_master | main.py:37761 |
-| /api/cron/upload-product-master | cron_upload_product_master | main.py:37772 |
-| /api/cron/upload-vendor-master | cron_upload_vendor_master | main.py:37950 |
+| /api/cron/backfill-payment-snapshots | cron_backfill_payment_snapshots | main.py:917 |
+| /api/popose/po-candidates | api_popose_po_candidates | main.py:10097 |
+| /api/popose/eod-candidates | api_popose_eod_candidates | main.py:10109 |
+| /api/popose/po-export | api_popose_po_export | main.py:10120 |
+| /api/cron/stock-closing-reminder | cron_stock_closing_reminder | main.py:10939 |
+| /api/cron/send-scheduled-messages | cron_send_scheduled_messages | main.py:19018 |
+| /api/cron/send-unsubmitted-reminder | cron_send_unsubmitted_reminder | main.py:19064 |
+| /api/cron/send-survey-unsubmitted-reminder | cron_send_survey_unsubmitted_reminder | main.py:19137 |
+| /api/cron/check-qr-raw-mismatch | cron_check_qr_raw_mismatch | main.py:19216 |
+| /api/cron/check-new-purchase | cron_check_new_purchase | main.py:19278 |
+| /api/cron/send-eod-alert | cron_send_eod_alert | main.py:19698 |
+| /api/cron/snapshot-safety-stock | cron_snapshot_safety_stock | main.py:24608 |
+| /api/cron/compute-purchase-tracking-snapshot | cron_compute_purchase_tracking_snapshot | main.py:28209 |
+| /api/cron/select-stocktake-items | cron_select_stocktake_items | main.py:28261 |
+| /api/cron/sync-payment-latest | cron_sync_payment_latest | main.py:30488 |
+| /api/cron/sync-payment-records | cron_sync_payment_records | main.py:30613 |
+| /api/ocr/receipt/claim | receipt_ocr_claim | main.py:34525 |
+| /api/ocr/receipt/image | receipt_ocr_image | main.py:34579 |
+| /api/ocr/receipt/result | receipt_ocr_result | main.py:34604 |
+| /api/cron/closing-changes-capture | cron_closing_changes_capture | main.py:36480 |
+| /api/cron/closing-reminder | cron_closing_reminder | main.py:36527 |
+| /api/cron/sync-sales-records | cron_sync_sales_records | main.py:36600 |
+| /api/cron/sync-sales-latest | cron_sync_sales_latest | main.py:36621 |
+| /api/cron/rollup-monthly-actuals | cron_rollup_monthly_actuals | main.py:36641 |
+| /api/cron/sync-raw-inventory | cron_sync_raw_inventory | main.py:36657 |
+| /api/cron/sync-purchase-records | cron_sync_purchase_records | main.py:37170 |
+| /api/cron/fallback-ingest | cron_fallback_ingest | main.py:37181 |
+| /api/cron/pull-request | cron_pull_request | main.py:37287 |
+| /api/cron/pull-request/pending | cron_pull_request_pending | main.py:37303 |
+| /api/cron/pull-request/complete | cron_pull_request_complete | main.py:37334 |
+| /api/cron/upload-purchase-approvals | cron_upload_purchase_approvals | main.py:37361 |
+| /api/cron/check-external-data-freshness | cron_check_external_data_freshness | main.py:37470 |
+| /api/cron/fallback-status | cron_fallback_status | main.py:37526 |
+| /api/cron/sync-product-master | cron_sync_product_master | main.py:37891 |
+| /api/cron/upload-product-master | cron_upload_product_master | main.py:37902 |
+| /api/cron/upload-vendor-master | cron_upload_vendor_master | main.py:38080 |
 
 ## 라우트를 가장 많이 쓰는 테이블
 
-- datetime: 46개 라우트
+- datetime: 45개 라우트
 - fastapi: 35개 라우트
 - html: 34개 라우트
 - system_settings: 27개 라우트
