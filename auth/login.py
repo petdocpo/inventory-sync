@@ -420,8 +420,12 @@ def delete_session(token: str):
 
 
 def create_auto_login_token(branch_code: str, login_id: str) -> str:
+    """지점 자동로그인 토큰 발급 — 지점당 유효 토큰은 1개뿐.
+    재발급 시 기존 토큰은 전부 폐기된다(rotation). 사용 시점에는 main.py의
+    /auto-login 핸들러가 매장 IP 락을 추가로 적용한다."""
     token = secrets.token_urlsafe(16)
     conn = get_conn()
+    conn.execute("DELETE FROM auto_login_tokens WHERE branch_code=?", (branch_code,))
     conn.execute(
         "INSERT INTO auto_login_tokens (token, branch_code, login_id, created_at) VALUES (?, ?, ?, ?)",
         (token, branch_code, login_id, datetime.now().isoformat())

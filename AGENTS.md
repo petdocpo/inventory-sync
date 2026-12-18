@@ -92,3 +92,9 @@
 
 1. ~~**rollup_dirty_month 2026-12 미처리 확인**~~ — 완료(위 섹션 참조).
 2. ~~**smallbiz 판매 목록 고객 표시 해시화**~~ — 완료(2026-12-17, smallbiz-app `bfbe3fd`, 운영 배포 `dpl_9ZtVt2Kx1waTAg2K2EfEDVENHwCs` READY). smallbiz는 거래 그룹핑/판매번호/건수 집계를 customer_name_hash로 하고, 화면·CSV에는 해시 앞 8자리 익명 라벨(`고객#XXXXXXXX`)을 표시한다. 고객 검색은 라벨/해시 prefix만 가능(평문 검색은 일치 없음 처리). 카드 결제내역도 같은 라벨이라 교차 대조 가능. smallbiz CHANGELOG 2026-12-17 항목 참조.
+
+## 2026-12-17 2차 점검 세션 인계
+
+- 코드 개발은 사용자의 “최종 보고 후 이행” 지시 때문에 이번 세션에서는 적용하지 않았다. 검증 결과와 외부 조사 상세는 `C:/Users/PETDOC/Downloads/inventory_sync_deep_research_report_20261217.html`에 저장했다.
+- 전체 테스트 249 passed. 새 후속 후보와 실측 근거는 `docs/devmap/DATAFLOW.md`의 “3-보강. 라우트/보안/효율 2차 점검 메모 (2026-12-17)”를 먼저 읽는다. 최우선 후보는 레거시 auto-login 제거/차단, CSRF Origin 방어, scan rate limit, 업로드 리소스 제한, QR querystring 인코딩이다. (정정: cleanup `payment_slot_state` cast는 3887b5a에서 이미 True로 수정돼 12-16 배포됐고 실패도 12-15에 멈췄다 — 잔여 작업 아님)
+- 현재 작업트리에는 이전 세션의 미커밋 변경(UI v2 현대화/접근성, 양주점 IP 추가, OCR 워커 pythonw 변경 등)과 main 기준 미push 커밋 3개가 있다. 배포 규칙상 push/vercel 실행은 사용자 결정.

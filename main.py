@@ -23,8 +23,6 @@ import openpyxl
 load_dotenv("config/settings.env.example")
 load_dotenv(".env")
 
-app = FastAPI()
-
 from db import get_conn, pk_column, upsert_suffix, USE_POSTGRES  # noqa: E402
 from order_policy import effective_order_cycle, resolve_order_cycle, match_vendor_rule  # noqa: E402
 import db_table_catalog as dbcat  # noqa: E402
@@ -222,7 +220,7 @@ def is_item_consumable(conn, branch_code: str, item_code: str) -> bool:
 SERVER_PORT = int(os.getenv("SERVER_PORT", "28000"))
 QR_DIR = "./qr_codes"
 
-app = FastAPI(title="포포즈 발주_재고", version="1.2.0")
+app = FastAPI(title="포포즈 발주_재고", version="1.2.0", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.middleware("http")
@@ -272,6 +270,8 @@ async def _security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+    # HSTS는 브라우저가 HTTP 수신분을 무시하므로(RFC 6797) 무조건 보낸다 — 프록시 뒤 scheme 판별 오류 방지.
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -482,7 +482,8 @@ from auth.login import (  # noqa: E402
     delete_session, create_auto_login_token, get_auto_login_info,
     get_branches, add_branch, delete_branch, update_branch_account,
     has_menu_permission, get_menu_permissions, set_menu_permission,
-    get_permission_templates, get_template_items, save_permission_template
+    get_permission_templates, get_template_items, save_permission_template,
+    branch_ip_blocked
 )
 init_auth_db()
 
@@ -5528,11 +5529,23 @@ async def my_security_revoke(session_token: str = Cookie(default=None), device_i
 
 
 @app.get("/auto-login/{token}")
-async def auto_login(token: str):
+async def auto_login(token: str, request: Request):
     info = get_auto_login_info(token)
     if not info:
         return HTMLResponse(content="<h3>❌ 유효하지 않은 자동로그인 링크입니다.</h3>", status_code=404)
-    session_token = create_session(info["login_id"], "branch", info["branch_code"])
+    # 매장 IP 락 — 링크가 외부로 유출돼도 등록된 매장 네트워크에서만 로그인된다.
+    client_ip = request.client.host if request.client else ""
+    conn = get_conn()
+    acc = conn.execute("SELECT role, branch_name FROM accounts WHERE login_id=?", (info["login_id"],)).fetchone()
+    conn.close()
+    if acc and branch_ip_blocked(acc["role"], acc["branch_name"], client_ip):
+        return HTMLResponse(content="""
+        <html><head><meta charset="utf-8"></head>
+        <body style="font-family:sans-serif;text-align:center;padding-top:80px;">
+          <h3>🚫 등록된 매장 네트워크에서만 사용할 수 있는 링크입니다.</h3>
+          <p style="color:#666;">매장 와이파이에 연결돼 있는지 확인하시고,<br>매장에서 접속 중인데도 이 메시지가 나오면 본사에 문의하세요.</p>
+        </body></html>""", status_code=403)
+    session_token = create_session(info["login_id"], "branch", info["branch_code"], client_ip=client_ip)
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(key="session_token", value=session_token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return resp
@@ -11599,19 +11612,26 @@ def _qr_branch_forbidden_html(user: dict) -> HTMLResponse:
 
 # ── QR 생성 ─────────────────────────────────────────────
 
+def _build_scan_url(server_url: str, branch_code, item_code, scan_type: str) -> str:
+    """스캔 URL 생성 — querystring은 반드시 percent-encoding한다.
+    한글 지점코드는 물론 품번에 &, #, 공백 등이 들어가도 파라미터가 깨지지 않는다.
+    서명(sig)은 원본 값 기준으로 계산되므로 인코딩과 무관하게 검증된다."""
+    from urllib.parse import urlencode
+    sig = _qr_signature(branch_code, item_code, scan_type)
+    params = {"branch_code": str(branch_code), "item_code": str(item_code),
+              "scan_type": scan_type, "sv": SCAN_SERVICE_MARKER}
+    if sig:
+        params["sig"] = sig
+    return f"{server_url}/scan?{urlencode(params)}"
+
+
 def generate_qr_bytes(server_url, branch_code, item_code, scan_type, item_name="") -> bytes:
     """QR 코드를 메모리에서 생성 + 하단에 상품명(최대 3줄 자동 줄바꿈)/입출고 라벨 삽입"""
     import qrcode
     import io
     from PIL import Image, ImageDraw, ImageFont
 
-    sig = _qr_signature(branch_code, item_code, scan_type)
-    url = (f"{server_url}/scan"
-           f"?branch_code={branch_code}"
-           f"&item_code={item_code}"
-           f"&scan_type={scan_type}"
-           f"&sv={SCAN_SERVICE_MARKER}"
-           + (f"&sig={sig}" if sig else ""))
+    url = _build_scan_url(server_url, branch_code, item_code, scan_type)
     qr = qrcode.QRCode(version=1, box_size=8, border=4)
     qr.add_data(url)
     qr.make(fit=True)
@@ -21338,9 +21358,14 @@ async def ui_mock_preview(mock_path: str = ""):
     if not os.path.isdir(mock_dir):
         return HTMLResponse("<h1>404</h1><p>mock 디렉터리 없음</p>", status_code=404)
     name = (mock_path or "index.html").lstrip("/")
-    # 경로 탈출 방지
+    # 경로 탈출 방지 — commonpath 기준(문자열 prefix 비교는 sibling-prefix 우회 가능)
     full = os.path.normpath(os.path.join(mock_dir, name))
-    if not full.startswith(os.path.normpath(mock_dir)) or not os.path.isfile(full):
+    root_norm = os.path.normpath(mock_dir)
+    try:
+        inside = os.path.commonpath([root_norm, full]) == root_norm
+    except ValueError:
+        inside = False
+    if not inside or not os.path.isfile(full):
         # 인덱스 페이지: a/b 링크
         if mock_path == "":
             return HTMLResponse(
@@ -21470,7 +21495,12 @@ async def ui_fonts(font_path: str):
     from fastapi.responses import FileResponse
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_fonts")
     full = os.path.normpath(os.path.join(root, font_path.replace("/", os.sep)))
-    if not full.startswith(os.path.normpath(root)) or not os.path.isfile(full):
+    root_norm = os.path.normpath(root)
+    try:
+        inside = os.path.commonpath([root_norm, full]) == root_norm
+    except ValueError:
+        inside = False
+    if not inside or not os.path.isfile(full):
         return HTMLResponse("<h1>404</h1>", status_code=404)
     ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
     if full.endswith(".woff2"):
