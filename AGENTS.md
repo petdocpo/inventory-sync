@@ -96,5 +96,5 @@
 ## 2026-12-17 2차 점검 세션 인계
 
 - 코드 개발은 사용자의 “최종 보고 후 이행” 지시 때문에 이번 세션에서는 적용하지 않았다. 검증 결과와 외부 조사 상세는 `C:/Users/PETDOC/Downloads/inventory_sync_deep_research_report_20261217.html`에 저장했다.
-- 전체 테스트 249 passed. 새 후속 후보와 실측 근거는 `docs/devmap/DATAFLOW.md`의 “3-보강. 라우트/보안/효율 2차 점검 메모 (2026-12-17)”를 먼저 읽는다. 최우선 후보는 레거시 auto-login 제거/차단, CSRF Origin 방어, scan rate limit, 업로드 리소스 제한, QR querystring 인코딩이다. (정정: cleanup `payment_slot_state` cast는 3887b5a에서 이미 True로 수정돼 12-16 배포됐고 실패도 12-15에 멈췄다 — 잔여 작업 아님)
+- **1차 무파괴 hardening 완료(8a55876, 전체 264 passed)**: auto-login은 사용자 지시에 따라 제거가 아니라 매장 IP 락+지점당 1토큰 rotation으로 강화. QR urlencode(`_build_scan_url`), docs 비공개, HSTS, ui-fonts/_mock commonpath 적용. 남은 후보는 CSRF Origin 방어, scan rate limit, 업로드 리소스 제한, hq 메뉴 정책, scan_probe_log 다이어트. (정정: cleanup `payment_slot_state` cast는 3887b5a에서 이미 True로 수정돼 12-16 배포됐고 실패도 12-15에 멈췄다 — 잔여 작업 아님)
 - 현재 작업트리에는 이전 세션의 미커밋 변경(UI v2 현대화/접근성, 양주점 IP 추가, OCR 워커 pythonw 변경 등)과 main 기준 미push 커밋 3개가 있다. 배포 규칙상 push/vercel 실행은 사용자 결정.
