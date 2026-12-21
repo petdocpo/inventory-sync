@@ -54,7 +54,16 @@ class RawInventoryDeltaTest(unittest.IsolatedAsyncioTestCase):
         );
         CREATE TABLE raw_inventory_sync_state (
           branch_code TEXT PRIMARY KEY, last_synced_at TEXT, source TEXT,
-          row_count INTEGER DEFAULT 0, payload_hash TEXT, updated_at TEXT
+          row_count INTEGER DEFAULT 0, payload_hash TEXT, updated_at TEXT,
+          receipt_id INTEGER, upstream_last_modified TEXT, etag TEXT, receipt_status TEXT
+        );
+        CREATE TABLE external_ingest_receipts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          job TEXT NOT NULL, target_key TEXT NOT NULL DEFAULT 'latest',
+          source TEXT NOT NULL, status TEXT NOT NULL, received_at TEXT,
+          upstream_last_modified TEXT, etag TEXT, sha256 TEXT,
+          row_count INTEGER DEFAULT 0, payload_bytes INTEGER DEFAULT 0,
+          detail TEXT, created_at TEXT
         );
         CREATE TABLE items (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,7 +95,10 @@ class RawInventoryDeltaTest(unittest.IsolatedAsyncioTestCase):
     async def run_sync(self):
         patches = [
             mock.patch.object(main, "get_conn", side_effect=self.conn),
-            mock.patch.object(main, "_fallback_take", return_value=self.csv_text),
+            mock.patch.object(main, "_fallback_take_with_meta", return_value={
+                "payload": self.csv_text, "created_at": "2026-12-21 21:00:00",
+                "received_at": "2026-12-21T12:00:00", "etag": "", "upstream_last_modified": "",
+            }),
             mock.patch.object(main, "get_branches", return_value=[{"branch_name": "경기 김포점", "branch_code": "경기김포점"}]),
             mock.patch.object(main, "_today_scan_out_map", return_value={}),
             mock.patch.object(main, "is_item_consumable", return_value=False),
@@ -99,20 +111,27 @@ class RawInventoryDeltaTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         return await main._fetch_and_process_s3_csv()
 
-    async def test_unchanged_rows_are_not_rewritten_and_state_is_updated(self):
+    async def test_unchanged_rows_are_not_rewritten_and_duplicate_receipt_is_not_new_data(self):
         first = await self.run_sync()
         self.assertEqual(first["raw_delta"]["inserted"], 2)
+        self.assertEqual(first["ingest_status"], "applied")
         first_ts = self.scalar("SELECT uploaded_at FROM raw_inventory WHERE item_code='A1'")
+        first_state_ts = self.scalar("SELECT last_synced_at FROM raw_inventory_sync_state WHERE branch_code='경기김포점'")
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM raw_inventory_history"), 2)
 
         second = await self.run_sync()
         self.assertEqual(second["raw_delta"]["unchanged"], 2)
         self.assertEqual(second["raw_delta"]["inserted"], 0)
         self.assertEqual(second["raw_delta"]["updated"], 0)
+        self.assertEqual(second["ingest_status"], "no_new_data")
+        self.assertIn("신규 데이터 없음", second["provenance_warning"])
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM raw_inventory"), 2)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM raw_inventory_history"), 2)
         self.assertEqual(first_ts, self.scalar("SELECT uploaded_at FROM raw_inventory WHERE item_code='A1'"))
-        self.assertIsNotNone(self.scalar("SELECT last_synced_at FROM raw_inventory_sync_state WHERE branch_code='경기김포점'"))
+        self.assertEqual(first_state_ts, self.scalar("SELECT last_synced_at FROM raw_inventory_sync_state WHERE branch_code='경기김포점'"))
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM external_ingest_receipts"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM external_ingest_receipts WHERE status='no_new_data'"), 1)
+        self.assertEqual(self.scalar("SELECT source FROM external_ingest_receipts ORDER BY id DESC LIMIT 1"), "fallback")
 
     async def test_changed_row_updated_and_missing_row_deleted(self):
         await self.run_sync()

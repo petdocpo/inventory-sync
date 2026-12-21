@@ -839,6 +839,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("notification_events", "created_at", _retention_days("public.notification_events", 100), False),
         ("purchase_tracking_snapshot", "created_at", _retention_days("public.purchase_tracking_snapshot", 180), True),
         ("raw_inventory_history", "synced_at", _retention_days("public.raw_inventory_history", 90), True),
+        ("external_ingest_receipts", "received_at", _retention_days("public.external_ingest_receipts", 90), True),
         ("scan_view_log", "viewed_at", _retention_days("public.scan_view_log", 7), False),
         ("scan_pending_confirm", "created_at", _retention_days("public.scan_pending_confirm", 1), True),
         ("scan_probe_log", "probed_at", _retention_days("public.scan_probe_log", 7), False),
@@ -2524,8 +2525,9 @@ def init_db():
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_inv_hist ON raw_inventory_history(branch_code, item_code, synced_at)")
 
-    # 동기화 파일 단위의 마지막 수신 성공 시각. raw_inventory.uploaded_at은 행이 실제 변경된 시각만 남기고,
-    # 파일이 변하지 않아도 수신 성공 사실은 이 테이블에 기록한다.
+    # 동기화 파일 단위의 마지막 적용 상태. raw_inventory.uploaded_at은 행이 실제 변경된 시각만 남긴다.
+    # source는 전송 출처(s3/fallback/cache)이며, direct S3 신선도 판정은 반드시 external_ingest_receipts의
+    # upstream_last_modified를 사용한다 — fallback이 S3 마지막 성공처럼 보이지 않게 분리한다.
     conn.execute("""
         CREATE TABLE IF NOT EXISTS raw_inventory_sync_state (
             branch_code TEXT PRIMARY KEY,
@@ -2536,6 +2538,48 @@ def init_db():
             updated_at TEXT
         )
     """)
+    if USE_POSTGRES:
+        for _col, _ddl in (
+            ("receipt_id", "INTEGER"),
+            ("upstream_last_modified", "TEXT"),
+            ("etag", "TEXT"),
+            ("receipt_status", "TEXT"),
+        ):
+            conn.execute(f"ALTER TABLE IF EXISTS raw_inventory_sync_state ADD COLUMN IF NOT EXISTS {_col} {_ddl}")
+    else:
+        for _col, _ddl in (
+            ("receipt_id", "INTEGER"),
+            ("upstream_last_modified", "TEXT"),
+            ("etag", "TEXT"),
+            ("receipt_status", "TEXT"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE raw_inventory_sync_state ADD COLUMN {_col} {_ddl}")
+            except Exception:
+                pass
+
+    # 외부 수신 배치의 provenance. 원본 CSV payload는 저장하지 않고 해시/헤더 메타만 남긴다.
+    # source는 s3/fallback/cache만 사용하고, upstream_last_modified가 없으면 신선도는 unknown/stale로 본다.
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS external_ingest_receipts (
+            {pk},
+            job TEXT NOT NULL,
+            target_key TEXT NOT NULL DEFAULT 'latest',
+            source TEXT NOT NULL,
+            status TEXT NOT NULL,
+            received_at TEXT,
+            upstream_last_modified TEXT,
+            etag TEXT,
+            sha256 TEXT,
+            row_count INTEGER DEFAULT 0,
+            payload_bytes INTEGER DEFAULT 0,
+            detail TEXT,
+            created_at TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_job ON external_ingest_receipts(job, target_key, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_source ON external_ingest_receipts(job, source, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_sha ON external_ingest_receipts(job, sha256)")
 
     # 영수증 사진 메타 — 기존 운영 DB에는 이미 있지만, 신규/로컬 DB에서도
     # 업로드와 OCR 큐가 동작하도록 최소 스키마를 보장한다.
@@ -2661,6 +2705,15 @@ def init_db():
             consumed_at TEXT
         )
     """)
+    if USE_POSTGRES:
+        for _col in ("sha256", "etag", "upstream_last_modified", "received_at"):
+            conn.execute(f"ALTER TABLE IF EXISTS fallback_payloads ADD COLUMN IF NOT EXISTS {_col} TEXT")
+    else:
+        for _col in ("sha256", "etag", "upstream_last_modified", "received_at"):
+            try:
+                conn.execute(f"ALTER TABLE fallback_payloads ADD COLUMN {_col} TEXT")
+            except Exception:
+                pass
     conn.execute("CREATE INDEX IF NOT EXISTS idx_fallback_payloads ON fallback_payloads(job, target_key, consumed_at)")
 
     # 유비플러스 구매 승인 이벤트 — PC exporter가 Tb_PurchaseHistory(type_idx=10 승인)에서 당겨온 행.
@@ -28342,17 +28395,75 @@ FALLBACK_INGEST_JOBS = ("sync-raw-inventory", "sync-purchase-records",
                        "sync-sales-records", "sync-payment-records")
 
 
-def _fallback_put(job: str, target_key: str, text: str):
-    """fallback CSV 페이로드 저장 — 같은 job+target의 미소비 페이로드는 최신 것으로 교체."""
+def _ingest_now_utc_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def _ingest_http_last_modified_iso(value: str) -> str:
+    """HTTP Last-Modified 또는 ISO 문자열을 UTC naive ISO로 정규화. 해석 실패 시 빈 문자열."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    from email.utils import parsedate_to_datetime
+    from datetime import timezone
+    try:
+        dt = parsedate_to_datetime(raw)
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            return ""
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    except Exception:
+        return ""
+
+
+def _ingest_sha256_text(text: str) -> str:
+    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()
+
+
+def _ingest_sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw or b"").hexdigest()
+
+
+def _fallback_put(job: str, target_key: str, text: str, upstream_last_modified: str = "", etag: str = ""):
+    """fallback CSV 페이로드 저장 — 같은 job+target의 미소비 페이로드는 최신 것으로 교체.
+    payload 원문 외에 provenance(sha256/ETag/upstream Last-Modified/서버 수신 시각)도 함께 남긴다."""
     conn = get_conn()
     try:
         conn.execute(
             "DELETE FROM fallback_payloads WHERE job=? AND target_key=? AND consumed_at IS NULL",
             (job, target_key))
         conn.execute(
-            "INSERT INTO fallback_payloads (job, target_key, payload, created_at) VALUES (?, ?, ?, ?)",
-            (job, target_key, text, _kst_now().strftime("%Y-%m-%d %H:%M:%S")))
+            "INSERT INTO fallback_payloads "
+            "(job, target_key, payload, created_at, sha256, etag, upstream_last_modified, received_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (job, target_key, text, _kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+             _ingest_sha256_text(text), str(etag or "").strip('"'),
+             _ingest_http_last_modified_iso(upstream_last_modified), _ingest_now_utc_iso()))
         conn.commit()
+    finally:
+        conn.close()
+
+
+def _fallback_take_with_meta(job: str, target_key: str):
+    """미소비 fallback 페이로드 1건을 메타와 함께 꺼내 삭제한다. 없으면 None."""
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM fallback_payloads "
+            "WHERE job=? AND target_key=? AND consumed_at IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (job, target_key)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        conn.execute("DELETE FROM fallback_payloads WHERE id=?", (data["id"],))
+        conn.commit()
+        return data
     finally:
         conn.close()
 
@@ -28360,18 +28471,133 @@ def _fallback_put(job: str, target_key: str, text: str):
 def _fallback_take(job: str, target_key: str):
     """미소비 fallback 페이로드 1건을 꺼내 삭제한 뒤 반환. 없으면 None.
     페이로드는 1회성 전송 수단 — 소비 즉시 삭제한다(2026-12-11)."""
+    data = _fallback_take_with_meta(job, target_key)
+    return data["payload"] if data else None
+
+
+def _record_external_ingest_receipt(job: str, target_key: str, source: str, sha256: str,
+                                    upstream_last_modified: str = "", etag: str = "",
+                                    row_count: int = 0, payload_bytes: int = 0,
+                                    received_at: str = "", detail: str = "", conn=None):
+    """external_ingest_receipts에 수신 배치 provenance를 기록한다.
+    같은 job+target의 직전 applied sha256과 같으면 status를 no_new_data로 기록한다."""
+    source = (source or "").strip().lower()
+    if source not in ("s3", "fallback", "cache"):
+        source = "cache"
+    target_key = target_key or "latest"
+    received_at = received_at or _ingest_now_utc_iso()
+    upstream_last_modified = _ingest_http_last_modified_iso(upstream_last_modified)
+    etag = str(etag or "").strip('"')
+    sha256 = str(sha256 or "")
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+    try:
+        prev = conn.execute(
+            "SELECT sha256 FROM external_ingest_receipts "
+            "WHERE job=? AND target_key=? AND status='applied' AND sha256 IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (job, target_key)).fetchone()
+        status = "no_new_data" if prev and sha256 and str(prev["sha256"] or "") == sha256 else "applied"
+        params = (job, target_key, source, status, received_at, upstream_last_modified,
+                  etag, sha256, int(row_count or 0), int(payload_bytes or 0),
+                  str(detail or "")[:300], received_at)
+        if USE_POSTGRES:
+            cur = conn.execute(
+                "INSERT INTO external_ingest_receipts "
+                "(job, target_key, source, status, received_at, upstream_last_modified, etag, sha256, "
+                "row_count, payload_bytes, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "RETURNING id",
+                params)
+            row = cur.fetchone()
+            receipt_id = row["id"] if row else None
+        else:
+            cur = conn.execute(
+                "INSERT INTO external_ingest_receipts "
+                "(job, target_key, source, status, received_at, upstream_last_modified, etag, sha256, "
+                "row_count, payload_bytes, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params)
+            receipt_id = getattr(cur, "lastrowid", None)
+        if own_conn:
+            conn.commit()
+        return {"id": receipt_id, "status": status, "source": source, "sha256": sha256,
+                "etag": etag, "upstream_last_modified": upstream_last_modified,
+                "received_at": received_at}
+    except Exception as e:
+        try:
+            if own_conn:
+                conn.rollback()
+        except Exception:
+            pass
+        return {"id": None, "status": "record_error", "source": source, "sha256": sha256,
+                "etag": etag, "upstream_last_modified": upstream_last_modified,
+                "received_at": received_at, "error": str(e)[:200]}
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def _external_ingest_status(conn, job: str, freshness_limit_hours: float = 1.0):
+    """job별 최신 수신 provenance와 upstream Last-Modified 기준 신선도를 조회한다."""
+    empty = {"job": job, "status": "no_data", "freshness": "unknown", "freshness_basis": "upstream_last_modified"}
+    try:
+        rows = conn.execute(
+            "SELECT * FROM external_ingest_receipts WHERE job=? AND status IN ('applied','no_new_data') "
+            "ORDER BY id DESC LIMIT 30",
+            (job,)).fetchall()
+    except Exception:
+        return empty
+    if not rows:
+        return empty
+    latest = dict(rows[0])
+    latest_applied = next((dict(r) for r in rows if r["status"] == "applied"), latest)
+    latest_s3 = next((dict(r) for r in rows if r["source"] == "s3"), None)
+    lm = str(latest.get("upstream_last_modified") or "")
+    age_h = None
+    freshness = "unknown"
+    if lm:
+        try:
+            dt = datetime.fromisoformat(lm[:26])
+            age_h = max(0.0, (datetime.utcnow() - dt).total_seconds() / 3600.0)
+            freshness = "fresh" if age_h <= freshness_limit_hours else "stale"
+        except Exception:
+            age_h = None
+            freshness = "unknown"
+    return {
+        "job": job,
+        "status": latest.get("status") or "",
+        "source": latest.get("source") or "",
+        "current_data_source": latest_applied.get("source") or "",
+        "current_data_status": latest_applied.get("status") or "",
+        "received_at": latest.get("received_at") or "",
+        "upstream_last_modified": lm,
+        "etag": latest.get("etag") or "",
+        "sha256": latest.get("sha256") or "",
+        "row_count": latest.get("row_count") or 0,
+        "payload_bytes": latest.get("payload_bytes") or 0,
+        "freshness": freshness,
+        "freshness_basis": "upstream_last_modified",
+        "upstream_age_hours": age_h,
+        "is_fallback_or_cache": latest.get("source") in ("fallback", "cache"),
+        "direct_s3_last_received_at": (latest_s3 or {}).get("received_at") or "",
+        "direct_s3_last_upstream_modified": (latest_s3 or {}).get("upstream_last_modified") or "",
+        "direct_s3_last_sha256": (latest_s3 or {}).get("sha256") or "",
+        "last_new_data_received_at": latest_applied.get("received_at") or "",
+        "last_new_data_source": latest_applied.get("source") or "",
+        "last_new_data_sha256": latest_applied.get("sha256") or "",
+    }
+
+
+def _fallback_peek_with_meta(job: str, target_key: str):
+    """미소비 fallback 페이로드를 소비하지 않고 메타 포함 dict로 확인한다."""
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT id, payload FROM fallback_payloads "
+            "SELECT * FROM fallback_payloads "
             "WHERE job=? AND target_key=? AND consumed_at IS NULL "
             "ORDER BY id DESC LIMIT 1",
             (job, target_key)).fetchone()
-        if not row:
-            return None
-        conn.execute("DELETE FROM fallback_payloads WHERE id=?", (row["id"],))
-        conn.commit()
-        return row["payload"]
+        return dict(row) if row else None
     finally:
         conn.close()
 
@@ -28433,20 +28659,34 @@ async def _fetch_and_process_s3_csv():
         CSV_URL = _cron_source_url("sync-raw-inventory")
 
         # PC fallback 페이로드가 있으면 S3 다운로드 대신 사용 (외부 연동 장애 대체)
-        fb_text = _fallback_take("sync-raw-inventory", "latest")
-        if fb_text is not None:
-            text = fb_text
+        # provenance를 분리한다 — fallback은 direct S3 성공으로 기록하지 않는다.
+        fb_meta = _fallback_take_with_meta("sync-raw-inventory", "latest")
+        if fb_meta is not None:
+            text = fb_meta["payload"]
+            ingest_source = "fallback"
+            ingest_etag = str(fb_meta.get("etag") or "")
+            ingest_upstream_lm = str(fb_meta.get("upstream_last_modified") or "")
+            ingest_received_at = str(fb_meta.get("received_at") or "") or _ingest_now_utc_iso()
+            ingest_detail = "fallback_created_at=" + str(fb_meta.get("created_at") or "")
         else:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.get(CSV_URL)
                 resp.raise_for_status()
                 raw_bytes = resp.content
+                ingest_etag = resp.headers.get("ETag", "") or ""
+                ingest_upstream_lm = _ingest_http_last_modified_iso(resp.headers.get("Last-Modified", ""))
 
             # 인코딩 자동 판별 (한글 CSV는 보통 cp949 또는 utf-8-sig)
             try:
                 text = raw_bytes.decode('utf-8-sig')
             except UnicodeDecodeError:
                 text = raw_bytes.decode('cp949')
+            ingest_source = "s3"
+            ingest_received_at = _ingest_now_utc_iso()
+            ingest_detail = "direct_s3"
+
+        payload_hash = _ingest_sha256_text(text)
+        payload_bytes = len(text.encode("utf-8", "replace"))
 
         reader = csv.reader(io_module.StringIO(text))
         rows_raw = list(reader)
@@ -28535,7 +28775,6 @@ async def _fetch_and_process_s3_csv():
 
         desired_keys = set()
         raw_delta_stats = {"inserted": 0, "updated": 0, "unchanged": 0, "deleted": 0}
-        payload_hash = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
         for idx, row, branch_code, branch_name in parsed_rows:
             try:
@@ -28668,18 +28907,35 @@ async def _fetch_and_process_s3_csv():
         branch_counts = {}
         for _idx, _row, bc, _bn in parsed_rows:
             branch_counts[bc] = branch_counts.get(bc, 0) + 1
-        for bc in branches_in_file:
-            conn.execute("""
-                INSERT INTO raw_inventory_sync_state
-                  (branch_code, last_synced_at, source, row_count, payload_hash, updated_at)
-                VALUES (?, ?, 'auto_s3', ?, ?, ?)
-                ON CONFLICT(branch_code) DO UPDATE SET
-                  last_synced_at=excluded.last_synced_at,
-                  source=excluded.source,
-                  row_count=excluded.row_count,
-                  payload_hash=excluded.payload_hash,
-                  updated_at=excluded.updated_at
-            """, (bc, now, branch_counts.get(bc, 0), payload_hash, now))
+
+        receipt = _record_external_ingest_receipt(
+            "sync-raw-inventory", "latest", ingest_source, payload_hash,
+            upstream_last_modified=ingest_upstream_lm, etag=ingest_etag,
+            row_count=len(parsed_rows), payload_bytes=payload_bytes,
+            received_at=ingest_received_at, detail=ingest_detail, conn=conn)
+
+        # 신규 내용(applied)일 때만 지점 상태를 갱신한다. 같은 sha256을 다시 확인한 것은
+        # 신규 수신이 아니며, fallback/cache는 direct S3 성공 시각으로 둔갑하면 안 된다.
+        if receipt.get("status") == "applied":
+            for bc in branches_in_file:
+                conn.execute("""
+                    INSERT INTO raw_inventory_sync_state
+                      (branch_code, last_synced_at, source, row_count, payload_hash, updated_at,
+                       receipt_id, upstream_last_modified, etag, receipt_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(branch_code) DO UPDATE SET
+                      last_synced_at=excluded.last_synced_at,
+                      source=excluded.source,
+                      row_count=excluded.row_count,
+                      payload_hash=excluded.payload_hash,
+                      updated_at=excluded.updated_at,
+                      receipt_id=excluded.receipt_id,
+                      upstream_last_modified=excluded.upstream_last_modified,
+                      etag=excluded.etag,
+                      receipt_status=excluded.receipt_status
+                """, (bc, now, ingest_source, branch_counts.get(bc, 0), payload_hash, now,
+                      receipt.get("id"), receipt.get("upstream_last_modified") or "",
+                      receipt.get("etag") or "", receipt.get("status") or ""))
 
         conn.commit()
         conn.close()
@@ -28693,12 +28949,40 @@ async def _fetch_and_process_s3_csv():
                 orphan_cleanup = _cleanup_orphan_inventory(branches_in_file, "s3_csv")
             except Exception as e:
                 orphan_cleanup = {"error": str(e)[:300]}
+
+        upstream_age_hours = None
+        ingest_freshness = "unknown"
+        if receipt.get("upstream_last_modified"):
+            try:
+                upstream_dt = datetime.fromisoformat(str(receipt["upstream_last_modified"])[:26])
+                upstream_age_hours = max(0.0, (datetime.utcnow() - upstream_dt).total_seconds() / 3600.0)
+                ingest_freshness = "fresh" if upstream_age_hours <= 1.0 else "stale"
+            except Exception:
+                ingest_freshness = "unknown"
+        provenance_warnings = []
+        if ingest_source in ("fallback", "cache"):
+            provenance_warnings.append("fallback/cache 데이터 — upstream Last-Modified가 없으면 신선도 unknown/stale로 표시")
+        if receipt.get("status") == "no_new_data":
+            provenance_warnings.append("직전 applied 수신과 sha256이 동일 — 신규 데이터 없음")
+        provenance_warning = "; ".join(provenance_warnings)
+
         return {"success": success, "skipped": skipped, "errors": errors[:10],
                 "header_row_used": header_row_idx,
                 "hq_debug": debug_hq_log[:20],
                 "name_sync": name_sync,
                 "orphan_cleanup": orphan_cleanup,
                 "raw_delta": raw_delta_stats,
+                "source": ingest_source,
+                "ingest_status": receipt.get("status"),
+                "ingest_receipt_id": receipt.get("id"),
+                "sha256": payload_hash,
+                "etag": receipt.get("etag") or "",
+                "upstream_last_modified": receipt.get("upstream_last_modified") or "",
+                "received_at": receipt.get("received_at") or "",
+                "freshness": ingest_freshness,
+                "freshness_basis": "upstream_last_modified",
+                "upstream_age_hours": upstream_age_hours,
+                "provenance_warning": provenance_warning,
                 "synced_at": now}
     except Exception as e:
         try:
@@ -29673,11 +29957,23 @@ SALES_ROLLING_PAYLOAD_FRESH_HOURS = 30
 SALES_DROP_NO_CODE = True
 
 
-def _sales_http_get(url: str, timeout: int = 25) -> bytes:
+def _sales_http_get_meta(url: str, timeout: int = 25):
+    """판매 CSV를 헤더 메타(Last-Modified/ETag)와 함께 가져온다."""
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "inventory-sync/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        body = resp.read()
+        meta = {
+            "last_modified": resp.headers.get("Last-Modified", "") or "",
+            "etag": (resp.headers.get("ETag", "") or "").strip('"'),
+            "size": len(body),
+        }
+    return body, meta
+
+
+def _sales_http_get(url: str, timeout: int = 25) -> bytes:
+    body, _meta = _sales_http_get_meta(url, timeout)
+    return body
 
 
 def _parse_sales_csv(raw: bytes):
@@ -29920,16 +30216,27 @@ async def _sync_sales_records(target_date: str = "") -> dict:
 
     # 1) 다운로드 + 적재
     try:
-        # PC fallback 페이로드 우선 — 없으면 S3 다운로드
-        fb_text = _fallback_take("sync-sales-records", target_date)
-        if fb_text is not None:
-            raw = fb_text.encode("utf-8")
+        # PC fallback 페이로드 우선 — 없으면 S3 다운로드. provenance는 전송 출처를 분리해 기록한다.
+        fb_meta = _fallback_take_with_meta("sync-sales-records", target_date)
+        if fb_meta is not None:
+            raw = fb_meta["payload"].encode("utf-8")
+            ingest_source = "fallback"
+            ingest_etag = str(fb_meta.get("etag") or "")
+            ingest_upstream_lm = str(fb_meta.get("upstream_last_modified") or "")
+            ingest_received_at = str(fb_meta.get("received_at") or "") or _ingest_now_utc_iso()
+            ingest_detail = "fallback_created_at=" + str(fb_meta.get("created_at") or "")
             result["source"] = "fallback"
         else:
             try:
-                raw = await asyncio.to_thread(_sales_http_get, url)
+                raw, s3_meta = await asyncio.to_thread(_sales_http_get_meta, url)
             except urllib.error.HTTPError as he:
                 raise RuntimeError(f"S3 다운로드 실패 HTTP {he.code} (파일 미업로드 가능성): {url}")
+            ingest_source = "s3"
+            ingest_etag = s3_meta.get("etag", "")
+            ingest_upstream_lm = _ingest_http_last_modified_iso(s3_meta.get("last_modified", ""))
+            ingest_received_at = _ingest_now_utc_iso()
+            ingest_detail = "direct_s3"
+            result["source"] = "s3"
         rows, skipped = _parse_sales_csv(raw)
         if not rows:
             raise ValueError(f"유효한 판매 행이 없습니다 (건너뜀 {len(skipped)}건): {url}")
@@ -29937,6 +30244,23 @@ async def _sync_sales_records(target_date: str = "") -> dict:
         now_iso = kst_now.strftime("%Y-%m-%d %H:%M:%S")
         all_dates = sorted({r[0] for r in rows})
         _apply_sales_rows(rows, skipped, now_iso, all_dates, result, target_date, allow_empty=False)
+        try:
+            hash_text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            hash_text = raw.decode("cp949")
+        ingest_sha256 = _ingest_sha256_text(hash_text)
+        receipt = _record_external_ingest_receipt(
+            "sync-sales-records", target_date, ingest_source, ingest_sha256,
+            upstream_last_modified=ingest_upstream_lm, etag=ingest_etag,
+            row_count=len(rows), payload_bytes=len(raw), received_at=ingest_received_at,
+            detail=ingest_detail)
+        result.update({
+            "ingest_status": receipt.get("status"), "ingest_receipt_id": receipt.get("id"),
+            "sha256": ingest_sha256, "etag": receipt.get("etag") or "",
+            "upstream_last_modified": receipt.get("upstream_last_modified") or "",
+            "received_at": receipt.get("received_at") or "",
+            "freshness_basis": "upstream_last_modified",
+        })
     except Exception as e:
         err_msg = str(e)[:500]
         result["error"] = err_msg
@@ -30064,7 +30388,8 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
     now_naive = kst_now.replace(tzinfo=None)
 
     # 1) 로컬 PC 페이로드 우선 — 같은 종료일의 신선한 파일만 인정한다.
-    fb = _fallback_peek("sync-sales-records", target_key)
+    fb_meta = _fallback_peek_with_meta("sync-sales-records", target_key)
+    fb = (fb_meta["payload"], fb_meta.get("created_at")) if fb_meta else None
     fb_text = fb[0] if fb else None
     fb_created = _payment_parse_kst_ts(fb[1]) if fb else None
     fb_age_h = ((now_naive - fb_created).total_seconds() / 3600) if fb_created else None
@@ -30077,10 +30402,20 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
             outside = before_filter - len(rows)
             _apply_sales_rows(rows, skipped, now_iso, target_isos, result,
                               f"{start_iso}~{end_iso} PC rolling", allow_empty=True)
+            receipt = _record_external_ingest_receipt(
+                "sync-sales-records", target_key, "fallback", _ingest_sha256_text(fb_text),
+                upstream_last_modified=str((fb_meta or {}).get("upstream_last_modified") or ""),
+                etag=str((fb_meta or {}).get("etag") or ""), row_count=len(rows),
+                payload_bytes=len(fb_text.encode("utf-8", "replace")),
+                received_at=str((fb_meta or {}).get("received_at") or "") or _ingest_now_utc_iso(),
+                detail="pc-local rolling fallback")
             _fallback_take("sync-sales-records", target_key)
             result.update({
                 "status": "ok", "source": "pc-local", "payload_created_at": fb[1],
                 "outside_window_rows": outside,
+                "ingest_status": receipt.get("status"), "ingest_receipt_id": receipt.get("id"),
+                "sha256": receipt.get("sha256"), "upstream_last_modified": receipt.get("upstream_last_modified") or "",
+                "freshness_basis": "upstream_last_modified",
             })
             _sales_rolling_set_status("pc-local", start_iso, end_iso, int(result.get("inserted") or 0))
             _cleanup_sales_retention(result)
@@ -30110,7 +30445,7 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
         item = {"date": iso, "url": url}
         try:
             try:
-                raw = await asyncio.to_thread(_sales_http_get, url)
+                raw, s3_meta = await asyncio.to_thread(_sales_http_get_meta, url)
             except urllib.error.HTTPError as he:
                 if he.code in (403, 404):
                     item.update({"status": "missing", "note": "S3 파일 없음 — 기존 데이터 유지"})
@@ -30125,7 +30460,17 @@ async def _sync_sales_latest(end_date: str = "") -> dict:
             inserted = int(sub.get("inserted") or 0)
             total_inserted += inserted
             applied_dates.append(iso)
-            item.update({"status": "success", "inserted": inserted, "skipped": len(skipped)})
+            try:
+                hash_text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                hash_text = raw.decode("cp949")
+            s3_receipt = _record_external_ingest_receipt(
+                "sync-sales-records", d8, "s3", _ingest_sha256_text(hash_text),
+                upstream_last_modified=s3_meta.get("last_modified", ""), etag=s3_meta.get("etag", ""),
+                row_count=len(rows), payload_bytes=len(raw), detail="rolling s3 backup")
+            item.update({"status": "success", "inserted": inserted, "skipped": len(skipped),
+                         "ingest_status": s3_receipt.get("status"), "sha256": s3_receipt.get("sha256"),
+                         "upstream_last_modified": s3_receipt.get("upstream_last_modified") or ""})
         except Exception as e:
             err_msg = str(e)[:300]
             item.update({"status": "error", "error": err_msg})
@@ -37507,23 +37852,36 @@ async def _fetch_and_process_purchase_records_csv():
 
     try:
         # PC fallback 페이로드가 있으면 다운로드 대신 사용 (외부 연동 장애 대체)
-        fb_text = _fallback_take("sync-purchase-records", "latest")
+        fb_meta = _fallback_take_with_meta("sync-purchase-records", "latest")
         csv_url = (_cron_source_url("sync-purchase-records") or "").strip()
-        if fb_text is None and not csv_url:
+        if fb_meta is None and not csv_url:
             return {"success": 0, "skipped": 0, "errors": ["구매내역 수신 주소가 설정되지 않았습니다(크론 관리 페이지 또는 PURCHASE_RECORDS_CSV_URL 환경변수)."]}
 
-        if fb_text is not None:
-            text = fb_text
+        if fb_meta is not None:
+            text = fb_meta["payload"]
+            ingest_source = "fallback"
+            ingest_etag = str(fb_meta.get("etag") or "")
+            ingest_upstream_lm = str(fb_meta.get("upstream_last_modified") or "")
+            ingest_received_at = str(fb_meta.get("received_at") or "") or _ingest_now_utc_iso()
+            ingest_detail = "fallback_created_at=" + str(fb_meta.get("created_at") or "")
         else:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.get(csv_url)
                 resp.raise_for_status()
                 raw_bytes = resp.content
+                ingest_etag = resp.headers.get("ETag", "") or ""
+                ingest_upstream_lm = _ingest_http_last_modified_iso(resp.headers.get("Last-Modified", ""))
 
             try:
                 text = raw_bytes.decode('utf-8-sig')
             except UnicodeDecodeError:
                 text = raw_bytes.decode('cp949')
+            ingest_source = "s3"
+            ingest_received_at = _ingest_now_utc_iso()
+            ingest_detail = "direct_s3"
+
+        ingest_sha256 = _ingest_sha256_text(text)
+        ingest_payload_bytes = len(text.encode("utf-8", "replace"))
 
         reader = csv.reader(io_module.StringIO(text))
         rows_raw = list(reader)
@@ -37660,11 +38018,27 @@ async def _fetch_and_process_purchase_records_csv():
             result_deleted_old = 0
             errors.append(f"구매내역 보관기간 정리 실패: {str(retention_e)[:120]}")
 
+        receipt = _record_external_ingest_receipt(
+            "sync-purchase-records", "latest", ingest_source, ingest_sha256,
+            upstream_last_modified=ingest_upstream_lm, etag=ingest_etag,
+            row_count=success, payload_bytes=ingest_payload_bytes,
+            received_at=ingest_received_at, detail=ingest_detail, conn=conn)
+        conn.commit()
         conn.close()
 
         return {"success": success, "skipped": skipped, "errors": errors[:10],
                 "deleted": deleted_count, "history_deleted": history_deleted_count,
                 "retention_deleted": result_deleted_old,
+                "source": ingest_source, "ingest_status": receipt.get("status"),
+                "ingest_receipt_id": receipt.get("id"), "sha256": ingest_sha256,
+                "etag": receipt.get("etag") or "",
+                "upstream_last_modified": receipt.get("upstream_last_modified") or "",
+                "received_at": receipt.get("received_at") or "",
+                "freshness_basis": "upstream_last_modified",
+                "provenance_warning": "; ".join([
+                    *( ["fallback/cache 데이터 — direct S3 아님"] if ingest_source in ("fallback", "cache") else [] ),
+                    *( ["직전 applied 수신과 sha256 동일 — 신규 데이터 없음"] if receipt.get("status") == "no_new_data" else [] ),
+                ]),
                 "links": None, "synced_at": now}
     except Exception as e:
         err_msg = str(e)[:500]
@@ -37727,8 +38101,12 @@ async def cron_fallback_ingest(request: Request, job: str = "", target: str = ""
             return JSONResponse(status_code=400, content={"detail": "payment target은 YYYYMMDD:슬롯(21|22|24|L) 형식이어야 합니다."})
         target_key = target
 
-    _fallback_put(job, target_key, text)
-    return {"status": "ok", "job": job, "target": target_key, "bytes": len(raw)}
+    upstream_lm = request.headers.get("x-upstream-last-modified", "") or request.headers.get("x-last-modified", "")
+    upstream_etag = request.headers.get("x-upstream-etag", "") or request.headers.get("x-etag", "")
+    _fallback_put(job, target_key, text, upstream_last_modified=upstream_lm, etag=upstream_etag)
+    return {"status": "ok", "job": job, "target": target_key, "bytes": len(raw),
+            "sha256": _ingest_sha256_text(text), "source": "fallback",
+            "upstream_last_modified": _ingest_http_last_modified_iso(upstream_lm)}
 
 
 # ────────────────────────────────────────────────────────────────
@@ -37986,19 +38364,26 @@ async def cron_check_external_data_freshness(request: Request):
     try:
         rows = {
             "sync-raw-inventory": conn.execute(
-                "SELECT MAX(v) AS v FROM ("
-                "SELECT last_synced_at AS v FROM raw_inventory_sync_state "
-                "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory"
-                ") x"
+                "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                "WHERE job='sync-raw-inventory' AND source='s3' AND status IN ('applied','no_new_data') "
+                "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"
             ).fetchone(),
             "sync-payment-latest": conn.execute("SELECT MAX(run_at) AS v FROM payment_sync_log WHERE slot='L' AND status='success'").fetchone(),
-            "sync-sales-records": conn.execute("SELECT MAX(created_at) AS v FROM sales_records").fetchone(),
-            "sync-purchase-records": conn.execute("SELECT MAX(COALESCE(updated_at, csv_seen_at, created_at)) AS v FROM purchase_records").fetchone(),
+            "sync-sales-records": conn.execute(
+                "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                "WHERE job='sync-sales-records' AND source='s3' AND status IN ('applied','no_new_data') "
+                "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"
+            ).fetchone(),
+            "sync-purchase-records": conn.execute(
+                "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                "WHERE job='sync-purchase-records' AND source='s3' AND status IN ('applied','no_new_data') "
+                "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"
+            ).fetchone(),
         }
         specs = {
             "sync-raw-inventory": ("재고현황", 1.0, utc_now, "15분 주기"),
             "sync-payment-latest": ("결제내역", 1.0, kst_now, "15분 주기"),
-            "sync-sales-records": ("판매내역", 30.0, kst_now, "매일 1회"),
+            "sync-sales-records": ("판매내역", 30.0, utc_now, "매일 1회"),
             "sync-purchase-records": ("구매내역", 30.0, utc_now, "매일 1회"),
         }
         stale = []
@@ -38044,16 +38429,18 @@ async def cron_fallback_status(authorization: str = Header(default="")):
         jobs = {
             "sync-raw-inventory": {
                 "last_success": _scalar(
-                    "SELECT MAX(v) AS v FROM ("
-                    "SELECT last_synced_at AS v FROM raw_inventory_sync_state "
-                    "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory"
-                    ") x"
+                    "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                    "WHERE job='sync-raw-inventory' AND source='s3' AND status IN ('applied','no_new_data') "
+                    "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"
                 ),
-                "note": "15분 주기 — 동기화 상태/행 변경 시각 중 최신값",
+                "note": "15분 주기 — direct S3의 upstream Last-Modified 기준(fallback/cache는 성공 시각에 포함하지 않음)",
             },
             "sync-sales-records": {
-                "last_success": _scalar("SELECT MAX(created_at) AS v FROM sales_records"),
-                "note": "매일 1회 — created_at 최신값",
+                "last_success": _scalar(
+                    "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                    "WHERE job='sync-sales-records' AND source='s3' AND status IN ('applied','no_new_data') "
+                    "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"),
+                "note": "매일 1회 — direct S3 upstream Last-Modified 기준(fallback/cache 제외)",
             },
             "sync-payment-records": {
                 "last_success": _scalar(
@@ -38067,8 +38454,10 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             },
             "sync-purchase-records": {
                 "last_success": _scalar(
-                    "SELECT MAX(COALESCE(updated_at, csv_seen_at, created_at)) AS v FROM purchase_records"),
-                "note": "csv_seen_at/updated_at 최신값",
+                    "SELECT MAX(upstream_last_modified) AS v FROM external_ingest_receipts "
+                    "WHERE job='sync-purchase-records' AND source='s3' AND status IN ('applied','no_new_data') "
+                    "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''"),
+                "note": "매일 1회 — direct S3 upstream Last-Modified 기준(fallback/cache 제외)",
             },
         }
         sales_roll_pc = _scalar("SELECT value AS v FROM system_settings WHERE key='sales_rolling_last_pc_success'") or ""
@@ -38092,6 +38481,7 @@ async def cron_fallback_status(authorization: str = Header(default="")):
             "SELECT run_at, s3_last_modified, source FROM payment_sync_log "
             "WHERE slot='L' AND target_date=? AND status='success' "
             "ORDER BY run_at DESC LIMIT 1", (today_iso,)).fetchone()
+        raw_ingest_status = _external_ingest_status(conn, "sync-raw-inventory")
     finally:
         conn.close()
 
@@ -38119,6 +38509,7 @@ async def cron_fallback_status(authorization: str = Header(default="")):
 
     return {
         "jobs": jobs,
+        "raw_inventory_ingest": raw_ingest_status,
         "sales_rolling": {
             "needed": sales_needed,
             "reason": sales_reason,
@@ -41780,10 +42171,10 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         sales_last = _cron_q(conn,
             "SELECT MAX(created_at) AS loaded_at, MAX(sale_date) AS sale_date FROM sales_records")
         raw_last = _cron_q(conn,
-            "SELECT MAX(v) AS t FROM ("
-            "SELECT last_synced_at AS v FROM raw_inventory_sync_state WHERE source='auto_s3' "
-            "UNION ALL SELECT MAX(uploaded_at) AS v FROM raw_inventory WHERE source='auto_s3'"
-            ") x")
+            "SELECT MAX(upstream_last_modified) AS t FROM external_ingest_receipts "
+            "WHERE job='sync-raw-inventory' AND source='s3' AND status IN ('applied','no_new_data') "
+            "AND upstream_last_modified IS NOT NULL AND upstream_last_modified != ''")
+        raw_ingest = _external_ingest_status(conn, "sync-raw-inventory")
         purch_last = _cron_q(conn,
             "SELECT MAX(created_at) AS t FROM purchase_records")
         pm_sync = _cron_q(conn,
@@ -41820,6 +42211,37 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         detail = (f["error_detail"] or "")[:80]
         return (f'<span style="color:#EF4444;">{when}</span><br>'
                 f'<span style="font-size:11px;color:#888;">{detail}</span>')
+
+    from html import escape as _prov_esc
+    def _prov_txt(v, limit=0):
+        s = str(v or "")
+        if limit and len(s) > limit:
+            s = s[:limit] + "…"
+        return _prov_esc(s)
+    _ri = raw_ingest or {}
+    _src = _ri.get("source") or "-"
+    _src_color = "#D97706" if _src in ("fallback", "cache") else "#16A34A"
+    _fresh = _ri.get("freshness") or "unknown"
+    _fresh_color = "#16A34A" if _fresh == "fresh" else ("#D97706" if _fresh == "unknown" else "#EF4444")
+    raw_provenance_html = f"""
+    <div class="card" style="background:#F8FAFC;border:1px solid #CBD5E1;">
+      <div style="font-size:14px;font-weight:bold;margin-bottom:6px;">🧾 재고현황 수신 provenance</div>
+      <div style="font-size:12px;line-height:1.7;color:#334155;">
+        현재 수신 출처: <b style="color:{_src_color};">{_prov_txt(_src)}</b>
+        {'<span style="color:#D97706;font-weight:bold;">(fallback/cache — direct S3 아님)</span>' if _src in ('fallback','cache') else ''}
+        · 상태: <b>{_prov_txt(_ri.get('status') or 'no_data')}</b>
+        · upstream 신선도: <b style="color:{_fresh_color};">{_prov_txt(_fresh)}</b>
+        <span style="color:#888;">(기준: upstream Last-Modified)</span><br>
+        upstream Last-Modified: <code>{_prov_txt(_ri.get('upstream_last_modified') or '없음')}</code>
+        · sha256: <code>{_prov_txt((_ri.get('sha256') or '')[:16])}</code>
+        · etag: <code>{_prov_txt(_ri.get('etag') or '없음', 24)}</code>
+        · 수신 시각: <code>{_prov_txt(_ri.get('received_at') or '없음')}</code><br>
+        direct S3 마지막 upstream: <code>{_prov_txt(_ri.get('direct_s3_last_upstream_modified') or '없음')}</code>
+        · 신규 데이터 마지막 적용: <code>{_prov_txt(_ri.get('last_new_data_received_at') or '없음')}</code>
+        (<b>{_prov_txt(_ri.get('last_new_data_source') or '-')}</b>)
+      </div>
+    </div>
+    """
 
     rows_html = ""
     current_group = None
@@ -41962,6 +42384,7 @@ async def master_cron_manage_page(session_token: str = Cookie(default=None)):
         <a href="/master/cron-failure-log">크론 실패 이력</a>에 기록됩니다.
       </p>
     </div>
+    {raw_provenance_html}
     <div class="card">
       <div style="font-size:14px;font-weight:bold;margin-bottom:4px;">🔗 외부 데이터 수신 주소</div>
       <p style="font-size:12px;color:#888;margin-bottom:10px;">

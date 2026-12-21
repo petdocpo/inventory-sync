@@ -17,7 +17,8 @@ class FallbackPayloadsTest(unittest.TestCase):
         conn.execute(
             "CREATE TABLE fallback_payloads (id INTEGER PRIMARY KEY AUTOINCREMENT, "
             "job TEXT NOT NULL, target_key TEXT NOT NULL DEFAULT 'latest', "
-            "payload TEXT NOT NULL, created_at TEXT, consumed_at TEXT)")
+            "payload TEXT NOT NULL, created_at TEXT, consumed_at TEXT, "
+            "sha256 TEXT, etag TEXT, upstream_last_modified TEXT, received_at TEXT)")
         conn.commit()
         conn.close()
         self._orig_get_conn = main.get_conn
