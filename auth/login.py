@@ -374,16 +374,26 @@ def get_session(token: str) -> Optional[Dict]:
             did = row.get("device_id")
         except Exception:
             did = None
+    device_user_name = ""
+    device_kind = ""
     if did:
         conn2 = get_conn()
         dev = conn2.execute(
-            "SELECT id FROM trusted_devices WHERE id=? AND revoked_at IS NULL AND expires_at>=?",
+            "SELECT id, device_user_name, device_kind FROM trusted_devices WHERE id=? AND revoked_at IS NULL AND expires_at>=?",
             (did, datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
         ).fetchone()
         conn2.close()
         if not dev:
             return None
+        try:
+            device_user_name = str(dev["device_user_name"] or "")
+            device_kind = str(dev["device_kind"] or "")
+        except Exception:
+            pass
     user = dict(row)
+    # 기기 인증 세션은 기기 사용자명(유한서 핸드폰 등)을 싣는다 — 실사 presence/담당자 기본값에 사용
+    user["device_user_name"] = device_user_name
+    user["device_kind"] = device_kind
     # 지점 화면 보기(view-as): 마스터/본사가 지점 계정 화면을 읽기 전용으로 조회.
     # role/branch_code/login_id를 해당 지점 계정으로 바꿔 모든 페이지가 지점 화면처럼 동작하게 한다.
     view_bc = user.get("view_branch_code")

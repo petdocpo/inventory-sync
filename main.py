@@ -7598,6 +7598,24 @@ async def daily_stocktake_page(
             "SELECT * FROM daily_stocktake_saves WHERE branch_code=? AND count_date=?",
             (target_branch, sel_date_str)
         ).fetchone()
+        # 실사하기 진입 = 시작 의사 — 쓰기 가능한데 save 행이 없으면 즉시 생성해
+        # 결과 목록에 "진행 중"으로 보이게 한다 (입력·저장 전이라도 리스트에 오름)
+        if not save and not user.get("_view_as"):
+            try:
+                _now_s = _dt.now(kst).strftime("%Y-%m-%d %H:%M:%S")
+                _starter = (user.get("device_user_name") or "").strip() or (user.get("login_id") or "")
+                conn.execute(
+                    "INSERT INTO daily_stocktake_saves (branch_code, count_date, closer_name, saved_by, saved_at, status) "
+                    "VALUES (?, ?, ?, ?, ?, 'open')",
+                    (target_branch, sel_date_str, _starter, user.get("login_id") or "", _now_s)
+                )
+                conn.commit()
+                save = conn.execute(
+                    "SELECT * FROM daily_stocktake_saves WHERE branch_code=? AND count_date=?",
+                    (target_branch, sel_date_str)
+                ).fetchone()
+            except Exception:
+                conn.rollback()
         if save:
             for l in conn.execute(
                 "SELECT * FROM daily_stocktake_lines WHERE save_id=?",
@@ -8815,6 +8833,9 @@ async def daily_stocktake_page(
       var DST_BASE_VER = '__DST_BASE_VER__';
       var DST_BRANCH = '__DST_BRANCH__';
       function dstPresenceName() {
+        // 기기 인증으로 로그인한 기기의 사용자명(유한서 핸드폰 등)이 최우선 — 사람 구분의 기준
+        var dev = '__DST_DEVICE_USER__';
+        if (dev) return dev;
         var el = document.getElementById('dstCloser');
         return (el && el.value.trim()) ? el.value.trim() : '__DST_LOGIN__';
       }
@@ -8897,7 +8918,7 @@ async def daily_stocktake_page(
         setInterval(function() { dstSendDraft(true); }, 30000);
       }
     </script>
-    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch))).replace("__DST_BASE_VER__", _dst_base_version(str(target_branch)))
+    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_DEVICE_USER__", str(user.get("device_user_name") or "").replace("\\", "\\\\").replace("'", "\'").replace("<", "")).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch))).replace("__DST_BASE_VER__", _dst_base_version(str(target_branch)))
 
 
     content = (
