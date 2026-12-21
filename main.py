@@ -3141,7 +3141,7 @@ def init_db():
     """)
 
     # daily-stocktake 실시간 입력 드래프트 — 사용자별 미저장 입력값 (저장 전 공유)
-    conn.execute(f"""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS daily_stocktake_drafts (
             scope_key TEXT PRIMARY KEY,
             data TEXT NOT NULL DEFAULT '{{}}',
@@ -3323,7 +3323,7 @@ def init_db():
                 pass
 
     # 발주 메일 파싱 중복 방지 (Apps Script 이관 — order_mail_parse.py)
-    conn.execute(f"""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS parsed_order_mails (
             message_id TEXT PRIMARY KEY,
             parsed_at TEXT,
@@ -7483,7 +7483,7 @@ async def daily_stocktake_page(
     def _opts(values, current, none_label):
         vals = sorted({v for v in values if v})
         has_none = any(not v for v in values)
-        out = f'<option value="">전체</option>'
+        out = '<option value="">전체</option>'
         if has_none:
             sel = "selected" if current == "__none__" else ""
             out += f'<option value="__none__" {sel}>{none_label}</option>'
@@ -7883,7 +7883,7 @@ async def daily_stocktake_page(
           if (q) ok = ok && nm.toLowerCase().indexOf(q) >= 0;
           if (diffOnly) {
             var dc = tr.querySelector('.dst-diff');
-            var dv = dc ? parseInt(dc.textContent.trim().replace(/^\+/, ''), 10) : NaN;
+            var dv = dc ? parseInt(dc.textContent.trim().replace(/^\\+/, ''), 10) : NaN;
             var diffBad = !isNaN(dv) && dv !== 0;
             // 실사 미기입 + UPS재고 있음 → 오차 후보로 표시 (0 입력은 diff로 이미 계산됨)
             var miEl = tr.querySelector('.dst-input');
@@ -8339,9 +8339,9 @@ async def daily_stocktake_page(
 
       function dstVoiceNum(tok) {
         if (tok === null || tok === undefined) return null;
-        var t = String(tok).replace(/\s+/g, '');
+        var t = String(tok).replace(/\\s+/g, '');
         if (!t) return null;
-        if (/^\d+$/.test(t)) return parseInt(t, 10);
+        if (/^\\d+$/.test(t)) return parseInt(t, 10);
         var units = {
           '영': 0, '공': 0, '제로': 0,
           '하나': 1, '한': 1, '일': 1,
@@ -8373,16 +8373,16 @@ async def daily_stocktake_page(
       }
       function dstVoiceParse(transcript) {
         var raw = String(transcript || '').trim();
-        raw = raw.replace(/([가-힣])(\d)/g, '$1 $2').replace(/(\d)([가-힣])/g, '$1 $2').replace(/\s+/g, ' ').trim();
+        raw = raw.replace(/([가-힣])(\\d)/g, '$1 $2').replace(/(\\d)([가-힣])/g, '$1 $2').replace(/\\s+/g, ' ').trim();
         var found = null;
-        var re = /(?:^|\s)([0-9]{1,4}|[가-힣]{1,6})\s*(개|건|매|병|박스)(?:요|야)?(?=\s|$)/g;
+        var re = /(?:^|\\s)([0-9]{1,4}|[가-힣]{1,6})\\s*(개|건|매|병|박스)(?:요|야)?(?=\\s|$)/g;
         var m;
         while ((m = re.exec(raw)) !== null) {
           var n = dstVoiceNum(m[1]);
           if (n !== null) found = {qty: n, start: m.index, end: m.index + m[0].length};
         }
         if (!found) {
-          var me = /(?:^|\s)([0-9]{1,4}|[가-힣]{1,6})\s*$/.exec(raw);
+          var me = /(?:^|\\s)([0-9]{1,4}|[가-힣]{1,6})\\s*$/.exec(raw);
           if (me) {
             var ne = dstVoiceNum(me[1]);
             if (ne !== null) found = {qty: ne, start: me.index, end: me.index + me[0].length};
@@ -8392,7 +8392,7 @@ async def daily_stocktake_page(
         var query = raw;
         if (found) query = raw.substring(0, found.start) + ' ' + raw.substring(found.end);
         query = query.replace(/재고실사|재고|실사|수량|입력해줘|입력|기록해줘|기록|확인해줘|확인|남았어요|남았어|있어요|있어|해줘|주세요|입니다|이야/g, ' ');
-        query = query.replace(/\s+/g, ' ').trim();
+        query = query.replace(/\\s+/g, ' ').trim();
         return {raw: raw, qty: qty, query: query};
       }
 
@@ -8417,7 +8417,7 @@ async def daily_stocktake_page(
           '확인': true, '남았어': true, '남았어요': true, '있어': true, '있어요': true,
           '해줘': true, '주세요': true, '개': true, '건': true
         };
-        var arr = txt.split(/\s+/);
+        var arr = txt.split(/\\s+/);
         var out = [];
         for (var i = 0; i < arr.length; i++) {
           var tok = dstVoiceTokenNorm(arr[i]);
@@ -12618,9 +12618,9 @@ async def scan_dup(request: Request, token: str, manual: str = ""):
         head_title = "연속 스캔 확인"
         head_icon = "⚡"
         question_html = (
-            f"다른 상품을 스캔한 지 2초도 되지 않았습니다.<br>"
-            f"휴대폰 화면 복원 등으로 스캔이 저절로 연속 실행되는 경우가 있어 확인합니다.<br>"
-            f"<b>방금 실제로 QR을 연속으로 스캔한 것이 맞습니까?</b>"
+            "다른 상품을 스캔한 지 2초도 되지 않았습니다.<br>"
+            "휴대폰 화면 복원 등으로 스캔이 저절로 연속 실행되는 경우가 있어 확인합니다.<br>"
+            "<b>방금 실제로 QR을 연속으로 스캔한 것이 맞습니까?</b>"
         )
         yes_label = "맞습니다"
         yes_sub = f"{action_label} 처리"
