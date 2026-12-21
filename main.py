@@ -4610,6 +4610,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     if is_master:
         menus.append(("security-group", None, "🛡️", "보안", [
             ("등록코드 발급", "/master/security"),
+            ("지점 관리", "/master/security"),
             ("접속 기록", "/master/login-history"),
             ("내 기기", "/my-security"),
         ]))
@@ -5593,6 +5594,11 @@ def _my_security_page(user: dict, session_token: str, message: str = "", error: 
     if not rows:
         h.append('<div style="font-size:13px;color:#666;">등록된 기기가 없습니다.</div>')
     else:
+        revoked_count = sum(1 for d in rows if dict(d).get("revoked_at"))
+        if revoked_count:
+            # 폐기된 기기는 기본 숨김 — 목록이 길어지면 사용 중인 기기 파악이 어려워져서 (2026-12-21 사용자 지시)
+            h.append('<div style="margin:0 0 6px;"><button type="button" onclick="msToggleRevoked(this)" style="font-size:12px;padding:4px 10px;background:#EEF1F5;color:#445064;border:none;border-radius:8px;cursor:pointer;">폐기된 기기 ' + str(revoked_count) + '개 보기</button></div>'
+                     '<script>function msToggleRevoked(btn){var rs=document.querySelectorAll(".ms-revoked-row");var show=rs.length&&rs[0].style.display==="none";rs.forEach(function(r){r.style.display=show?"":"none";});btn.textContent=show?"폐기된 기기 숨기기":"폐기된 기기 "+rs.length+"개 보기";}</script>')
         h.append('<table style="font-size:12px;"><thead><tr><th>지점</th><th>구분</th><th>사용자명</th><th>등록일</th><th>마지막 사용</th><th>IP</th><th>상태</th><th></th></tr></thead><tbody>')
         for d in rows:
             dd = dict(d)
@@ -5601,7 +5607,8 @@ def _my_security_page(user: dict, session_token: str, message: str = "", error: 
             actor = _device_actor_label(dd.get("device_user_name"), dd.get("device_kind"), dd.get("device_branch_name"))
             btn = '' if revoked else ('<form method="post" action="/my-security/revoke-device"><input type="hidden" name="device_id" value="'
                                       + str(int(dd.get("id") or 0)) + '"><button class="btn" style="background:#B91C1C;padding:4px 8px;font-size:11px;" type="submit">폐기</button></form>')
-            h.append('<tr><td>' + esc(str(dd.get("device_branch_name") or '-')) + '</td><td>' + kind + '</td><td>' + esc(actor) + '</td><td>' + esc(str(dd.get("created_at") or "")[:16]) + '</td><td>' + esc(str(dd.get("last_used_at") or "")[:16])
+            row_attrs = ' class="ms-revoked-row" style="display:none;"' if revoked else ''
+            h.append('<tr' + row_attrs + '><td>' + esc(str(dd.get("device_branch_name") or '-')) + '</td><td>' + kind + '</td><td>' + esc(actor) + '</td><td>' + esc(str(dd.get("created_at") or "")[:16]) + '</td><td>' + esc(str(dd.get("last_used_at") or "")[:16])
                      + '</td><td>' + esc(str(dd.get("last_ip") or "")) + '</td><td>' + ('폐기됨' if revoked else '사용중') + '</td><td>' + btn + '</td></tr>')
         h.append('</tbody></table>')
     h.append('</div>')
@@ -18356,14 +18363,8 @@ async def master_login_history_page(
     """
     return HTMLResponse(content=render_page(content, user, "login-history"))
 
-@app.get("/master/branch-manage", response_class=HTMLResponse)
-async def master_branch_manage_page(session_token: str = Cookie(default=None)):
-    user = get_session(session_token)
-    if not user or not _master_menu_user(user, "branch-manage"):
-        return RedirectResponse(url="/login", status_code=303)
-    if not has_menu_permission(user["login_id"], "branch-manage"):
-        return RedirectResponse(url="/master", status_code=303)
-
+def _branch_manage_content(user) -> str:
+    """지점_계정 관리 콘텐츠 HTML — /master/branch-manage와 /master/security 아코디언이 공유."""
     branches = get_branches(branch_type=None)  # 지점관리 화면은 본사도 포함
     rows_html = ""
     for b in branches:
@@ -18617,7 +18618,18 @@ async def master_branch_manage_page(session_token: str = Cookie(default=None)):
       }}
     </script>
     """
-    return HTMLResponse(content=render_page(content, user, "master"))
+    return content
+
+
+@app.get("/master/branch-manage", response_class=HTMLResponse)
+async def master_branch_manage_page(session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user or not _master_menu_user(user, "branch-manage"):
+        return RedirectResponse(url="/login", status_code=303)
+    if not has_menu_permission(user["login_id"], "branch-manage"):
+        return RedirectResponse(url="/master", status_code=303)
+
+    return HTMLResponse(content=render_page(_branch_manage_content(user), user, "master"))
 
 
 @app.post("/master/branch-manage/add")
@@ -22158,6 +22170,18 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
              '<li>배포 후 며칠간 마감/중복결제/결제 수정 반영이 정상인지 확인합니다.</li>'
              '<li>인쇄된 구형 QR 교체가 끝나면 QR_REQUIRE_SIGNATURE=1을 설정해 무서명 QR을 차단합니다.</li>'
              '</ol></div>')
+
+    # 지점_계정 관리 아코디언 — 2026-12-21 사용자 지시로 /master/branch-manage를 이 페이지에 병합.
+    # 기본값은 닫힘. 내용이 길어 max-height 제한을 해제한다. 권한은 기존 페이지와 동일하게 검사.
+    if _master_menu_user(user, "branch-manage") and has_menu_permission(user["login_id"], "branch-manage"):
+        h.append(ACCORDION_CSS_JS)
+        h.append('<style>.accordion-body.open.branch-manage-acc{max-height:none;}</style>')
+        h.append('<div class="accordion-group">'
+                 '<div class="accordion-header" id="acc-header-branch-manage" onclick="toggleAccordion(\'branch-manage\')">'
+                 '<span>🏬 지점_계정 관리</span><span class="accordion-arrow">▶</span></div>'
+                 '<div class="accordion-body branch-manage-acc" id="acc-body-branch-manage">'
+                 + _branch_manage_content(user) +
+                 '</div></div>')
     return "".join(h)
 
 
@@ -22166,7 +22190,7 @@ async def master_security_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
     if not user or (user["role"] != "master" and user.get("branch_type") != "hq"):
         return RedirectResponse(url="/login", status_code=303)
-    if user["role"] != "master" and not has_menu_permission(user["login_id"], "security"):
+    if user["role"] != "master" and not (has_menu_permission(user["login_id"], "security") or has_menu_permission(user["login_id"], "branch-manage")):
         return RedirectResponse(url="/master", status_code=303)
     return HTMLResponse(content=render_page(_security_page_html(user), user, "security"))
 
@@ -22261,16 +22285,7 @@ async def master_page(session_token: str = Cookie(default=None)):
 
     # ---- 지점_계정 관리 (단독 상단, 아코디언 아님) ----
     branch_card_html = ""
-    if menu_allowed("branch-manage"):
-        branch_card_html = """
-      <a href="/master/branch-manage" style="text-decoration:none;">
-        <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
-          <div style="font-size:32px;">🏬</div>
-          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">지점_계정 관리</div>
-          <div style="color:#888;font-size:12px;margin-top:4px;">지점 추가/삭제</div>
-        </div>
-      </a>
-        """
+    # 지점_계정 관리 단독 카드는 계정/보안 관리 페이지에 병합됨 (2026-12-21)
 
     # ---- 발주서 미리보기 (단독 상단, 아코디언 아님) ----
     po_preview_card_html = ""
@@ -22489,13 +22504,13 @@ async def master_page(session_token: str = Cookie(default=None)):
         </div>
       </a>
         """)
-    if menu_allowed("security"):
+    if menu_allowed("security") or menu_allowed("branch-manage"):
         etc_cards.append("""
       <a href="/master/security" style="text-decoration:none;">
         <div class="card" style="text-align:center;padding:24px;cursor:pointer;">
           <div style="font-size:32px;">🛡️</div>
-          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">등록코드 발급/기기 인증</div>
-          <div style="color:#888;font-size:12px;margin-top:4px;">보안 상태·기기 등록코드 관리</div>
+          <div style="font-weight:bold;color:#1E2761;margin-top:8px;">계정/보안 관리</div>
+          <div style="color:#888;font-size:12px;margin-top:4px;">지점 계정·기기 등록코드·보안 상태</div>
         </div>
       </a>
         """)
