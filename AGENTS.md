@@ -111,7 +111,7 @@
 사용자 지시: "다 전부 별도 세션으로 순차적 진행해서 보고해줘". 각 항목은 독립 세션에서 하나씩 진행하고 완료 시 이 목록에서 상태를 갱신한다. 순서대로 진행한다.
 
 - [x] **1. pyflakes/중복 FastAPI 객체 정리** — 완료(2026-12-21). invalid escape 전수 제거(JS 정규식 8건 — 출력 동일성 보장 변환), f-string 플레이스홀더 없음 6건 제거, 중복 라우트 0건 확인(361개 전부 유일). 미사용 지역변수 29건은 실행 영향 없는 표면 경고이고 우변에 함수 호출이 섞여 있어 일괄 삭제가 위험 — 개별 검토 사항으로 보류(사용자 결정).
-- [ ] **2. 대형 화면 페이지네이션/lazy loading**: 행 수 많은 화면(재고 목록, scan 로그 조회, 발주 후보 등) 실제 렌더링 행 수 측정 후 100행+ 표시하는 페이지만 페이지네이션 적용. 정렬/필터 상태 유지 필수. 과도한 적용 금지 — 체감 느린 화면만.
+- [x] **2. 대형 화면 페이지네이션/lazy loading** — 완료(2026-12-21): **측정 결과 적용 불필요로 종결**. 운영 데이터 기준 지점당 품목 ~151개(재고 목록 최대치), scan-log는 이미 LIMIT 200, sales_records 4.5만 행이지만 렌더링 경로는 전부 날짜/지점 필터 또는 DISTINCT/집계로 제한됨. 무제한 렌더링 페이지 없음. 150행 규모 고정 테이블은 서버 렌더링~200KB로 모바일에서도 무리 없고, 페이지네이션은 오히려 스크롤 탐색 UX를 해쳐 미적용이 정답.
 - [ ] **3. CSP 헤더 적용** (가장 큼 — 마지막): inline script가 수백 개라 nonce 방식은 사실상 불가. 현실적 경로: `Content-Security-Policy-Report-Only`로 `script-src 'unsafe-inline'` 베이스라인부터 시작해 보고 수집 → 점진 강화. 또는 script-src만 제외한 CSP(frame-ancestors, object-src 'none', base-uri 'self' 등) 적용 — 이것만으로도 clickjacking/object injection 방어 가치 있음. 적용 전 실기기 확인 필수.
 - [ ] **4. Preview 환경 구 DATABASE_URL 정리**: `vercel env rm DATABASE_URL preview` — 단 Preview에서 의도적으로 쓰는 값인지 먼저 확인(Production은 이미 신규). 사용자 승인 후 실행.
 
