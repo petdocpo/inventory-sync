@@ -8832,10 +8832,10 @@ async def daily_stocktake_page(
         + filter_html
         + notices_html
         + '<div id="dstPresence" style="margin-bottom:12px;"></div>'
-        + '<div class="card"><div class="table-scroll-wrap"><table data-colkey="dst-main" data-colw data-colver="2026-11-17" style="table-layout:fixed;min-width:1184px;"><colgroup>'
-        '<col style="width:83px"><col style="width:225px"><col style="width:107px"><col style="width:95px">'
-        '<col style="width:118px"><col style="width:59px"><col style="width:59px"><col style="width:59px">'
-        '<col style="width:130px"><col style="width:83px"><col style="width:166px"></colgroup>'
+        + '<div class="card"><div class="table-scroll-wrap"><table data-colkey="dst-main" data-colw data-colver="2026-12-21-fit" style="table-layout:fixed;min-width:830px;"><colgroup>'
+        '<col style="width:65px"><col style="width:190px"><col style="width:85px"><col style="width:55px">'
+        '<col style="width:70px"><col style="width:42px"><col style="width:42px"><col style="width:42px">'
+        '<col style="width:75px"><col style="width:55px"><col style="width:110px"></colgroup>'
         "<thead><tr>"
         '<th>지점</th>'
         '<th style="cursor:pointer;user-select:none;" onclick="dstSortCol(this,\'name\')">상품명 <span class="dst-sm" data-for="name"></span></th>'
