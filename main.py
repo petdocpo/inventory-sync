@@ -3919,12 +3919,21 @@ _COLUMN_SETTINGS_HTML = """
             if (!cvEligible(table)) return;
             var suffix = String(cvTableId(table)) + ((table.getAttribute('data-colver') || '') ? '_' + table.getAttribute('data-colver') : '');
             tables[suffix] = cvHidden(table);
-            // 컬럼 너비 기본값 — 현재 렌더링된 헤더 셀 너비
+            // 컬럼 너비 기본값 — 숨김 칼럼은 offsetWidth가 0이라 colgroup의 마지막 너비를 대신 읽는다.
+            // 0이 섞이면 서버 범위 검증(20~2000)에서 값이 빠져 배열 길이가 깨지고 복원이 무시됐다.
             try {
               var cells = window.__cvColHeaderCells ? window.__cvColHeaderCells(table) : null;
               if (cells && cells.length) {
+                var cgcols = table.querySelectorAll('colgroup col');
                 var ws = [];
-                for (var i = 0; i < cells.length; i++) { ws.push(Math.round(cells[i].offsetWidth)); }
+                for (var i = 0; i < cells.length; i++) {
+                  var w = Math.round(cells[i].offsetWidth);
+                  if (!w && cgcols.length === cells.length) {
+                    var cwv = parseFloat(cgcols[i].style.width) || 0;
+                    if (cwv > 0) w = Math.round(cwv);
+                  }
+                  ws.push(w);
+                }
                 tables[suffix + '_w'] = ws;
               }
             } catch (e) {}
@@ -3969,6 +3978,16 @@ _COLUMN_SETTINGS_HTML = """
           var bar = document.getElementById('colSetDefaultBar');
           if (bar) bar.style.display = 'block';
         }
+        // 마스터 자동 기본값 저장 — 칼럼 너비 드래그가 끝나면 1.5초 디바운스로 서버 기본값에 반영한다.
+        // 사용자 지시(2026-12-21): 헤더 저장 버튼을 누르지 않아도 조정이 기본값으로 저장되게.
+        var __cvAutoSaveTimer = null;
+        window.__cvAutoSaveDefaults = function() {
+          if (!COL_DEFAULTS_MASTER) return;
+          clearTimeout(__cvAutoSaveTimer);
+          __cvAutoSaveTimer = setTimeout(function() {
+            cvPostDefaults(cvCollectPageTables()).catch(function() {});
+          }, 1500);
+        };
         cvApplyAll();
         cvInjectButtons();
         var __cvTimer = null;
@@ -4997,13 +5016,26 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
           if (layout === 'auto' && !table.hasAttribute('data-colw')) return false;
           return true;
         }}
+        // 표시 셀은 offsetWidth, 숨김 셀(display:none → offsetWidth 0)은 colgroup에 남아 있는
+        // 마지막 너비를 대신 읽는다. 0이 섞여 저장되면 복원 검증이 통째로 실패해 너비가 초기화됐다.
+        function collectWidths(table) {{
+          var ths = colHeaderCells(table);
+          var cols = table.querySelectorAll('colgroup col');
+          var widths = [];
+          ths.forEach(function(th, i) {{
+            var w = Math.round(th.offsetWidth);
+            if (!w && cols.length === ths.length) {{
+              var cw = parseFloat(cols[i].style.width) || 0;
+              if (cw > 0) w = Math.round(cw);
+            }}
+            widths.push(w);
+          }});
+          return widths;
+        }}
         function saveTable(table) {{
           var tIdx = tableIndexOf(table);
           if (tIdx < 0) return;
-          var widths = [];
-          colHeaderCells(table).forEach(function(th) {{
-            widths.push(Math.round(th.offsetWidth));
-          }});
+          var widths = collectWidths(table);
           try {{
             localStorage.setItem(storageKey(table), JSON.stringify(widths));
           }} catch (e) {{}}
@@ -5026,13 +5058,18 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
               var widths = JSON.parse(saved);
               var ths = colHeaderCells(table);
               if (!Array.isArray(widths) || widths.length !== ths.length) return;
-              var sum = 0;
-              var valid = true;
-              widths.forEach(function(w) {{
-                if (typeof w !== 'number' || !isFinite(w) || w <= 0) valid = false;
-                else sum += w;
+              // 깨진 값(0/음수/비숫자 — 과거 숨김 칼럼 0 저장분)은 해당 칼럼만 현재 너비로 두고
+              // 나머지는 복원한다. 예전에는 하나라도 깨지면 전체 복원이 무시돼 너비가 초기화됐다.
+              var cols0 = table.querySelectorAll('colgroup col');
+              widths = widths.map(function(w, i) {{
+                if (typeof w !== 'number' || !isFinite(w) || w <= 0) {{
+                  var cw = (cols0.length === ths.length) ? (parseFloat(cols0[i].style.width) || 0) : 0;
+                  return cw > 0 ? cw : Math.round(ths[i].offsetWidth) || 80;
+                }}
+                return w;
               }});
-              if (!valid) return;
+              var sum = 0;
+              widths.forEach(function(w) {{ sum += w; }});
               ths.forEach(function(th, i) {{ th.style.width = widths[i] + 'px'; }});
               var cols = table.querySelectorAll('colgroup col');
               if (cols.length === ths.length) {{ cols.forEach(function(c, i) {{ c.style.width = widths[i] + 'px'; }}); }}
@@ -5083,7 +5120,15 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
           }}
           function freezeTable() {{
             ths = colHeaderCells(table);
-            widths = colFrozenWidths(Array.prototype.map.call(ths, function(th) {{ return th.offsetWidth; }}));
+            var _cg = table.querySelectorAll('colgroup col');
+            widths = colFrozenWidths(Array.prototype.map.call(ths, function(th, i) {{
+              var w = th.offsetWidth;
+              if (!w && _cg.length === ths.length) {{
+                var cw = parseFloat(_cg[i].style.width) || 0;
+                if (cw > 0) w = cw;
+              }}
+              return w;
+            }}));
             shown = widths.slice();
             mins = Array.prototype.map.call(ths, function(th) {{
               return parseFloat(window.getComputedStyle(th).minWidth) || 0;
@@ -5124,7 +5169,12 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             function endDrag() {{
               if (!drag) return;
               drag = null;
-              if (dirty) saveTable(table);
+              if (dirty) {{
+                saveTable(table);
+                // 마스터는 조정 확정 시 서버 기본값에도 자동 반영 — 헤더 저장 버튼을 누르지 않아도 된다.
+                // 저장 실패해도 개인 localStorage에는 이미 저장돼 있어 사용자 조정은 유지된다.
+                if (window.__cvAutoSaveDefaults) window.__cvAutoSaveDefaults();
+              }}
             }}
             handle.addEventListener('pointerup', endDrag);
             handle.addEventListener('pointercancel', endDrag);
@@ -5150,7 +5200,10 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             function endDragTouch() {{
               if (!drag) return;
               drag = null;
-              if (dirty) saveTable(table);
+              if (dirty) {{
+                saveTable(table);
+                if (window.__cvAutoSaveDefaults) window.__cvAutoSaveDefaults();
+              }}
             }}
             handle.addEventListener('touchend', endDragTouch);
             handle.addEventListener('touchcancel', endDragTouch);
