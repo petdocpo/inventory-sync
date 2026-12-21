@@ -3927,14 +3927,20 @@ _COLUMN_SETTINGS_HTML = """
                 var cgcols = table.querySelectorAll('colgroup col');
                 var ws = [];
                 for (var i = 0; i < cells.length; i++) {
-                  var w = Math.round(cells[i].offsetWidth);
-                  if (!w && cgcols.length === cells.length) {
+                  // collectWidths와 동일하게 colgroup이 정규 소스 — offsetWidth는 재분배 오염됨
+                  var w = 0;
+                  if (cgcols.length === cells.length) {
                     var cwv = parseFloat(cgcols[i].style.width) || 0;
                     if (cwv > 0) w = Math.round(cwv);
                   }
+                  if (!w) w = Math.round(cells[i].offsetWidth);
                   ws.push(w);
                 }
-                tables[suffix + '_w'] = ws;
+                // 길이가 칼럼 수와 다르거나 0/음수가 섞인 깨진 배열은 아예 저장하지 않는다
+                // (서버가 범위 밖 값만 빼면 길이가 깨져 복원 검증을 영구 실패시켰다)
+                if (ws.length === cells.length && ws.every(function(v) { return v >= 20 && v <= 2000; })) {
+                  tables[suffix + '_w'] = ws;
+                }
               }
             } catch (e) {}
             // 폰트 크기 기본값
@@ -4029,13 +4035,21 @@ async def column_defaults_save(request: Request, session_token: str = Cookie(def
         # 키 접미사별 허용 범위 — _w: 컬럼 너비(px), _f: 폰트 크기, 기본: 숨김 항목 인덱스
         _lo, _hi = (20, 2000) if suffix.endswith("_w") else ((6, 24) if suffix.endswith("_f") else (0, 100))
         vals = []
+        bad = False
         for v in hidden[:200]:
             try:
                 iv = int(v)
             except (TypeError, ValueError):
+                bad = True
                 continue
             if _lo <= iv <= _hi:
                 vals.append(iv)
+            elif suffix.endswith(("_w", "_o")):
+                bad = True
+        # 너비/순서 배열은 순서·길이가 칼럼과 정렬돼야 하므로 하나라도 깨지면 통째로 거부한다.
+        # 예전에는 범위 밖 값만 빼서 배열 길이가 칼럼 수와 어긋나 복원이 영구 무시됐다.
+        if suffix.endswith(("_w", "_o")) and bad:
+            continue
         # 너비(_w)/컬럼순서(_o)는 배열 순서가 의미가 있으므로 정렬하지 않는다
         clean[page + "_" + suffix] = vals if suffix.endswith(("_w", "_o")) else sorted(set(vals))
 
@@ -5019,16 +5033,20 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         }}
         // 표시 셀은 offsetWidth, 숨김 셀(display:none → offsetWidth 0)은 colgroup에 남아 있는
         // 마지막 너비를 대신 읽는다. 0이 섞여 저장되면 복원 검증이 통째로 실패해 너비가 초기화됐다.
+        // 너비의 정규 소스는 colgroup 인라인 스타일이다 — 드래그/복원 시 항상 colgroup이 먼저 갱신된다.
+        // th.offsetWidth는 숨김 칼럼이 있을 때 테이블 고정 폭이 가시 칼럼에 재분배돼 부풀려지고,
+        // 깨진 레이아웃에서는 비정상값(수백~천px)이 측정돼 저장할수록 너비가 증폭되는 라쳇이 발생했다.
         function collectWidths(table) {{
           var ths = colHeaderCells(table);
           var cols = table.querySelectorAll('colgroup col');
           var widths = [];
           ths.forEach(function(th, i) {{
-            var w = Math.round(th.offsetWidth);
-            if (!w && cols.length === ths.length) {{
+            var w = 0;
+            if (cols.length === ths.length) {{
               var cw = parseFloat(cols[i].style.width) || 0;
               if (cw > 0) w = Math.round(cw);
             }}
+            if (!w) w = Math.round(th.offsetWidth);
             widths.push(w);
           }});
           return widths;
@@ -23322,9 +23340,9 @@ async def master_db_admin_page(
       <div class="table-scroll-wrap" style="max-height:72vh;overflow:auto;">
         <table id="dbadminTable" class="dbadmin-table" data-colkey="db-admin" data-colver="2026-12-10">
           <colgroup>
-            <col style="width:190px"><col style="width:220px"><col style="width:310px">
-            <col style="width:135px"><col style="width:230px"><col style="width:100px">
-            <col style="width:90px"><col style="width:230px">
+            <col style="width:130px"><col style="width:150px"><col style="width:210px">
+            <col style="width:90px"><col style="width:150px"><col style="width:80px">
+            <col style="width:60px"><col style="width:150px">
           </colgroup>
           <thead><tr>
             <th>{sort_link('테이블', 'name')}</th>
@@ -25519,7 +25537,7 @@ async def purchase_order_product_settings_page(
         <p style="font-size:11px;color:#888;margin:6px 0 0 0;">체크한 행들을 품번 기준으로 묶어 같은 지점 설정을 한 번에 저장합니다. 월예외는 품명 기준으로 묶입니다.</p>
       </div>
 
-      <table class="pm-table" data-colkey="pm-main" data-colw data-colver="2026-12-08" style="table-layout:fixed;min-width:1680px;"><colgroup><col style="width:44px"><col style="width:100px"><col style="width:180px"><col style="width:110px"><col style="width:100px"><col style="width:120px"><col style="width:80px"><col style="width:90px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:80px"><col style="width:70px"><col style="width:100px"><col style="width:90px"><col style="width:110px"><col style="width:140px"><col style="width:130px"><col style="width:140px"></colgroup>
+      <table class="pm-table" data-colkey="pm-main" data-colw data-colver="2026-12-21-fit" style="table-layout:fixed;min-width:1680px;"><colgroup><col style="width:36px"><col style="width:70px"><col style="width:150px"><col style="width:90px"><col style="width:70px"><col style="width:90px"><col style="width:60px"><col style="width:55px"><col style="width:50px"><col style="width:80px"><col style="width:60px"><col style="width:55px"><col style="width:50px"><col style="width:70px"><col style="width:60px"><col style="width:80px"><col style="width:70px"><col style="width:70px"><col style="width:80px"></colgroup>
         <thead><tr>
           <th style="text-align:center;"><input type="checkbox" id="pmCheckAll" onclick="togglePmCheckAll(this)" style="width:18px;height:18px;"></th>
           <th class="pm-col-branch">지점</th>
@@ -26197,7 +26215,7 @@ async def purchase_order_settings_guide(
         <button class="btn" type="submit">검색</button>
         <a href="/master/purchase-order/settings-guide" style="padding:10px 14px;background:#eee;border-radius:8px;font-size:13px;text-decoration:none;color:#555;">초기화</a>
       </form>
-      <table data-colkey="guide-main" data-colw data-colver="2026-12-10" style="table-layout:fixed;min-width:1250px;"><colgroup><col style="width:110px"><col style="width:200px"><col style="width:80px"><col style="width:160px"><col style="width:70px"><col style="width:80px"><col style="width:70px"><col style="width:70px"><col style="width:100px"><col style="width:150px"><col style="width:150px"></colgroup>
+      <table data-colkey="guide-main" data-colw data-colver="2026-12-21-fit" style="table-layout:fixed;min-width:1250px;"><colgroup><col style="width:90px"><col style="width:160px"><col style="width:60px"><col style="width:120px"><col style="width:55px"><col style="width:60px"><col style="width:55px"><col style="width:55px"><col style="width:80px"><col style="width:110px"><col style="width:110px"></colgroup>
         <thead><tr>
           <th>품번</th><th>상품명</th><th>지점행</th><th>적용 분류</th>
           <th>소모품(체크 시, 발주)</th><th>전체미발주</th><th>리드타임</th><th>MOQ</th><th>최소안전재고</th>
