@@ -3871,6 +3871,36 @@ _COLUMN_SETTINGS_HTML = """
               lab.appendChild(cb);
               lab.appendChild(document.createTextNode(u.label));
               rowDiv.appendChild(lab);
+              // 너비 스테퍼 — 터치 기기에서 드래그 핸들 없이 조정 (칼럼 수와 헤더 수가 일치하는 테이블만)
+              try {
+                var thsW = window.__cvColHeaderCells ? window.__cvColHeaderCells(table) : [];
+                if (window.__cvWidthBump && thsW.length === units.length) {
+                  var wWrap = document.createElement('span');
+                  wWrap.style.cssText = 'display:inline-flex;align-items:center;gap:2px;margin-left:auto;';
+                  var wLbl = document.createElement('span');
+                  wLbl.style.cssText = 'font-size:11px;color:#666;min-width:34px;text-align:center;';
+                  var cgW = table.querySelectorAll('colgroup col');
+                  var curW = (cgW.length === thsW.length ? (parseFloat(cgW[pos] && cgW[pos].style.width) || 0) : 0)
+                             || Math.round(thsW[pos].offsetWidth) || 0;
+                  wLbl.textContent = curW ? curW + 'px' : '-';
+                  var mkW = function(txt, delta) {
+                    var b = document.createElement('button');
+                    b.type = 'button'; b.textContent = txt;
+                    b.title = '너비 ' + (delta < 0 ? '줄이기' : '늘리기') + ' (10px)';
+                    b.style.cssText = 'border:1px solid #ccc;background:#fff;border-radius:6px;'
+                      + 'padding:4px 10px;font-size:14px;cursor:pointer;min-width:34px;touch-action:manipulation;';
+                    b.addEventListener('click', function() {
+                      var nw = window.__cvWidthBump(table, pos, delta);
+                      if (nw) wLbl.textContent = nw + 'px';
+                    });
+                    return b;
+                  };
+                  wWrap.appendChild(mkW('−', -10));
+                  wWrap.appendChild(wLbl);
+                  wWrap.appendChild(mkW('＋', 10));
+                  rowDiv.appendChild(wWrap);
+                }
+              } catch (e) {}
               box.appendChild(rowDiv);
             });
             var reset = document.createElement('button');
@@ -5059,6 +5089,32 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
             localStorage.setItem(storageKey(table), JSON.stringify(widths));
           }} catch (e) {{}}
         }}
+        // 칼럼 설정 모달의 −/＋ 스테퍼용 — 드래그 핸들 없이 너비 조정 (터치 기기용).
+        // pos는 화면 표시 순서(DOM 순서) 기준 — 너비 적용도 DOM 순서라 칼럼 순서 변경과 무관하게 일치한다.
+        window.__cvWidthBump = function(table, pos, delta) {{
+          if (!isResizableTable(table)) return null;
+          var ths = colHeaderCells(table);
+          if (pos < 0 || pos >= ths.length) return null;
+          var cols = table.querySelectorAll('colgroup col');
+          var widths = [];
+          ths.forEach(function(th, i) {{
+            var w = 0;
+            if (cols.length === ths.length) w = parseFloat(cols[i].style.width) || 0;
+            if (!w) w = Math.round(th.offsetWidth) || 80;
+            widths.push(Math.round(w));
+          }});
+          widths[pos] = Math.min(600, Math.max(30, widths[pos] + delta));
+          var sum = 0;
+          ths.forEach(function(th, i) {{ th.style.width = widths[i] + 'px'; sum += widths[i]; }});
+          if (cols.length === ths.length) {{
+            cols.forEach(function(c, i) {{ c.style.width = widths[i] + 'px'; }});
+          }}
+          table.style.width = sum + 'px';
+          table.style.minWidth = sum + 'px';
+          saveTable(table);
+          if (window.__cvAutoSaveDefaults) window.__cvAutoSaveDefaults();
+          return widths[pos];
+        }};
         function restoreWidths() {{
           document.querySelectorAll('table').forEach(function(table) {{
             if (!isResizableTable(table)) return;
@@ -7812,6 +7868,21 @@ async def daily_stocktake_page(
         dstDiffFilterTick();
       }
 
+      // 로드 시 자가치유 — 위치 값이 있는 행의 실사 수량 칸이 합계와 다르면(과거 수동값 잔존)
+      // 합계로 맞춘다. 서버도 위치 우선이라 화면·저장이 일관된다.
+      function dstSyncLocRows() {
+        document.querySelectorAll('tr.dst-row').forEach(function(tr) {
+          if (dstLocSum(tr) === null) return;
+          var mi = tr.querySelector('.dst-input');
+          if (!mi) return;
+          var sum = dstLocSum(tr);
+          if (mi.value !== String(sum)) mi.value = String(sum);
+        });
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', dstSyncLocRows);
+      } else { dstSyncLocRows(); }
+
       // 위치 칸 입력 → 실사 수량 칸에 위치 합계를 자동 입력 (기존 수동값은 백업 후 복원)
       function dstLocInput(inp) {
         var tr = inp.closest('tr');
@@ -9293,11 +9364,18 @@ def _dst_write_counts(conn, save_id, branch_code: str, date_str: str, parsed: di
         elif ex is not None:
             l1, l2, l3 = (_dst_line_get(ex, "loc1_qty"), _dst_line_get(ex, "loc2_qty"),
                           _dst_line_get(ex, "loc3_qty"))
+            # 위치 칸은 기존값이 렌더링되므로 제출에 없으면서 수동 값만 있는 경우는
+            # 사용자가 위치 칸을 일부러 모두 비운 수동 전환 — 기존 위치 값을 지운다
+            if code in parsed and any(v is not None for v in (l1, l2, l3)):
+                l1 = l2 = l3 = None
         else:
             l1 = l2 = l3 = None
         loc_parts = [v for v in (l1, l2, l3) if v is not None]
         loc_sum = sum(loc_parts) if loc_parts else None
-        counted = manual if manual is not None else loc_sum
+        # 위치 값이 하나라도 있으면 위치 합계가 실사 수량이다 — 수동값 우선이면
+        # 과거 수동 입력이 DB에 남아 위치 수정이 영구히 반영되지 않는 함정이 된다
+        # (클라이언트도 위치 입력 시 실사 수량 칸을 합계로 덮어쓰는 동일한 우선순위)
+        counted = loc_sum if loc_sum is not None else manual
         # qr/ups는 저장 시점 최신값으로 갱신하되, 신규값이 NULL이면 기존 스냅샷 유지.
         # diff는 반드시 "저장·표시되는 ups_qty" 기준으로 계산해야 화면의 오차와 일치한다.
         prev_qr = _dst_line_get(ex, "qr_qty") if ex is not None else None
@@ -9424,6 +9502,13 @@ async def daily_stocktake_save(request: Request, session_token: str = Cookie(def
         if existing and (existing["status"] or "open") == "closed":
             raise HTTPException(status_code=409, detail="이미 마감된 실사입니다. 마감 후에는 수정할 수 없습니다.")
         _dst_write_counts(conn, save_id, branch_code, date_str, parsed, item_map, parsed_locs)
+        # 저장 완료 시 이 지점·날짜의 모든 입력 드래프트를 폐기 — 저장값이 진실이 되므로
+        # 타인의 낡은 드래프트(오입력)가 리로드 때마다 되살아나 덮어쓰는 루프를 끊는다
+        try:
+            _bc2, _ds2, _scope = _dst_draft_scope(user, branch_code, date_str)
+            conn.execute("DELETE FROM daily_stocktake_drafts WHERE scope_key=?", (_scope,))
+        except Exception:
+            pass
         conn.commit()
     finally:
         conn.close()
@@ -9501,6 +9586,12 @@ async def daily_stocktake_close(request: Request, session_token: str = Cookie(de
             "saved_by=?, saved_at=? WHERE id=?",
             (now_str, login, login, now_str, save_id)
         )
+        # 마감 완료 시에도 입력 드래프트 폐기 (저장 경로와 같은 이유 — 낡은 값 포이즌 루프 차단)
+        try:
+            _bc2, _ds2, _scope = _dst_draft_scope(user, branch_code, date_str)
+            conn.execute("DELETE FROM daily_stocktake_drafts WHERE scope_key=?", (_scope,))
+        except Exception:
+            pass
         conn.commit()
     finally:
         conn.close()

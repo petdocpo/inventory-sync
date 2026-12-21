@@ -2,405 +2,406 @@
 
 | 함수 | 위치 | 크기 | 설명 |
 |---|---|---|---|
-| daily_stocktake_page | main.py:7476 | 1448 | 재고실사 — 날짜/거래처/품류 선택 후 소모품 제외 품목 실사 수량 입력·저장. 마스터는 지점 선택 후 실사 가능. |
+| daily_stocktake_page | main.py:7532 | 1463 | 재고실사 — 날짜/거래처/품류 선택 후 소모품 제외 품목 실사 수량 입력·저장. 마스터는 지점 선택 후 실사 가능. |
 | init_db | main.py:2464 | 959 |  |
-| render_page | main.py:4355 | 887 | 공통 레이아웃 — 상단 타이틀 + 하단 메뉴 포함 |
-| purchase_order_product_settings_page | main.py:25267 | 670 |  |
-| master_teams_webhook_page | main.py:20380 | 649 |  |
-| master_survey_questions_page | main.py:16707 | 544 |  |
-| stock_closing_page | main.py:6180 | 508 | 재고 마감 — 날짜별 QR 입·출고 스캔 목록, QR 재고, 유비플러스 재고, 실사 수량 저장/마감, 오차 |
-| closing_page | main.py:32479 | 451 |  |
-| survey_write_page | main.py:15188 | 444 |  |
-| _compute_purchase_order_candidates | main.py:24117 | 407 | 지점x상품 조합별 발주 대상 여부 판정 + 주간/월간 분류 + 최종 발주수량 계산. |
-| master_page | main.py:22283 | 368 |  |
-| _stmt_detail_html | main.py:42581 | 337 |  |
-| purchase_tracking_status_page | main.py:27225 | 330 |  |
-| master_cron_manage_page | main.py:41396 | 325 |  |
-| safety_stock_page | main.py:40647 | 321 |  |
-| master_survey_list_page | main.py:16095 | 309 |  |
-| dashboard | main.py:11207 | 305 | 대시보드 — 불일치 품목만 표시 |
-| master_survey_responses_page | main.py:17457 | 293 |  |
-| _fetch_and_process_s3_csv | main.py:28061 | 286 | S3의 유비플러스 재고현황 CSV를 다운로드하여 재고수불부 형식과 동일하게 파싱/반영 |
-| closing_changes_page | main.py:32965 | 281 | 마감 후 결제내역 정정 반영 확인 — 마감 스냅샷은 바꾸지 않고 읽기 전용으로 비교한다. |
-| _branch_manage_content | main.py:18384 | 256 | 지점_계정 관리 콘텐츠 HTML — /master/branch-manage와 /master/security 아코디언이 공유. |
-| adjust_get | main.py:13295 | 248 |  |
-| master_custom_channel_page | main.py:18782 | 241 |  |
-| master_db_admin_page | main.py:23129 | 234 |  |
-| vendor_eval_page | main.py:13820 | 233 |  |
-| _closing_cash_html | main.py:31780 | 230 | 현금시재 입력 카드 — 영수증 사진 올리기 아래에 표시. |
-| stock_closing_verify | main.py:6691 | 218 | 마감 후 유비플러스 재고 반영 확인 — 마감 시점 UPS vs 현재 UPS(15분 주기 갱신) vs 실사수량 비교. |
-| closing_verify_preview | main.py:35895 | 216 | 엑셀 업로드 -> 일자별 현재 수신본과 비교 미리보기. DB에는 아무것도 쓰지 않는다. |
-| survey_edit_page | main.py:15819 | 215 |  |
-| qr_page | main.py:11984 | 214 |  |
-| master_stocktake_detail_page | main.py:28663 | 213 |  |
-| scan_dup | main.py:12592 | 195 | 중복/심야/자동진행 확인 화면 (읽기 전용). 이 주소를 새로고침해도 재고는 변경되지 않는다. |
-| safety_stock_compare_page | main.py:40200 | 193 |  |
-| scan_done | main.py:13001 | 192 | 스캔 완료 화면 (읽기 전용). scan_log를 조회만 하며 재고를 절대 변경하지 않는다. |
+| render_page | main.py:4385 | 913 | 공통 레이아웃 — 상단 타이틀 + 하단 메뉴 포함 |
+| purchase_order_product_settings_page | main.py:25358 | 670 |  |
+| master_teams_webhook_page | main.py:20471 | 649 |  |
+| master_survey_questions_page | main.py:16798 | 544 |  |
+| stock_closing_page | main.py:6236 | 508 | 재고 마감 — 날짜별 QR 입·출고 스캔 목록, QR 재고, 유비플러스 재고, 실사 수량 저장/마감, 오차 |
+| closing_page | main.py:32570 | 451 |  |
+| survey_write_page | main.py:15279 | 444 |  |
+| _compute_purchase_order_candidates | main.py:24208 | 407 | 지점x상품 조합별 발주 대상 여부 판정 + 주간/월간 분류 + 최종 발주수량 계산. |
+| master_page | main.py:22374 | 368 |  |
+| _stmt_detail_html | main.py:42672 | 337 |  |
+| purchase_tracking_status_page | main.py:27316 | 330 |  |
+| master_cron_manage_page | main.py:41487 | 325 |  |
+| safety_stock_page | main.py:40738 | 321 |  |
+| master_survey_list_page | main.py:16186 | 309 |  |
+| dashboard | main.py:11298 | 305 | 대시보드 — 불일치 품목만 표시 |
+| master_survey_responses_page | main.py:17548 | 293 |  |
+| _fetch_and_process_s3_csv | main.py:28152 | 286 | S3의 유비플러스 재고현황 CSV를 다운로드하여 재고수불부 형식과 동일하게 파싱/반영 |
+| closing_changes_page | main.py:33056 | 281 | 마감 후 결제내역 정정 반영 확인 — 마감 스냅샷은 바꾸지 않고 읽기 전용으로 비교한다. |
+| _branch_manage_content | main.py:18475 | 256 | 지점_계정 관리 콘텐츠 HTML — /master/branch-manage와 /master/security 아코디언이 공유. |
+| adjust_get | main.py:13386 | 248 |  |
+| master_custom_channel_page | main.py:18873 | 241 |  |
+| master_db_admin_page | main.py:23220 | 234 |  |
+| vendor_eval_page | main.py:13911 | 233 |  |
+| _closing_cash_html | main.py:31871 | 230 | 현금시재 입력 카드 — 영수증 사진 올리기 아래에 표시. |
+| stock_closing_verify | main.py:6747 | 218 | 마감 후 유비플러스 재고 반영 확인 — 마감 시점 UPS vs 현재 UPS(15분 주기 갱신) vs 실사수량 비교. |
+| closing_verify_preview | main.py:35986 | 216 | 엑셀 업로드 -> 일자별 현재 수신본과 비교 미리보기. DB에는 아무것도 쓰지 않는다. |
+| survey_edit_page | main.py:15910 | 215 |  |
+| qr_page | main.py:12075 | 214 |  |
+| master_stocktake_detail_page | main.py:28754 | 213 |  |
+| scan_dup | main.py:12683 | 195 | 중복/심야/자동진행 확인 화면 (읽기 전용). 이 주소를 새로고침해도 재고는 변경되지 않는다. |
+| safety_stock_compare_page | main.py:40291 | 193 |  |
+| scan_done | main.py:13092 | 192 | 스캔 완료 화면 (읽기 전용). scan_log를 조회만 하며 재고를 절대 변경하지 않는다. |
 | master_notice_detail | main.py:1432 | 189 |  |
-| master_vendor_eval_page | main.py:14509 | 188 |  |
-| master_notification_settings_page | main.py:20194 | 184 |  |
-| survey_submit | main.py:15635 | 181 |  |
-| _db_admin_collect_overview | main.py:22785 | 179 |  |
-| purchase_order_settings_guide | main.py:26050 | 179 | 발주 규칙 설명 페이지 — 품번별로 실제 적용되는 예외 변수(소모품/미발주/리드타임/MOQ/월예외 등)를 시각화. |
-| master_daily_stocktake_page | main.py:9881 | 178 | 마스터 > 지점 재고실사 결과 목록 |
-| _process_raw_upload_master | main.py:38237 | 177 | 마스터 전용 — 헤더가 2행에 있고 컬럼명이 다른 '재고수불부' 형식 처리 |
-| _process_raw_upload | main.py:38416 | 174 |  |
-| purchase_tracking_page | main.py:23685 | 173 |  |
-| _fetch_and_process_purchase_records_csv | main.py:37137 | 171 | 구매내역 CSV를 외부 소스(URL)에서 다운로드하여 자동 반영. URL은 PURCHASE_RECORDS_CSV_URL 환경변수로 지정. |
-| _process_product_master_csv_text | main.py:37857 | 171 | 상품마스터 CSV 텍스트를 product_master에 upsert (pull/push 공용). |
-| master_data_page | main.py:23367 | 168 |  |
-| master_survey_responses_export | main.py:17983 | 166 |  |
-| scan_log_page | main.py:13647 | 165 |  |
-| daily_stocktake_test | main.py:9009 | 164 | 재고실사 연습 페이지 — 가짜 데이터로 입력→오차계산→저장/마감 흐름을 실제 저장 없이 체험 |
-| inventory_page | main.py:11517 | 163 |  |
-| statement_check_month_page | main.py:43055 | 162 | 월별 거래명세서 ↔ 발주내역 대조 요약. |
-| master_sc_estimate_test | main.py:6978 | 161 | 오차 추정 미리보기 — 텍스트 추정 vs 타임라인 2행 표시 비교용 테스트 페이지 (마스터 전용) |
-| eval_criteria_page | main.py:21358 | 157 |  |
-| _sync_payment_records | main.py:30300 | 155 | 결제내역 CSV를 받아 payment_records에 슬롯별 스냅샷으로 적재하고, 100일 지난 데이터를 삭제한다. |
+| master_vendor_eval_page | main.py:14600 | 188 |  |
+| master_notification_settings_page | main.py:20285 | 184 |  |
+| survey_submit | main.py:15726 | 181 |  |
+| _db_admin_collect_overview | main.py:22876 | 179 |  |
+| purchase_order_settings_guide | main.py:26141 | 179 | 발주 규칙 설명 페이지 — 품번별로 실제 적용되는 예외 변수(소모품/미발주/리드타임/MOQ/월예외 등)를 시각화. |
+| master_daily_stocktake_page | main.py:9972 | 178 | 마스터 > 지점 재고실사 결과 목록 |
+| _process_raw_upload_master | main.py:38328 | 177 | 마스터 전용 — 헤더가 2행에 있고 컬럼명이 다른 '재고수불부' 형식 처리 |
+| _process_raw_upload | main.py:38507 | 174 |  |
+| purchase_tracking_page | main.py:23776 | 173 |  |
+| _fetch_and_process_purchase_records_csv | main.py:37228 | 171 | 구매내역 CSV를 외부 소스(URL)에서 다운로드하여 자동 반영. URL은 PURCHASE_RECORDS_CSV_URL 환경변수로 지정. |
+| _process_product_master_csv_text | main.py:37948 | 171 | 상품마스터 CSV 텍스트를 product_master에 upsert (pull/push 공용). |
+| master_data_page | main.py:23458 | 168 |  |
+| master_survey_responses_export | main.py:18074 | 166 |  |
+| scan_log_page | main.py:13738 | 165 |  |
+| daily_stocktake_test | main.py:9080 | 164 | 재고실사 연습 페이지 — 가짜 데이터로 입력→오차계산→저장/마감 흐름을 실제 저장 없이 체험 |
+| inventory_page | main.py:11608 | 163 |  |
+| statement_check_month_page | main.py:43146 | 162 | 월별 거래명세서 ↔ 발주내역 대조 요약. |
+| master_sc_estimate_test | main.py:7034 | 161 | 오차 추정 미리보기 — 텍스트 추정 vs 타임라인 2행 표시 비교용 테스트 페이지 (마스터 전용) |
+| eval_criteria_page | main.py:21449 | 157 |  |
+| _sync_payment_records | main.py:30391 | 155 | 결제내역 CSV를 받아 payment_records에 슬롯별 스냅샷으로 적재하고, 100일 지난 데이터를 삭제한다. |
 | purchase_history_page | main.py:2308 | 154 |  |
-| master_stocktake_result_page | main.py:28927 | 154 |  |
-| _security_page_html | main.py:22053 | 151 |  |
+| master_stocktake_result_page | main.py:29018 | 154 |  |
+| _security_page_html | main.py:22144 | 151 |  |
 | master_notice_create_form | main.py:1255 | 150 |  |
-| stock_closing_save | main.py:7142 | 148 | 재고 마감 저장(임시저장)/마감 — 스캔·QR재고·유비플러스 재고는 서버가 다시 계산, 화면에서는 실사 수량만 받음 |
-| safety_stock_tracking_page | main.py:24812 | 147 |  |
-| _sync_payment_latest | main.py:30478 | 147 | 결제내역 최신본(슬롯 L)을 15분 주기로 적재한다. S3와 PC fallback을 신선도로 중재한다. |
-| safety_stock_compare_apply | main.py:40396 | 144 | 선택한 추천값을 실제 안전재고에 반영한다. |
-| vendor_eval_edit_page | main.py:14202 | 143 |  |
-| _cleanup_orphan_inventory | main.py:27831 | 143 | 이번에 raw_inventory가 갱신된 지점들에 한해, raw에 없는 inventory 행을 정리. |
-| statement_check_aliases_page | main.py:43220 | 140 | 명세서 품목 ↔ 상품 별칭 DB 관리 (거래처 필터 + 인라인 수정). |
-| _stock_closing_live_items | main.py:5851 | 138 | 선택 날짜(KST 00~24시)의 QR 입·출고 스캔 합계 + QR 재고 + 유비플러스 재고. QR DB(inventory) 등록 상품만. |
-| _cash_book_collect | main.py:33764 | 134 | month 'YYYY-MM' 의 지점×일자 현금 장부 데이터 수집. |
-| _stmt_import_file | main.py:43407 | 133 | 명세서 파일 1개를 파싱·매칭·DB 저장 → (uid, err, n_rows). |
-| purchase_order_preview_page | main.py:25003 | 132 |  |
-| qr_print_page | main.py:38998 | 130 | 선택된 품목들의 QR을 즉석 생성해 A4 인쇄용 그리드로 렌더링. 파일 저장 없음. |
-| _stmt_parse_xlsx | main.py:42099 | 128 | 엑셀 명세서 파싱 → (rows, meta). rows: dict 리스트. |
-| _eod_alert_candidates | main.py:19513 | 127 | 긴급발주 알럿 대상 계산 — 화요일 발주→목요일 도착 주기 기준, 수요일 전 소진 예상 지점×품번. |
-| master_stocktake_result_export | main.py:29171 | 127 |  |
-| _select_stocktake_items | main.py:28412 | 125 |  |
-| master_login_history_page | main.py:18259 | 124 |  |
-| stock_closing_status_page | main.py:11081 | 121 | 재고 마감 현황 — 마스터가 일자를 선택해 지점별 제출/미제출 확인, 지점을 누르면 세부 내역(/stock-closing)으로 이동 |
-| _scan_confirm_core | main.py:12789 | 121 | 스캔 반영 확정 — 실제로 재고를 변경하는 유일한 경로. |
-| _sc_run_reminder | main.py:10818 | 120 | 미제출 지점 알림 + 오차(불일치) 지점 알림. mode='auto'는 자동 발송 스위치 설정을 따르고, |
-| closing_cash_book_page | main.py:33945 | 119 | 월별 현금 장부 — 월마감 '현금입출내역' 양식. 본사(마스터/hq) 전용. |
-| _sync_sales_latest | main.py:29671 | 118 | 최근 14일 판매내역 rolling 재적재 — 로컬 PC 추출본을 주본, 일별 S3를 백업으로 사용. |
-| cron_send_eod_alert | main.py:19835 | 117 | 긴급발주 알럿 일일 발송 (cron-job.org 매일 10:00 호출). |
-| cron_fallback_status | main.py:37666 | 115 | PC watchdog용 — job별 마지막 성공 시각 + 대기 중인 fallback 페이로드 목록. |
-| closing_cash_save | main.py:33633 | 114 | 현금시재 저장: 실제 시재 + 수기 행(기타 입금/시재 사용)을 지점×일자 단위로 교체 저장. |
-| _process_vendor_master_csv_text | main.py:38103 | 114 | 유비플러스 구매처(Tb_Company) CSV를 vendor_master에 upsert. |
-| master_vendor_eval_summary | main.py:14823 | 112 |  |
-| survey_list_page | main.py:15075 | 111 |  |
-| purchase_tracking_status_export | main.py:27558 | 111 |  |
-| closing_save | main.py:34166 | 109 | 마감 저장: 영수증 값 입력 필수, 불일치 행은 메모 필수. 저장하면 그 시점의 값이 고정된다. |
-| purchase_order_new_product_guide | main.py:25940 | 107 | 신규 상품 온보딩 — 유비플러스 동기화로 새 상품이 들어왔을 때 확인·설정할 항목 안내 |
-| master_webhook_send_log_page | main.py:18151 | 106 |  |
-| master_stocktake_page | main.py:28554 | 106 |  |
-| _compute_purchase_tracking_snapshot | main.py:36933 | 106 | 지점×상품명별 A(실제간격) vs B(리드타임) 비교, 주간 스냅샷 계산 및 저장 |
-| _scan_get_core | main.py:12485 | 104 |  |
-| _compute_safety_recommendations | main.py:39943 | 104 | 판매내역 기준 안전재고 추천값 계산(읽기 전용). |
-| master_daily_stocktake_export | main.py:10062 | 103 | 재고실사 결과 엑셀 다운로드 — 저장된 라인 전체 (지점/날짜/선택 save_id 필터 적용). |
-| raw_upload_page | main.py:25140 | 103 |  |
+| stock_closing_save | main.py:7198 | 148 | 재고 마감 저장(임시저장)/마감 — 스캔·QR재고·유비플러스 재고는 서버가 다시 계산, 화면에서는 실사 수량만 받음 |
+| safety_stock_tracking_page | main.py:24903 | 147 |  |
+| _sync_payment_latest | main.py:30569 | 147 | 결제내역 최신본(슬롯 L)을 15분 주기로 적재한다. S3와 PC fallback을 신선도로 중재한다. |
+| safety_stock_compare_apply | main.py:40487 | 144 | 선택한 추천값을 실제 안전재고에 반영한다. |
+| vendor_eval_edit_page | main.py:14293 | 143 |  |
+| _cleanup_orphan_inventory | main.py:27922 | 143 | 이번에 raw_inventory가 갱신된 지점들에 한해, raw에 없는 inventory 행을 정리. |
+| statement_check_aliases_page | main.py:43311 | 140 | 명세서 품목 ↔ 상품 별칭 DB 관리 (거래처 필터 + 인라인 수정). |
+| _stock_closing_live_items | main.py:5907 | 138 | 선택 날짜(KST 00~24시)의 QR 입·출고 스캔 합계 + QR 재고 + 유비플러스 재고. QR DB(inventory) 등록 상품만. |
+| _cash_book_collect | main.py:33855 | 134 | month 'YYYY-MM' 의 지점×일자 현금 장부 데이터 수집. |
+| _stmt_import_file | main.py:43498 | 133 | 명세서 파일 1개를 파싱·매칭·DB 저장 → (uid, err, n_rows). |
+| purchase_order_preview_page | main.py:25094 | 132 |  |
+| qr_print_page | main.py:39089 | 130 | 선택된 품목들의 QR을 즉석 생성해 A4 인쇄용 그리드로 렌더링. 파일 저장 없음. |
+| _stmt_parse_xlsx | main.py:42190 | 128 | 엑셀 명세서 파싱 → (rows, meta). rows: dict 리스트. |
+| _eod_alert_candidates | main.py:19604 | 127 | 긴급발주 알럿 대상 계산 — 화요일 발주→목요일 도착 주기 기준, 수요일 전 소진 예상 지점×품번. |
+| master_stocktake_result_export | main.py:29262 | 127 |  |
+| _select_stocktake_items | main.py:28503 | 125 |  |
+| master_login_history_page | main.py:18350 | 124 |  |
+| stock_closing_status_page | main.py:11172 | 121 | 재고 마감 현황 — 마스터가 일자를 선택해 지점별 제출/미제출 확인, 지점을 누르면 세부 내역(/stock-closing)으로 이동 |
+| _scan_confirm_core | main.py:12880 | 121 | 스캔 반영 확정 — 실제로 재고를 변경하는 유일한 경로. |
+| _sc_run_reminder | main.py:10909 | 120 | 미제출 지점 알림 + 오차(불일치) 지점 알림. mode='auto'는 자동 발송 스위치 설정을 따르고, |
+| closing_cash_book_page | main.py:34036 | 119 | 월별 현금 장부 — 월마감 '현금입출내역' 양식. 본사(마스터/hq) 전용. |
+| _sync_sales_latest | main.py:29762 | 118 | 최근 14일 판매내역 rolling 재적재 — 로컬 PC 추출본을 주본, 일별 S3를 백업으로 사용. |
+| cron_send_eod_alert | main.py:19926 | 117 | 긴급발주 알럿 일일 발송 (cron-job.org 매일 10:00 호출). |
+| cron_fallback_status | main.py:37757 | 115 | PC watchdog용 — job별 마지막 성공 시각 + 대기 중인 fallback 페이로드 목록. |
+| closing_cash_save | main.py:33724 | 114 | 현금시재 저장: 실제 시재 + 수기 행(기타 입금/시재 사용)을 지점×일자 단위로 교체 저장. |
+| _process_vendor_master_csv_text | main.py:38194 | 114 | 유비플러스 구매처(Tb_Company) CSV를 vendor_master에 upsert. |
+| master_vendor_eval_summary | main.py:14914 | 112 |  |
+| survey_list_page | main.py:15166 | 111 |  |
+| purchase_tracking_status_export | main.py:27649 | 111 |  |
+| closing_save | main.py:34257 | 109 | 마감 저장: 영수증 값 입력 필수, 불일치 행은 메모 필수. 저장하면 그 시점의 값이 고정된다. |
+| purchase_order_new_product_guide | main.py:26031 | 107 | 신규 상품 온보딩 — 유비플러스 동기화로 새 상품이 들어왔을 때 확인·설정할 항목 안내 |
+| master_webhook_send_log_page | main.py:18242 | 106 |  |
+| master_stocktake_page | main.py:28645 | 106 |  |
+| _compute_purchase_tracking_snapshot | main.py:37024 | 106 | 지점×상품명별 A(실제간격) vs B(리드타임) 비교, 주간 스냅샷 계산 및 저장 |
+| _scan_get_core | main.py:12576 | 104 |  |
+| _compute_safety_recommendations | main.py:40034 | 104 | 판매내역 기준 안전재고 추천값 계산(읽기 전용). |
+| master_daily_stocktake_export | main.py:10153 | 103 | 재고실사 결과 엑셀 다운로드 — 저장된 라인 전체 (지점/날짜/선택 save_id 필터 적용). |
+| raw_upload_page | main.py:25231 | 103 |  |
 | _apply_hq_targets | main.py:73 | 102 |  |
-| _compare_po_with_legacy | main.py:39372 | 102 | 기존 양식(legacy)과 시스템 산출을 (지점, 상품명) 기준으로 비교. |
-| safety_stock_compare_export | main.py:40543 | 101 | 판매 기반 비교 결과를 엑셀로 내려받는다(화면과 같은 조회·필터 조건, 건수 제한 없음). |
-| purchase_order_product_master_save | main.py:26648 | 100 |  |
-| purchase_order_product_master_upload | main.py:27020 | 98 |  |
-| _cl_run_reminder | main.py:36301 | 97 | 미제출·불일치 알림. mode='auto'는 스위치 설정을 따르고, 'test'는 스위치 무관 테스트 채널+메일만. |
-| purchase_tracking_history_page | main.py:27671 | 96 |  |
-| closing_cash_book_xlsx | main.py:34067 | 96 | 현금 장부 엑셀 다운로드 — '현금입출내역' 양식. |
-| closing_payments_page | main.py:35528 | 96 | 결제내역 보기: 해당 지점·일자의 결제 건을 시간순으로 보여 준다(보관 기간 동안 조회 가능). |
-| _process_lead_time_upload | main.py:37040 | 96 | 상품별 리드타임/MOQ(단위)/소모품여부 엑셀 업로드 처리 — 헤더 2행, 상품명 기준 UPSERT |
-| statement_check_save | main.py:43698 | 96 |  |
-| _capture_safety_stock_snapshot | main.py:24548 | 95 | 자동/수동 안전재고 계산 결과를 하루 1회 스냅샷으로 저장한다. |
-| vendor_master_page | main.py:14938 | 93 |  |
-| purchase_order_product_master_bulk_save | main.py:26750 | 93 |  |
-| _parse_sales_xlsx | main.py:29791 | 93 | 판매내역 엑셀(.xlsx) -> (rows, skipped, header_row) |
+| _compare_po_with_legacy | main.py:39463 | 102 | 기존 양식(legacy)과 시스템 산출을 (지점, 상품명) 기준으로 비교. |
+| safety_stock_compare_export | main.py:40634 | 101 | 판매 기반 비교 결과를 엑셀로 내려받는다(화면과 같은 조회·필터 조건, 건수 제한 없음). |
+| purchase_order_product_master_save | main.py:26739 | 100 |  |
+| purchase_order_product_master_upload | main.py:27111 | 98 |  |
+| _cl_run_reminder | main.py:36392 | 97 | 미제출·불일치 알림. mode='auto'는 스위치 설정을 따르고, 'test'는 스위치 무관 테스트 채널+메일만. |
+| purchase_tracking_history_page | main.py:27762 | 96 |  |
+| closing_cash_book_xlsx | main.py:34158 | 96 | 현금 장부 엑셀 다운로드 — '현금입출내역' 양식. |
+| closing_payments_page | main.py:35619 | 96 | 결제내역 보기: 해당 지점·일자의 결제 건을 시간순으로 보여 준다(보관 기간 동안 조회 가능). |
+| _process_lead_time_upload | main.py:37131 | 96 | 상품별 리드타임/MOQ(단위)/소모품여부 엑셀 업로드 처리 — 헤더 2행, 상품명 기준 UPSERT |
+| statement_check_save | main.py:43789 | 96 |  |
+| _capture_safety_stock_snapshot | main.py:24639 | 95 | 자동/수동 안전재고 계산 결과를 하루 1회 스냅샷으로 저장한다. |
+| vendor_master_page | main.py:15029 | 93 |  |
+| purchase_order_product_master_bulk_save | main.py:26841 | 93 |  |
+| _parse_sales_xlsx | main.py:29882 | 93 | 판매내역 엑셀(.xlsx) -> (rows, skipped, header_row) |
 | init_auth_db | auth/login.py:53 | 93 | 계정/세션/자동로그인 토큰 테이블 생성 + 초기 계정 시딩. |
-| _closing_compare_table_html | main.py:32215 | 92 | 구분별 표: 결제내역(건수/금액) | 영수증 입력 값(건수/금액) | 차이(결제내역−영수증) | (메모) |
-| _process_purchase_records_upload | main.py:36834 | 92 | 구매내역 엑셀 업로드 처리 — 헤더 2행, dedup UPSERT, 3개월 이전 데이터 자동 삭제 |
-| raw_branch_page | main.py:38616 | 92 | 유비플러스 재고 — 지점 계정: 본인 지점만 업로드/조회, 마스터: 전체 접근 가능 (마스터 전용 화면과 별개로 지점 시점 확인용) |
+| _closing_compare_table_html | main.py:32306 | 92 | 구분별 표: 결제내역(건수/금액) | 영수증 입력 값(건수/금액) | 차이(결제내역−영수증) | (메모) |
+| _process_purchase_records_upload | main.py:36925 | 92 | 구매내역 엑셀 업로드 처리 — 헤더 2행, dedup UPSERT, 3개월 이전 데이터 자동 삭제 |
+| raw_branch_page | main.py:38707 | 92 | 유비플러스 재고 — 지점 계정: 본인 지점만 업로드/조회, 마스터: 전체 접근 가능 (마스터 전용 화면과 별개로 지점 시점 확인용) |
 | cron_cleanup_old_data | main.py:820 | 91 |  |
-| cron_check_new_purchase | main.py:19415 | 91 |  |
-| inquiry_submit | main.py:35185 | 91 | 문의 접수 — 텍스트 저장 + 사진은 Supabase 비공개 버킷에 업로드 후 Teams 알림. |
-| generate_qr_bytes | main.py:11822 | 90 | QR 코드를 메모리에서 생성 + 하단에 상품명(최대 3줄 자동 줄바꿈)/입출고 라벨 삽입 |
-| closing_receipt_save | main.py:33339 | 90 |  |
-| _build_purchase_order_excel | main.py:39163 | 86 | 발주 대상 -> 기존 양식 [구매정보] 시트와 동일한 컬럼(A~N)의 엑셀(bytes). |
+| cron_check_new_purchase | main.py:19506 | 91 |  |
+| inquiry_submit | main.py:35276 | 91 | 문의 접수 — 텍스트 저장 + 사진은 Supabase 비공개 버킷에 업로드 후 Teams 알림. |
+| generate_qr_bytes | main.py:11913 | 90 | QR 코드를 메모리에서 생성 + 하단에 상품명(최대 3줄 자동 줄바꿈)/입출고 라벨 삽입 |
+| closing_receipt_save | main.py:33430 | 90 |  |
+| _build_purchase_order_excel | main.py:39254 | 86 | 발주 대상 -> 기존 양식 [구매정보] 시트와 동일한 컬럼(A~N)의 엑셀(bytes). |
+| _dst_write_counts | main.py:9326 | 85 | 제출된 실사 수량(수동+위치 합계)을 품목별 upsert (qr/ups 스냅샷 갱신) + item/mismatch 재계산. |
 | master_qna_detail | main.py:2075 | 84 |  |
-| _closing_cash_carry | main.py:31661 | 84 | 전일 누적 시재 — 마지막 실사 시재 이후의 모든 현금흐름을 날짜별로 누적한다. |
-| _stmt_list_html | main.py:42920 | 84 |  |
-| master_inquiries_page | main.py:35279 | 82 | 문의 목록 — 마스터 전용. f=new 이면 새 문의만. |
-| closing_upload | main.py:34807 | 80 | 영수증 사진 1장 업로드(브라우저에서 줄여서 보낸 파일). 마감 저장 전에만 가능. |
-| inquiry_page | main.py:35102 | 80 | 문의 등록 폼 + 본인 지점의 최근 문의 목록. |
-| daily_stocktake_guide | main.py:8927 | 79 | 재고실사 온보딩 — 처음 사용하는 지점 직원/관리자용 사용법 안내 |
-| master_survey_duplicate | main.py:16626 | 79 |  |
-| cron_upload_purchase_approvals | main.py:37501 | 79 | PC exporter가 보낸 구매 승인 이벤트 CSV를 purchase_approvals에 upsert. |
-| cron_failure_log_page | main.py:41204 | 79 |  |
-| api_daily_stocktake_draft_post | main.py:9653 | 77 |  |
-| cron_send_survey_unsubmitted_reminder | main.py:19274 | 77 |  |
+| _closing_cash_carry | main.py:31752 | 84 | 전일 누적 시재 — 마지막 실사 시재 이후의 모든 현금흐름을 날짜별로 누적한다. |
+| _stmt_list_html | main.py:43011 | 84 |  |
+| master_inquiries_page | main.py:35370 | 82 | 문의 목록 — 마스터 전용. f=new 이면 새 문의만. |
+| daily_stocktake_close | main.py:9520 | 80 | 재고실사 마감 — 제출값 저장 후 미입력 품목이 있으면 확인 요청, confirm_zero 시 0 입력 후 마감. |
+| closing_upload | main.py:34898 | 80 | 영수증 사진 1장 업로드(브라우저에서 줄여서 보낸 파일). 마감 저장 전에만 가능. |
+| inquiry_page | main.py:35193 | 80 | 문의 등록 폼 + 본인 지점의 최근 문의 목록. |
+| daily_stocktake_guide | main.py:8998 | 79 | 재고실사 온보딩 — 처음 사용하는 지점 직원/관리자용 사용법 안내 |
+| master_survey_duplicate | main.py:16717 | 79 |  |
+| cron_upload_purchase_approvals | main.py:37592 | 79 | PC exporter가 보낸 구매 승인 이벤트 CSV를 purchase_approvals에 upsert. |
+| cron_failure_log_page | main.py:41295 | 79 |  |
+| api_daily_stocktake_draft_post | main.py:9744 | 77 |  |
+| cron_send_survey_unsubmitted_reminder | main.py:19365 | 77 |  |
 | qna_detail_page | main.py:1828 | 76 |  |
-| login_page | main.py:5389 | 76 |  |
-| daily_stocktake_close | main.py:9435 | 74 | 재고실사 마감 — 제출값 저장 후 미입력 품목이 있으면 확인 요청, confirm_zero 시 0 입력 후 마감. |
-| master_survey_question_save | main.py:17254 | 74 |  |
-| statement_check_upload_zip | main.py:43569 | 74 | ZIP 업로드 — 내부 폴더 구조로 거래처/월 자동 인식. |
-| survey_answer_key_page | main.py:16457 | 73 |  |
-| master_vendor_eval_status | main.py:14436 | 71 |  |
-| cron_send_unsubmitted_reminder | main.py:19201 | 71 |  |
-| vendor_eval_submit | main.py:14056 | 69 |  |
+| login_page | main.py:5445 | 76 |  |
+| master_survey_question_save | main.py:17345 | 74 |  |
+| statement_check_upload_zip | main.py:43660 | 74 | ZIP 업로드 — 내부 폴더 구조로 거래처/월 자동 인식. |
+| survey_answer_key_page | main.py:16548 | 73 |  |
+| master_vendor_eval_status | main.py:14527 | 71 |  |
+| cron_send_unsubmitted_reminder | main.py:19292 | 71 |  |
+| vendor_eval_submit | main.py:14147 | 69 |  |
 | qna_edit_form | main.py:1907 | 68 |  |
-| column_defaults_save | main.py:4010 | 67 | 칼럼 표시 기본값 저장 — 마스터 전용. system_settings 'column_defaults'에 페이지별 JSON 병합. |
-| closing_guide_view | main.py:34977 | 65 | 마감 가이드 보기 — 로그인 사용자 누구나 열람 가능. 최신 업로드 파일을 보여 준다. |
-| qr_init_upload_ajax | main.py:38864 | 65 |  |
-| stock_closing_request | main.py:10686 | 64 | 재고 마감 제출 요청 팀즈 발송 — 마스터 전용. 발송 스위치가 모두 꺼져 있으면 아무것도 보내지 않는다. |
-| qr_init_page | main.py:38797 | 64 |  |
-| stock_closing_verify_sample | main.py:6912 | 63 | 마감 후 반영 확인 샘플 페이지 — 실제 이력이 쌓이기 전 화면 구성/판정 미리보기 (마스터 전용) |
-| api_popose_po_export | main.py:10198 | 63 | 발주서 xlsx — kind=weekly|monthly|all|eod. |
-| master_data_upload | main.py:23586 | 63 |  |
-| vendor_eval_edit_submit | main.py:14348 | 62 |  |
-| master_test_unsubmitted_reminder | main.py:19955 | 62 |  |
-| master_vendor_eval_export | main.py:14759 | 61 |  |
-| qr_init_upload | main.py:38932 | 61 | 구버전 호환용 - 폼 제출 방식 (리다이렉트만) |
-| cron_check_qr_raw_mismatch | main.py:19353 | 60 |  |
-| purchase_order_product_master_bulk_apply | main.py:26846 | 60 | 체크된 품목들에 리드타임/MOQ/최소 안전재고 값을 일괄 적용 |
-| receipt_ocr_result | main.py:34744 | 60 | 로컬 OCR 워커의 인식 결과를 저장한다. 결과는 입력 보조 후보이며 자동 확정하지 않는다. |
-| safety_stock_upload | main.py:41008 | 60 | 고정 컬럼 위치 기반 파싱: B=지점(idx1) D=상품명(idx3) E=품번(idx4) J=지점설정재고(idx9) |
-| cron_stock_closing_reminder | main.py:11017 | 58 | 매일 10:00(KST) 실행 — 전일 날짜 재고 마감이 미제출인 지점에 자동 발송. 자동 발송 스위치가 모두 꺼져 있으면 아무것도 하지 않는다. |
-| master_survey_upload_image | main.py:17831 | 58 |  |
-| master_notice_upload_image | main.py:17892 | 58 |  |
-| master_teams_webhook_upload_file | main.py:21109 | 57 | 메시지 첨부용 파일을 Supabase Storage 공개 버킷에 업로드하고 공개 URL 반환. |
-| master_qr_generate_bulk | main.py:39855 | 57 |  |
-| survey_edit_submit | main.py:16037 | 56 |  |
-| master_survey_target_list_upload | main.py:17773 | 56 |  |
-| qr_generate | main.py:12201 | 55 |  |
-| vendor_eval_history | main.py:14127 | 54 |  |
-| purchase_order_verify_run | main.py:39768 | 54 |  |
+| column_defaults_save | main.py:4040 | 67 | 칼럼 표시 기본값 저장 — 마스터 전용. system_settings 'column_defaults'에 페이지별 JSON 병합. |
+| closing_guide_view | main.py:35068 | 65 | 마감 가이드 보기 — 로그인 사용자 누구나 열람 가능. 최신 업로드 파일을 보여 준다. |
+| qr_init_upload_ajax | main.py:38955 | 65 |  |
+| stock_closing_request | main.py:10777 | 64 | 재고 마감 제출 요청 팀즈 발송 — 마스터 전용. 발송 스위치가 모두 꺼져 있으면 아무것도 보내지 않는다. |
+| qr_init_page | main.py:38888 | 64 |  |
+| stock_closing_verify_sample | main.py:6968 | 63 | 마감 후 반영 확인 샘플 페이지 — 실제 이력이 쌓이기 전 화면 구성/판정 미리보기 (마스터 전용) |
+| api_popose_po_export | main.py:10289 | 63 | 발주서 xlsx — kind=weekly|monthly|all|eod. |
+| master_data_upload | main.py:23677 | 63 |  |
+| vendor_eval_edit_submit | main.py:14439 | 62 |  |
+| master_test_unsubmitted_reminder | main.py:20046 | 62 |  |
+| master_vendor_eval_export | main.py:14850 | 61 |  |
+| qr_init_upload | main.py:39023 | 61 | 구버전 호환용 - 폼 제출 방식 (리다이렉트만) |
+| cron_check_qr_raw_mismatch | main.py:19444 | 60 |  |
+| purchase_order_product_master_bulk_apply | main.py:26937 | 60 | 체크된 품목들에 리드타임/MOQ/최소 안전재고 값을 일괄 적용 |
+| receipt_ocr_result | main.py:34835 | 60 | 로컬 OCR 워커의 인식 결과를 저장한다. 결과는 입력 보조 후보이며 자동 확정하지 않는다. |
+| safety_stock_upload | main.py:41099 | 60 | 고정 컬럼 위치 기반 파싱: B=지점(idx1) D=상품명(idx3) E=품번(idx4) J=지점설정재고(idx9) |
+| cron_stock_closing_reminder | main.py:11108 | 58 | 매일 10:00(KST) 실행 — 전일 날짜 재고 마감이 미제출인 지점에 자동 발송. 자동 발송 스위치가 모두 꺼져 있으면 아무것도 하지 않는다. |
+| master_survey_upload_image | main.py:17922 | 58 |  |
+| master_notice_upload_image | main.py:17983 | 58 |  |
+| master_teams_webhook_upload_file | main.py:21200 | 57 | 메시지 첨부용 파일을 Supabase Storage 공개 버킷에 업로드하고 공개 URL 반환. |
+| master_qr_generate_bulk | main.py:39946 | 57 |  |
+| survey_edit_submit | main.py:16128 | 56 |  |
+| master_survey_target_list_upload | main.py:17864 | 56 |  |
+| qr_generate | main.py:12292 | 55 |  |
+| vendor_eval_history | main.py:14218 | 54 |  |
+| purchase_order_verify_run | main.py:39859 | 54 |  |
 | cron_backfill_payment_snapshots | main.py:917 | 53 | 기존 payment_records 이력을 final 결제 스냅샷/현금 이동 원장으로 반복 실행 가능하게 백필한다. |
-| closing_receipt_view | main.py:35425 | 53 | 업로드된 영수증 사진 보기(마감 저장 전에는 삭제 가능) |
-| cron_check_external_data_freshness | main.py:37610 | 53 | 4대 외부수신 데이터의 최신성 검사 — 기준 초과 시 Teams/이메일 실패 알림. |
-| master_test_eod_alert | main.py:19643 | 52 | 긴급발주 알럿 테스트 발송 — 실제 계산 결과를 선택 채널로만 전송. |
-| purchase_order_product_master_register_new | main.py:26454 | 52 | 미등록 상품 신규 등록 (필수값 서버 검증, 지점은 '본사' 고정, 이미 있는 품번은 거부) |
-| closing_verify_page | main.py:35840 | 52 | 수정 결제내역 엑셀 업로드 화면(마스터 전용). 최근 반영 기록을 보여 준다. |
+| daily_stocktake_save | main.py:9464 | 53 | 재고실사 저장 — 서버에서 품목·재고값 재계산, 실사 수량만 받음. 품목별 upsert라 필터 상태 저장도 안전. 마감된 실사는 거부. |
+| closing_receipt_view | main.py:35516 | 53 | 업로드된 영수증 사진 보기(마감 저장 전에는 삭제 가능) |
+| cron_check_external_data_freshness | main.py:37701 | 53 | 4대 외부수신 데이터의 최신성 검사 — 기준 초과 시 Teams/이메일 실패 알림. |
+| master_test_eod_alert | main.py:19734 | 52 | 긴급발주 알럿 테스트 발송 — 실제 계산 결과를 선택 채널로만 전송. |
+| purchase_order_product_master_register_new | main.py:26545 | 52 | 미등록 상품 신규 등록 (필수값 서버 검증, 지점은 '본사' 고정, 이미 있는 품번은 거부) |
+| closing_verify_page | main.py:35931 | 52 | 수정 결제내역 엑셀 업로드 화면(마스터 전용). 최근 반영 기록을 보여 준다. |
 | qna_list_page | main.py:1667 | 51 |  |
 | qna_write_submit | main.py:1774 | 51 |  |
-| receipt_ocr_claim | main.py:34665 | 51 | 로컬 OCR 워커가 처리할 영수증 작업을 가져간다. 외부 OCR API는 사용하지 않는다. |
-| closing_guide_upload | main.py:34923 | 51 | 마감 가이드 파일 업로드 — 마스터 전용. 매출/재고 마감 페이지별로 최신 파일 1개를 보여 준다. |
+| receipt_ocr_claim | main.py:34756 | 51 | 로컬 OCR 워커가 처리할 영수증 작업을 가져간다. 외부 OCR API는 사용하지 않는다. |
+| closing_guide_upload | main.py:35014 | 51 | 마감 가이드 파일 업로드 — 마스터 전용. 매출/재고 마감 페이지별로 최신 파일 1개를 보여 준다. |
 | notice_detail_page | main.py:1078 | 50 |  |
 | qna_write_form | main.py:1721 | 50 |  |
-| master_test_qr_raw_mismatch | main.py:20019 | 50 |  |
-| guide_page | main.py:21896 | 50 |  |
-| purchase_tracking_upload_sales | main.py:29887 | 50 |  |
-| pwa_service_worker | main.py:21740 | 49 |  |
-| cron_closing_reminder | main.py:36667 | 49 | 매일 10:00(KST) 실행 — 전일 매출 마감 미제출·불일치 지점 자동 발송. |
-| statement_check_export | main.py:43646 | 49 | 별칭 DB / 업로드 내역 엑셀 다운로드. |
+| master_test_qr_raw_mismatch | main.py:20110 | 50 |  |
+| guide_page | main.py:21987 | 50 |  |
+| purchase_tracking_upload_sales | main.py:29978 | 50 |  |
+| pwa_service_worker | main.py:21831 | 49 |  |
+| cron_closing_reminder | main.py:36758 | 49 | 매일 10:00(KST) 실행 — 전일 매출 마감 미제출·불일치 지점 자동 발송. |
+| statement_check_export | main.py:43737 | 49 | 별칭 DB / 업로드 내역 엑셀 다운로드. |
 | push_subscribe | main.py:2203 | 48 |  |
-| closing_row_order_save | main.py:33478 | 48 | 지점별 비교표 행 순서 저장(JSON). 지점 계정은 자기 지점만 변경 가능(_closing_resolve_branch가 강제). |
-| login_submit | main.py:5468 | 47 |  |
-| daily_stocktake_save | main.py:9386 | 46 | 재고실사 저장 — 서버에서 품목·재고값 재계산, 실사 수량만 받음. 품목별 upsert라 필터 상태 저장도 안전. 마감된 실사는 거부. |
-| daily_stocktake_reopen | main.py:9512 | 46 | 마감 해제 — 마스터 전용. 해제자/시각 기록. |
-| purchase_order_vendor_rule_save | main.py:26955 | 46 | 거래처별 발주 방식 규칙 추가/수정 (신 모드 order_cycle_mode='new'에서만 적용). |
-| cron_fallback_ingest | main.py:37321 | 46 | PC fallback 수집기가 올린 CSV를 저장 — 다음 sync 크론 실행 때 S3 대신 소비된다. |
-| qr_download | main.py:11915 | 45 | QR 이미지를 즉석에서 생성해 반환 (파일 저장 없이 동작, Vercel 호환) |
-| master_data_add | main.py:23538 | 45 |  |
-| master_stocktake_save | main.py:28879 | 45 |  |
-| closing_receipt_page | main.py:33291 | 45 |  |
+| closing_row_order_save | main.py:33569 | 48 | 지점별 비교표 행 순서 저장(JSON). 지점 계정은 자기 지점만 변경 가능(_closing_resolve_branch가 강제). |
+| login_submit | main.py:5524 | 47 |  |
+| daily_stocktake_reopen | main.py:9603 | 46 | 마감 해제 — 마스터 전용. 해제자/시각 기록. |
+| purchase_order_vendor_rule_save | main.py:27046 | 46 | 거래처별 발주 방식 규칙 추가/수정 (신 모드 order_cycle_mode='new'에서만 적용). |
+| cron_fallback_ingest | main.py:37412 | 46 | PC fallback 수집기가 올린 CSV를 저장 — 다음 sync 크론 실행 때 S3 대신 소비된다. |
+| qr_download | main.py:12006 | 45 | QR 이미지를 즉석에서 생성해 반환 (파일 저장 없이 동작, Vercel 호환) |
+| master_data_add | main.py:23629 | 45 |  |
+| master_stocktake_save | main.py:28970 | 45 |  |
+| closing_receipt_page | main.py:33382 | 45 |  |
 | notice_list_page | main.py:1031 | 44 |  |
-| master_survey_question_reorder | main.py:17330 | 44 |  |
-| cron_send_scheduled_messages | main.py:19155 | 44 |  |
-| closing_image_delete | main.py:35481 | 44 | 영수증 사진 삭제(마감 저장 전에만 가능) |
-| cron_closing_changes_capture | main.py:36620 | 44 | 매일 01:00(KST) 실행 — 최근 8일 이내 마감 건의 '마감 후 변동' 상태를 자동 기록. |
+| master_survey_question_reorder | main.py:17421 | 44 |  |
+| cron_send_scheduled_messages | main.py:19246 | 44 |  |
+| closing_image_delete | main.py:35572 | 44 | 영수증 사진 삭제(마감 저장 전에만 가능) |
+| cron_closing_changes_capture | main.py:36711 | 44 | 매일 01:00(KST) 실행 — 최근 8일 이내 마감 건의 '마감 후 변동' 상태를 자동 기록. |
 | master_notice_list | main.py:1209 | 43 |  |
-| closing_draft_save | main.py:33432 | 43 | 마감 전 영수증 입력 값과 메모 자동 저장(JSON). 결제내역 최신 여부도 함께 돌려준다. |
-| api_presence_heartbeat | main.py:9809 | 42 | 페이지 동시편집 하트비트 — {page, scope_key, name?}를 upsert. scope_key는 페이지별 범위(예: 지점|날짜). |
-| statement_check_alias_update | main.py:43363 | 42 | 별칭 DB 항목 수정 (id 기준). |
-| scan_post | main.py:13249 | 41 |  |
-| master_test_purchase_new | main.py:20071 | 40 |  |
-| master_teams_webhook_broadcast | main.py:21169 | 40 |  |
-| safety_stock_tracking_export | main.py:24962 | 38 |  |
-| purchase_order_preview_export | main.py:39252 | 38 |  |
-| api_daily_stocktake_draft_get | main.py:9613 | 37 |  |
-| daily_stocktake_delete | main.py:9733 | 37 | 실사 기록 삭제 — 마스터 전용. 저장 헤더와 라인을 함께 삭제 (되돌릴 수 없음). |
+| closing_draft_save | main.py:33523 | 43 | 마감 전 영수증 입력 값과 메모 자동 저장(JSON). 결제내역 최신 여부도 함께 돌려준다. |
+| api_presence_heartbeat | main.py:9900 | 42 | 페이지 동시편집 하트비트 — {page, scope_key, name?}를 upsert. scope_key는 페이지별 범위(예: 지점|날짜). |
+| statement_check_alias_update | main.py:43454 | 42 | 별칭 DB 항목 수정 (id 기준). |
+| scan_post | main.py:13340 | 41 |  |
+| master_test_purchase_new | main.py:20162 | 40 |  |
+| master_teams_webhook_broadcast | main.py:21260 | 40 |  |
+| safety_stock_tracking_export | main.py:25053 | 38 |  |
+| purchase_order_preview_export | main.py:39343 | 38 |  |
+| api_daily_stocktake_draft_get | main.py:9704 | 37 |  |
+| daily_stocktake_delete | main.py:9824 | 37 | 실사 기록 삭제 — 마스터 전용. 저장 헤더와 라인을 함께 삭제 (되돌릴 수 없음). |
 | master_qna_list | main.py:2036 | 36 |  |
-| scan_probe | main.py:13210 | 36 | 관측 전용: 완료 화면의 JS 실행 여부/상태를 기록한다. 재고는 절대 변경하지 않는다. |
-| master_cron_manage_run | main.py:41724 | 36 | 외부 데이터 수신 크론 수동 실행 (마스터 전용). 실제 크론과 동일한 함수를 직접 호출한다. |
-| stock_closing_notify_toggle_branch_all | main.py:10649 | 35 | 지점별 알림 토글 전체 켜기/끄기 — 마스터 전용 (현황 목록에 보이는 지점 전체) |
-| stock_closing_request_test | main.py:10941 | 35 | 제출 요청 테스트 — 발송 스위치와 무관하게 테스트 채널로만 발송 (마스터 전용) |
-| stock_closing_reminder_test | main.py:10979 | 35 | 자동 알림 테스트 — 스위치와 무관하게, 미제출 지점 요약 1건을 테스트 채널로만 발송 (마스터 전용) |
-| master_stocktake_result_resubmit | main.py:29112 | 35 |  |
-| closing_memo_save | main.py:33561 | 35 | 불일치 행의 메모를 임시 저장한다(마감 저장 전). |
-| adjust_post | main.py:13546 | 34 |  |
-| master_survey_create | main.py:16533 | 34 |  |
-| closing_guide_file | main.py:35059 | 34 | 가이드 파일을 로그인 확인 후 내려 준다(비공개 버킷 프록시). |
-| safety_stock_save | main.py:40971 | 34 |  |
-| master_cron_manage_source_url | main.py:41873 | 34 | 외부 데이터 수신 주소 변경 (마스터 전용). url이 비어 있으면 기본값으로 초기화. |
-| api_page_desc | main.py:9773 | 33 | 페이지 설명글 저장 — 마스터 전용. text가 비어있으면 기본 문구로 복원. |
-| stock_closing_notify_toggle | main.py:10520 | 33 | 제출 요청 발송 스위치(지점 발송/테스트 발송) 저장 — 마스터 전용 |
-| master_teams_webhook_save | main.py:21032 | 33 |  |
-| stock_closing_notify_toggle_branch | main.py:10587 | 32 | 지점별 알림 토글 저장 — 마스터 전용 (기본 꺼짐) |
-| inquiry_photo | main.py:35390 | 32 | 문의 사진 — 마스터 또는 해당 지점 계정만 열람. |
-| closing_notify_toggle_branch_all | main.py:36515 | 32 | 지점별 알림 토글 전체 켜기/끄기 — 마스터 전용 |
-| device_verify_submit | main.py:5555 | 31 |  |
-| master_schedule_add | main.py:19092 | 31 |  |
-| purchase_order_monthly_exception_save | main.py:27151 | 31 |  |
-| closing_receipt_groups_save | main.py:33599 | 31 | 마감 화면 비교표의 '단말기 영수증 입력 값' 칸만 저장한다(영수증 입력 화면과 같은 데이터를 구분 단위로 갱신). |
+| scan_probe | main.py:13301 | 36 | 관측 전용: 완료 화면의 JS 실행 여부/상태를 기록한다. 재고는 절대 변경하지 않는다. |
+| master_cron_manage_run | main.py:41815 | 36 | 외부 데이터 수신 크론 수동 실행 (마스터 전용). 실제 크론과 동일한 함수를 직접 호출한다. |
+| stock_closing_notify_toggle_branch_all | main.py:10740 | 35 | 지점별 알림 토글 전체 켜기/끄기 — 마스터 전용 (현황 목록에 보이는 지점 전체) |
+| stock_closing_request_test | main.py:11032 | 35 | 제출 요청 테스트 — 발송 스위치와 무관하게 테스트 채널로만 발송 (마스터 전용) |
+| stock_closing_reminder_test | main.py:11070 | 35 | 자동 알림 테스트 — 스위치와 무관하게, 미제출 지점 요약 1건을 테스트 채널로만 발송 (마스터 전용) |
+| master_stocktake_result_resubmit | main.py:29203 | 35 |  |
+| closing_memo_save | main.py:33652 | 35 | 불일치 행의 메모를 임시 저장한다(마감 저장 전). |
+| adjust_post | main.py:13637 | 34 |  |
+| master_survey_create | main.py:16624 | 34 |  |
+| closing_guide_file | main.py:35150 | 34 | 가이드 파일을 로그인 확인 후 내려 준다(비공개 버킷 프록시). |
+| safety_stock_save | main.py:41062 | 34 |  |
+| master_cron_manage_source_url | main.py:41964 | 34 | 외부 데이터 수신 주소 변경 (마스터 전용). url이 비어 있으면 기본값으로 초기화. |
+| api_page_desc | main.py:9864 | 33 | 페이지 설명글 저장 — 마스터 전용. text가 비어있으면 기본 문구로 복원. |
+| stock_closing_notify_toggle | main.py:10611 | 33 | 제출 요청 발송 스위치(지점 발송/테스트 발송) 저장 — 마스터 전용 |
+| master_teams_webhook_save | main.py:21123 | 33 |  |
+| stock_closing_notify_toggle_branch | main.py:10678 | 32 | 지점별 알림 토글 저장 — 마스터 전용 (기본 꺼짐) |
+| inquiry_photo | main.py:35481 | 32 | 문의 사진 — 마스터 또는 해당 지점 계정만 열람. |
+| closing_notify_toggle_branch_all | main.py:36606 | 32 | 지점별 알림 토글 전체 켜기/끄기 — 마스터 전용 |
+| device_verify_submit | main.py:5611 | 31 |  |
+| master_schedule_add | main.py:19183 | 31 |  |
+| purchase_order_monthly_exception_save | main.py:27242 | 31 |  |
+| closing_receipt_groups_save | main.py:33690 | 31 | 마감 화면 비교표의 '단말기 영수증 입력 값' 칸만 저장한다(영수증 입력 화면과 같은 데이터를 구분 단위로 갱신). |
 | debug_check_service_key | main.py:720 | 30 |  |
 | qna_edit_submit | main.py:1978 | 30 |  |
-| api_daily_stocktake_status | main.py:9561 | 30 |  |
-| master_survey_update_info | main.py:16583 | 30 |  |
-| closing_image | main.py:34890 | 30 | 비공개 버킷의 영수증 사진을 로그인·권한 확인 후 내려 준다. |
-| stock_closing_notify_desc | main.py:10556 | 29 | 자동 발송 설정 설명 글 저장 — 마스터 전용. 빈 값이면 기본 문구로 복귀. |
-| master_survey_section_save | main.py:17376 | 29 |  |
-| ui_mock_preview | main.py:21831 | 29 | P1 디자인 시안 정적 파일 서빙. 작업장 _ui_tools/mock 에만 존재. |
-| cron_sync_payment_records | main.py:30753 | 29 |  |
-| closing_payment_status | main.py:33529 | 29 | 열어 둔 마감 화면이 보고 있는 결제내역과 서버 최신 결제내역이 다른지 확인하는 폴링 API. |
-| closing_reminder_test | main.py:36550 | 28 | 자동 알림 테스트 — 스위치와 무관하게 테스트 채널·테스트 메일로만 발송 (마스터 전용) |
-| cron_pull_request_pending | main.py:37443 | 28 | PC 워처 폴링용 — 가장 오래된 pending 1건 반환. 없으면 found=false. |
-| master_cron_manage_toggle | main.py:41838 | 28 | 외부 데이터 수신 크론의 자동 실행 on/off (마스터 전용). system_settings에 저장. |
-| master_custom_channel_broadcast | main.py:19062 | 27 |  |
-| purchase_order_verify_export | main.py:39825 | 27 |  |
-| statement_check_alias_save | main.py:43797 | 27 |  |
+| api_daily_stocktake_status | main.py:9652 | 30 |  |
+| master_survey_update_info | main.py:16674 | 30 |  |
+| closing_image | main.py:34981 | 30 | 비공개 버킷의 영수증 사진을 로그인·권한 확인 후 내려 준다. |
+| stock_closing_notify_desc | main.py:10647 | 29 | 자동 발송 설정 설명 글 저장 — 마스터 전용. 빈 값이면 기본 문구로 복귀. |
+| master_survey_section_save | main.py:17467 | 29 |  |
+| ui_mock_preview | main.py:21922 | 29 | P1 디자인 시안 정적 파일 서빙. 작업장 _ui_tools/mock 에만 존재. |
+| cron_sync_payment_records | main.py:30844 | 29 |  |
+| closing_payment_status | main.py:33620 | 29 | 열어 둔 마감 화면이 보고 있는 결제내역과 서버 최신 결제내역이 다른지 확인하는 폴링 API. |
+| closing_reminder_test | main.py:36641 | 28 | 자동 알림 테스트 — 스위치와 무관하게 테스트 채널·테스트 메일로만 발송 (마스터 전용) |
+| cron_pull_request_pending | main.py:37534 | 28 | PC 워처 폴링용 — 가장 오래된 pending 1건 반환. 없으면 found=false. |
+| master_cron_manage_toggle | main.py:41929 | 28 | 외부 데이터 수신 크론의 자동 실행 on/off (마스터 전용). system_settings에 저장. |
+| master_custom_channel_broadcast | main.py:19153 | 27 |  |
+| purchase_order_verify_export | main.py:39916 | 27 |  |
+| statement_check_alias_save | main.py:43888 | 27 |  |
 | push_update_settings | main.py:2280 | 26 |  |
-| my_security_enroll | main.py:5645 | 26 |  |
-| master_branch_manage_add | main.py:18654 | 26 |  |
-| master_toggle_eod_alert_test | main.py:19748 | 26 | 긴급발주 알림 테스트 모드 — ON이면 크론 발송이 지점 채널 대신 테스트 채널로 감. |
-| master_toggle_scan_probe | main.py:19777 | 26 | 스캔 화면 진단 로깅(scan_probe_log) on/off — system_settings['scan_probe_enabled']. |
-| master_toggle_stocktake_notify | main.py:19806 | 26 | 재고실사 품목 선정 알림 on/off — system_settings['stocktake_notify_enabled']. |
+| my_security_enroll | main.py:5701 | 26 |  |
+| master_branch_manage_add | main.py:18745 | 26 |  |
+| master_toggle_eod_alert_test | main.py:19839 | 26 | 긴급발주 알림 테스트 모드 — ON이면 크론 발송이 지점 채널 대신 테스트 채널로 감. |
+| master_toggle_scan_probe | main.py:19868 | 26 | 스캔 화면 진단 로깅(scan_probe_log) on/off — system_settings['scan_probe_enabled']. |
+| master_toggle_stocktake_notify | main.py:19897 | 26 | 재고실사 품목 선정 알림 on/off — system_settings['stocktake_notify_enabled']. |
 | notice_popup_check | main.py:1152 | 25 |  |
 | master_qna_answer | main.py:2175 | 25 |  |
-| master_survey_qr | main.py:16429 | 25 | 설문 응답 링크의 QR 코드 PNG 반환. |
-| master_branch_manage_update | main.py:18698 | 25 |  |
-| master_toggle_eod_alert | main.py:19720 | 25 |  |
-| master_toggle_unsubmitted_reminder | main.py:20113 | 25 |  |
-| master_toggle_qr_raw_mismatch_teams | main.py:20140 | 25 |  |
-| master_toggle_purchase_new_teams | main.py:20167 | 25 |  |
-| master_draft_save | main.py:21314 | 25 |  |
-| scan_log_delete | main.py:21673 | 25 |  |
-| master_stocktake_result_update | main.py:29084 | 25 |  |
-| api_presence_list | main.py:9854 | 24 | 현재 편집 중인 사용자 목록 — 90초 내 하트비트만 반환. |
-| inventory_delete_selected | main.py:11683 | 24 |  |
-| adjust_delete_logs | main.py:13583 | 24 |  |
-| master_branch_manage_permissions_save | main.py:18756 | 24 |  |
-| eval_criteria_option_add | main.py:21600 | 24 |  |
-| cron_pull_request_complete | main.py:37474 | 24 | PC 워처 완료 보고. body: {"id": N, "status": "done"|"error", "result": "...", "error": "..."} |
-| eval_criteria_option_delete | main.py:21626 | 23 |  |
-| purchase_order_eod_exception_save | main.py:27199 | 23 | 긴급발주 제외 지점 저장 — 마스터 전용. item_code 기준 전체 교체. |
-| master_inquiries_read | main.py:35364 | 23 | 문의 읽음 처리 — 마스터 전용. |
-| master_purchase_approvals_data | main.py:41809 | 23 | 구매 승인 이벤트 조회 — ?date=YYYY-MM-DD(기본 오늘), ?days=N으로 범위 조회도 가능. |
-| statement_check_upload | main.py:43543 | 23 |  |
+| master_survey_qr | main.py:16520 | 25 | 설문 응답 링크의 QR 코드 PNG 반환. |
+| master_branch_manage_update | main.py:18789 | 25 |  |
+| master_toggle_eod_alert | main.py:19811 | 25 |  |
+| master_toggle_unsubmitted_reminder | main.py:20204 | 25 |  |
+| master_toggle_qr_raw_mismatch_teams | main.py:20231 | 25 |  |
+| master_toggle_purchase_new_teams | main.py:20258 | 25 |  |
+| master_draft_save | main.py:21405 | 25 |  |
+| scan_log_delete | main.py:21764 | 25 |  |
+| master_stocktake_result_update | main.py:29175 | 25 |  |
+| api_presence_list | main.py:9945 | 24 | 현재 편집 중인 사용자 목록 — 90초 내 하트비트만 반환. |
+| inventory_delete_selected | main.py:11774 | 24 |  |
+| adjust_delete_logs | main.py:13674 | 24 |  |
+| master_branch_manage_permissions_save | main.py:18847 | 24 |  |
+| eval_criteria_option_add | main.py:21691 | 24 |  |
+| cron_pull_request_complete | main.py:37565 | 24 | PC 워처 완료 보고. body: {"id": N, "status": "done"|"error", "result": "...", "error": "..."} |
+| eval_criteria_option_delete | main.py:21717 | 23 |  |
+| purchase_order_eod_exception_save | main.py:27290 | 23 | 긴급발주 제외 지점 저장 — 마스터 전용. item_code 기준 전체 교체. |
+| master_inquiries_read | main.py:35455 | 23 | 문의 읽음 처리 — 마스터 전용. |
+| master_purchase_approvals_data | main.py:41900 | 23 | 구매 승인 이벤트 조회 — ?date=YYYY-MM-DD(기본 오늘), ?days=N으로 범위 조회도 가능. |
+| statement_check_upload | main.py:43634 | 23 |  |
 | notice_popup_dismiss | main.py:1180 | 22 |  |
 | master_notice_update | main.py:1624 | 22 |  |
-| vendor_eval_reeval_next | main.py:14412 | 22 |  |
-| master_vendor_eval_delete_all | main.py:14734 | 22 |  |
-| master_branch_schedule_add | main.py:21212 | 22 |  |
-| master_branch_schedule_edit | main.py:21262 | 22 |  |
-| master_view_as | main.py:22240 | 22 | 마스터/본사 → 지점 화면 보기 모드 시작 (읽기 전용). 세션에 view_branch_code를 기록. |
-| receipt_ocr_image | main.py:34719 | 22 | 로컬 OCR 워커용 비공개 영수증 이미지 프록시. |
-| closing_verify_apply | main.py:36140 | 22 | 미리보기에서 넘어온 숨은 페이로드를 서버에서 다시 파싱·검증하고 선택 일자만 슬롯 M으로 반영한다. |
-| closing_notify_toggle | main.py:36468 | 22 | 마감 알림 스위치(미제출/불일치/지점 발송/테스트 발송) 저장 — 마스터 전용 |
-| master_pull_request_status | main.py:41784 | 22 | 요청 상태 폴링용 — ?id=N이면 그 건, 없으면 최근 1건. |
+| vendor_eval_reeval_next | main.py:14503 | 22 |  |
+| master_vendor_eval_delete_all | main.py:14825 | 22 |  |
+| master_branch_schedule_add | main.py:21303 | 22 |  |
+| master_branch_schedule_edit | main.py:21353 | 22 |  |
+| master_view_as | main.py:22331 | 22 | 마스터/본사 → 지점 화면 보기 모드 시작 (읽기 전용). 세션에 view_branch_code를 기록. |
+| receipt_ocr_image | main.py:34810 | 22 | 로컬 OCR 워커용 비공개 영수증 이미지 프록시. |
+| closing_verify_apply | main.py:36231 | 22 | 미리보기에서 넘어온 숨은 페이로드를 서버에서 다시 파싱·검증하고 선택 일자만 슬롯 M으로 반영한다. |
+| closing_notify_toggle | main.py:36559 | 22 | 마감 알림 스위치(미제출/불일치/지점 발송/테스트 발송) 저장 — 마스터 전용 |
+| master_pull_request_status | main.py:41875 | 22 | 요청 상태 폴링용 — ?id=N이면 그 건, 없으면 최근 1건. |
 | master_notice_create | main.py:1408 | 21 |  |
-| vendor_master_add | main.py:15034 | 21 |  |
-| eval_criteria_add | main.py:21518 | 21 |  |
-| purchase_order_product_master_unhide_item | main.py:26931 | 21 | 품번 단위 숨김 해제 — 해당 item_code의 모든 product_master 행에 적용 (발주서 생성 전 검토용). |
-| auto_login | main.py:5687 | 20 |  |
-| master_survey_answer_key_link | main.py:16406 | 20 |  |
-| master_survey_question_delete | main.py:17435 | 20 |  |
-| eval_criteria_delete | main.py:21563 | 20 |  |
-| purchase_order_product_master_hide | main.py:26908 | 20 |  |
+| vendor_master_add | main.py:15125 | 21 |  |
+| eval_criteria_add | main.py:21609 | 21 |  |
+| purchase_order_product_master_unhide_item | main.py:27022 | 21 | 품번 단위 숨김 해제 — 해당 item_code의 모든 product_master 행에 적용 (발주서 생성 전 검토용). |
+| auto_login | main.py:5743 | 20 |  |
+| master_survey_answer_key_link | main.py:16497 | 20 |  |
+| master_survey_question_delete | main.py:17526 | 20 |  |
+| eval_criteria_delete | main.py:21654 | 20 |  |
+| purchase_order_product_master_hide | main.py:26999 | 20 |  |
 | push_get_settings | main.py:2258 | 19 |  |
-| master_test_stocktake_announce | main.py:19698 | 19 | 재고실사 진행 안내 테스트 — 선택 채널로 [테스트] 메시지 1건 발송. |
-| eval_criteria_option_edit | main.py:21652 | 19 |  |
-| master_stocktake_result_delete | main.py:29150 | 19 |  |
-| closing_notify_toggle_branch | main.py:36493 | 19 | 지점별 알림 토글 저장 — 마스터 전용 (기본 꺼짐). branch_key는 공백 제거 지점명. |
+| master_test_stocktake_announce | main.py:19789 | 19 | 재고실사 진행 안내 테스트 — 선택 채널로 [테스트] 메시지 1건 발송. |
+| eval_criteria_option_edit | main.py:21743 | 19 |  |
+| master_stocktake_result_delete | main.py:29241 | 19 |  |
+| closing_notify_toggle_branch | main.py:36584 | 19 | 지점별 알림 토글 저장 — 마스터 전용 (기본 꺼짐). branch_key는 공백 제거 지점명. |
 | notice_mark_read | main.py:1131 | 18 |  |
 | qna_delete | main.py:2011 | 18 |  |
-| api_qty | main.py:13625 | 18 |  |
-| eval_criteria_update_info | main.py:21542 | 18 |  |
-| ui_preview | main.py:21873 | 18 | 미리보기 쿠키 on/off + 방향(A/B) + 테마(light/dark) 설정. |
-| master_data_delete_selected | main.py:23652 | 18 |  |
-| cron_sync_sales_records | main.py:36740 | 18 |  |
-| safety_stock_delete | main.py:41071 | 18 |  |
-| statement_check_page | main.py:43034 | 18 |  |
-| vendor_eval_reeval_start | main.py:14183 | 17 |  |
-| master_survey_responses_request_resubmit | main.py:17753 | 17 |  |
-| master_survey_responses_delete | main.py:17964 | 17 |  |
-| master_custom_channel_add | main.py:19026 | 17 |  |
-| ui_fonts | main.py:21971 | 17 |  |
-| purchase_order_monthly_exception_list | main.py:27131 | 17 |  |
-| cron_sync_sales_latest | main.py:36761 | 17 |  |
-| scan_log_delete_all | main.py:21701 | 16 |  |
-| master_pull_request_run | main.py:41765 | 16 | "지금 갱신" 버튼용 — 유비플러스 온디맨드 수집 요청 생성 (마스터 세션). |
-| master_vendor_eval_request_resubmit | main.py:14699 | 15 |  |
-| master_vendor_eval_delete | main.py:14716 | 15 |  |
-| vendor_master_delete | main.py:15058 | 15 |  |
-| master_view_as_exit | main.py:22265 | 15 | 지점 화면 보기 모드 종료 — 세션의 view_branch_code를 지운다. |
-| cron_snapshot_safety_stock | main.py:24748 | 15 |  |
-| cron_sync_payment_latest | main.py:30628 | 15 |  |
-| cron_sync_raw_inventory | main.py:36797 | 15 |  |
-| cron_upload_product_master | main.py:38042 | 15 | PC 스크립트가 생성한 상품마스터 CSV를 직접 POST로 수신 (pull 방식의 대안). |
-| cron_upload_vendor_master | main.py:38220 | 15 | PC 스크립트가 생성한 구매처(거래처) CSV를 직접 POST로 수신. |
-| statement_check_alias_delete | main.py:43827 | 15 |  |
-| statement_check_delete | main.py:43845 | 15 |  |
-| pwa_manifest | main.py:21723 | 14 |  |
-| master_branch_manage_delete | main.py:18683 | 13 |  |
-| master_branch_manage_permissions_get | main.py:18726 | 13 |  |
-| master_custom_channel_delete | main.py:19046 | 13 |  |
-| master_draft_delete | main.py:21342 | 13 |  |
-| purchase_order_vendor_rule_delete | main.py:27004 | 13 |  |
-| cron_rollup_monthly_actuals | main.py:36781 | 13 |  |
-| cron_pull_request | main.py:37427 | 13 | 온디맨드 수집 요청 생성 (Bearer CRON_SECRET). body: {"job": "purchase-approvals-today"} |
-| adjust_delete_all_logs | main.py:13610 | 12 |  |
-| master_schedule_toggle | main.py:19126 | 12 |  |
-| safety_stock_tracking_backfill_december | main.py:24779 | 12 |  |
-| master_stocktake_admin_reselect | main.py:28539 | 12 |  |
-| raw_branch_upload | main.py:38711 | 12 | 지점 계정 업로드 — 본인 지점 데이터만 반영 (엑셀에 다른 지점 있어도 무시) |
+| api_qty | main.py:13716 | 18 |  |
+| eval_criteria_update_info | main.py:21633 | 18 |  |
+| ui_preview | main.py:21964 | 18 | 미리보기 쿠키 on/off + 방향(A/B) + 테마(light/dark) 설정. |
+| master_data_delete_selected | main.py:23743 | 18 |  |
+| cron_sync_sales_records | main.py:36831 | 18 |  |
+| safety_stock_delete | main.py:41162 | 18 |  |
+| statement_check_page | main.py:43125 | 18 |  |
+| vendor_eval_reeval_start | main.py:14274 | 17 |  |
+| master_survey_responses_request_resubmit | main.py:17844 | 17 |  |
+| master_survey_responses_delete | main.py:18055 | 17 |  |
+| master_custom_channel_add | main.py:19117 | 17 |  |
+| ui_fonts | main.py:22062 | 17 |  |
+| purchase_order_monthly_exception_list | main.py:27222 | 17 |  |
+| cron_sync_sales_latest | main.py:36852 | 17 |  |
+| scan_log_delete_all | main.py:21792 | 16 |  |
+| master_pull_request_run | main.py:41856 | 16 | "지금 갱신" 버튼용 — 유비플러스 온디맨드 수집 요청 생성 (마스터 세션). |
+| master_vendor_eval_request_resubmit | main.py:14790 | 15 |  |
+| master_vendor_eval_delete | main.py:14807 | 15 |  |
+| vendor_master_delete | main.py:15149 | 15 |  |
+| master_view_as_exit | main.py:22356 | 15 | 지점 화면 보기 모드 종료 — 세션의 view_branch_code를 지운다. |
+| cron_snapshot_safety_stock | main.py:24839 | 15 |  |
+| cron_sync_payment_latest | main.py:30719 | 15 |  |
+| cron_sync_raw_inventory | main.py:36888 | 15 |  |
+| cron_upload_product_master | main.py:38133 | 15 | PC 스크립트가 생성한 상품마스터 CSV를 직접 POST로 수신 (pull 방식의 대안). |
+| cron_upload_vendor_master | main.py:38311 | 15 | PC 스크립트가 생성한 구매처(거래처) CSV를 직접 POST로 수신. |
+| statement_check_alias_delete | main.py:43918 | 15 |  |
+| statement_check_delete | main.py:43936 | 15 |  |
+| pwa_manifest | main.py:21814 | 14 |  |
+| master_branch_manage_delete | main.py:18774 | 13 |  |
+| master_branch_manage_permissions_get | main.py:18817 | 13 |  |
+| master_custom_channel_delete | main.py:19137 | 13 |  |
+| master_draft_delete | main.py:21433 | 13 |  |
+| purchase_order_vendor_rule_delete | main.py:27095 | 13 |  |
+| cron_rollup_monthly_actuals | main.py:36872 | 13 |  |
+| cron_pull_request | main.py:37518 | 13 | 온디맨드 수집 요청 생성 (Bearer CRON_SECRET). body: {"job": "purchase-approvals-today"} |
+| adjust_delete_all_logs | main.py:13701 | 12 |  |
+| master_schedule_toggle | main.py:19217 | 12 |  |
+| safety_stock_tracking_backfill_december | main.py:24870 | 12 |  |
+| master_stocktake_admin_reselect | main.py:28630 | 12 |  |
+| raw_branch_upload | main.py:38802 | 12 | 지점 계정 업로드 — 본인 지점 데이터만 반영 (엑셀에 다른 지점 있어도 무시) |
 | master_notice_delete | main.py:1649 | 11 |  |
-| master_survey_toggle | main.py:16570 | 11 |  |
-| master_survey_question_toggle | main.py:17421 | 11 |  |
-| master_branch_manage_permission_template_get | main.py:18742 | 11 |  |
-| master_schedule_delete | main.py:19141 | 11 |  |
-| master_draft_list | main.py:21300 | 11 |  |
-| eval_criteria_toggle | main.py:21586 | 11 |  |
-| master_security_issue_code | main.py:22217 | 11 |  |
-| purchase_order_eod_exception_list | main.py:27185 | 11 | 긴급발주 제외 지점 목록 — 마스터 전용 |
-| cron_compute_purchase_tracking_snapshot | main.py:28349 | 11 |  |
-| closing_guide_official | main.py:35045 | 11 | 운영기획팀 공식 일마감 프로세스 가이드 PDF (repo 번들, 로그인 필요). |
-| raw_upload_clear | main.py:38592 | 11 |  |
+| master_survey_toggle | main.py:16661 | 11 |  |
+| master_survey_question_toggle | main.py:17512 | 11 |  |
+| master_branch_manage_permission_template_get | main.py:18833 | 11 |  |
+| master_schedule_delete | main.py:19232 | 11 |  |
+| master_draft_list | main.py:21391 | 11 |  |
+| eval_criteria_toggle | main.py:21677 | 11 |  |
+| master_security_issue_code | main.py:22308 | 11 |  |
+| purchase_order_eod_exception_list | main.py:27276 | 11 | 긴급발주 제외 지점 목록 — 마스터 전용 |
+| cron_compute_purchase_tracking_snapshot | main.py:28440 | 11 |  |
+| closing_guide_official | main.py:35136 | 11 | 운영기획팀 공식 일마감 프로세스 가이드 PDF (repo 번들, 로그인 필요). |
+| raw_upload_clear | main.py:38683 | 11 |  |
 | master_qna_delete | main.py:2162 | 10 |  |
-| my_security_revoke | main.py:5674 | 10 |  |
-| master_survey_section_delete | main.py:17408 | 10 |  |
-| master_branch_schedule_list | main.py:21237 | 10 |  |
-| master_branch_schedule_toggle | main.py:21250 | 10 |  |
-| master_branch_schedule_delete | main.py:21287 | 10 |  |
-| safety_stock_tracking_capture | main.py:24766 | 10 |  |
-| raw_upload_ajax | main.py:27769 | 10 |  |
-| safety_stock_delete_all | main.py:41092 | 10 |  |
+| my_security_revoke | main.py:5730 | 10 |  |
+| master_survey_section_delete | main.py:17499 | 10 |  |
+| master_branch_schedule_list | main.py:21328 | 10 |  |
+| master_branch_schedule_toggle | main.py:21341 | 10 |  |
+| master_branch_schedule_delete | main.py:21378 | 10 |  |
+| safety_stock_tracking_capture | main.py:24857 | 10 |  |
+| raw_upload_ajax | main.py:27860 | 10 |  |
+| safety_stock_delete_all | main.py:41183 | 10 |  |
 | purchase_history_delete | main.py:752 | 9 |  |
 | purchase_history_update_quantity | main.py:764 | 9 |  |
 | cron_parse_order_mails | main.py:776 | 9 | 폐기된 발주 메일 파싱 크론 — purchase_records 단일 원천 전환으로 더 이상 실행하지 않는다. |
-| api_popose_po_candidates | main.py:10175 | 9 | 발주서 후보(주간/월간/미입고발주) JSON — _compute_purchase_order_candidates 재사용. |
-| master_survey_delete | main.py:16615 | 9 |  |
-| master_survey_target_list_clear | main.py:17953 | 9 |  |
-| master_data_delete_all | main.py:23673 | 9 |  |
-| cron_select_stocktake_items | main.py:28401 | 9 |  |
-| api_popose_eod_candidates | main.py:10187 | 8 | 긴급발주 알림 대상 JSON — _eod_alert_candidates 재사용. |
-| master_branch_manage_page | main.py:18643 | 8 |  |
-| guide_start | main.py:21949 | 8 |  |
-| purchase_tracking_upload_records | main.py:23861 | 8 |  |
-| purchase_tracking_upload_leadtime | main.py:25245 | 8 |  |
-| cron_sync_purchase_records | main.py:37310 | 8 |  |
-| cron_sync_product_master | main.py:38031 | 8 |  |
-| raw_upload_redirect | main.py:38606 | 8 | 구 경로 호환용 - 역할별 분기 |
-| guide_exit | main.py:21960 | 7 |  |
-| master_security_page | main.py:22207 | 7 |  |
-| purchase_order_verify_page | main.py:39758 | 7 |  |
-| logout | main.py:5518 | 6 |  |
-| scan_get | main.py:12477 | 6 |  |
-| scan_confirm_get_legacy | main.py:12921 | 6 | 구형 확인 링크(배포 전 열려 있던 확인 화면) 호환 — 사람이 누른 것으로 간주. |
-| ui_v2_css | main.py:21864 | 6 |  |
-| master_security_revoke_device | main.py:22231 | 6 |  |
-| device_verify_page | main.py:5547 | 5 |  |
-| my_security_page | main.py:5637 | 5 |  |
-| scan_confirm_post | main.py:12913 | 5 |  |
+| api_popose_po_candidates | main.py:10266 | 9 | 발주서 후보(주간/월간/미입고발주) JSON — _compute_purchase_order_candidates 재사용. |
+| master_survey_delete | main.py:16706 | 9 |  |
+| master_survey_target_list_clear | main.py:18044 | 9 |  |
+| master_data_delete_all | main.py:23764 | 9 |  |
+| cron_select_stocktake_items | main.py:28492 | 9 |  |
+| api_popose_eod_candidates | main.py:10278 | 8 | 긴급발주 알림 대상 JSON — _eod_alert_candidates 재사용. |
+| master_branch_manage_page | main.py:18734 | 8 |  |
+| guide_start | main.py:22040 | 8 |  |
+| purchase_tracking_upload_records | main.py:23952 | 8 |  |
+| purchase_tracking_upload_leadtime | main.py:25336 | 8 |  |
+| cron_sync_purchase_records | main.py:37401 | 8 |  |
+| cron_sync_product_master | main.py:38122 | 8 |  |
+| raw_upload_redirect | main.py:38697 | 8 | 구 경로 호환용 - 역할별 분기 |
+| guide_exit | main.py:22051 | 7 |  |
+| master_security_page | main.py:22298 | 7 |  |
+| purchase_order_verify_page | main.py:39849 | 7 |  |
+| logout | main.py:5574 | 6 |  |
+| scan_get | main.py:12568 | 6 |  |
+| scan_confirm_get_legacy | main.py:13012 | 6 | 구형 확인 링크(배포 전 열려 있던 확인 화면) 호환 — 사람이 누른 것으로 간주. |
+| ui_v2_css | main.py:21955 | 6 |  |
+| master_security_revoke_device | main.py:22322 | 6 |  |
+| device_verify_page | main.py:5603 | 5 |  |
+| my_security_page | main.py:5693 | 5 |  |
+| scan_confirm_post | main.py:13004 | 5 |  |
 | push_vapid_public_key | main.py:2254 | 2 |  |
-| data_page_redirect | main.py:11712 | 2 |  |
-| pwa_icon_192 | main.py:21792 | 2 |  |
-| pwa_icon_512 | main.py:21797 | 2 |  |
-| health_check | main.py:21824 | 2 |  |
+| data_page_redirect | main.py:11803 | 2 |  |
+| pwa_icon_192 | main.py:21883 | 2 |  |
+| pwa_icon_512 | main.py:21888 | 2 |  |
+| health_check | main.py:21915 | 2 |  |
