@@ -24,8 +24,8 @@
 
 ## 보류 작업 (사용자 후속 지시 대기)
 
-- `sales_item_alias.match_keyword='키링액자'` — 품번 없는 판매 품명 중 '키링액자'가 포함된 것을 전부 `ACAC01-000001`([아모리펫] 키링 양면 액자)에 묶는 **임시 조치**(2026-12-01). 사용자가 실제 상품 구성을 정리한 뒤 분리 기준을 알려주면 개별 `alias_name` 행으로 분리할 것. 관련 코드: `main.py` init_db 시드부 TODO 주석, `_sales_alias_map`/`_split_sales_rows`.
-- 안전재고 커버일수: `AUTO_SAFETY_CYCLE_COVER["weekly"]=14` → 7일 축소 시뮬레이션 결과 ~3% 발주량 감소, 실질 부족 위험 2건 수준(2026-12-01 분석 `_verify_out/_safety_sim.py`). 사용자가 적용 결정 시 상수만 변경.
+- ~~`sales_item_alias.match_keyword='키링액자'` 임시 조치~~ — **영구 확정(2026-12-21)**. 운영 데이터 확인 결과 키링 포함 판매 품명은 전부 같은 실물 상품 `ACAC01-000001`이고 채널 라벨([프로모션]고객센터/광주)만 다른 것이라 분리할 대상이 없었다. 향후 다른 키링 상품이 신규 출시되면 그때 개별 alias로 분리.
+- ~~안전재고 커버일수 weekly 축소~~ — **확인 완료(2026-12-21)**: 코드가 리팩터링되며 `AUTO_SAFETY_BASE_COVER["weekly"]`는 이미 7이다. 별도 변경 없음.
 
 ## 산출물 형식 (사용자 선호)
 
@@ -59,7 +59,7 @@
 - 마스터 복구용 코드는 필요할 때 CLI로 `auth.device.create_registration_code('admin_hq', 'cli-recovery')`를 실행해 `Downloads\inventory-sync_master_device_code.txt`에만 기록한다(커밋/대화 출력 금지). 등록코드는 24시간, 로그인 후 기기인증 대기 화면은 15분 유효하다.
 - 고객 QR `/scan` 흐름은 로그인/기기 인증 대상이 아니며 계속 무로그인으로 동작한다.
 
-**잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log/probe_log 보관은 30일 적용 완료(db_table_catalog.py 기준). QR_REQUIRE_SIGNATURE=1은 인쇄 QR 교체 후 설정.
+**잔여 정리**: inventory-sync Preview DATABASE_URL은 구 비밀번호 잔존(Production만 갱신됨) — 사용 안 하면 무해하나 정리 권장. scan_view_log/probe_log 보관은 30일 적용 완료(db_table_catalog.py 기준). QR 서명 강제 전환(QR_REQUIRE_SIGNATURE=1)은 인쇄 QR 교체 시 사용자가 직접 진행 — 후속 작업 목록에서는 제외(2026-12-21 사용자 지시).
 
 ## raw_inventory 차분 갱신 / 영수증 로컬 OCR 파일럿 (2026-12-17)
 
@@ -78,7 +78,7 @@
 
 - 앱 공통 응답에 `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`, `Permissions-Policy`(camera/microphone self, geolocation 차단)를 추가했다. CSP는 inline script가 많은 현재 구조에서 깨질 위험이 있어 아직 적용하지 않았다.
 - 영수증 이미지는 sha256 `content_hash`를 저장하고 같은 지점/날짜의 완전히 동일한 이미지는 OCR을 다시 돌리지 않는다. 업로드는 25MP 초과 이미지를 거부한다. `receipt_ocr_corrections`에는 OCR 미리채움 값과 사람 확정값이 다를 때만 숫자 차이를 기록한다(원문/카드번호 없음, 보관 1년).
-- `ocr_agent.py`는 기본 v4를 유지하면서 `OCR_REC_VERSION=v5`로 PP-OCRv5 Korean ONNX를 시험할 수 있다. 로컬 합성 이미지 1장 기준 v4/v5 모두 카드 3행은 인식하고 현금 행은 오인식해 합계 warning이 발생했으므로 실제 영수증 비교 전까지 기본값을 바꾸지 않는다.
+- `ocr_agent.py`는 **기본 v5**(2026-12-21 사용자 지시로 전환). 롤백은 환경변수 `OCR_REC_VERSION=v4`. 첫 실행 시 v5 모델 다운로드가 있다. 실제 영수증 인식 품질이 나쁘면 v4로 롤백하고 사용자에게 보고.
 - 로컬 SQLite 테스트는 `DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q` 형태로 실행해야 한다. 이렇게 하면 외부 DB 없이 빠르게 전체 테스트가 가능하다.
 
 ## rollup dirty 재처리 독립 경로 확보 (2026-12-17 완료)
@@ -86,7 +86,7 @@
 - 원인: 롤업은 `sync-sales-latest` 성공 시에만 편승 실행되는 구조였고, 판매/결제 수신 크론 4개(`sync-sales-latest`/`sync-sales-records`/`sync-payment-latest`/`sync-payment-records`)가 2026-12-16 17:39 KST에 크론 관리 페이지에서 꺼지면서 롤업 실행 경로 자체가 소멸해 `rollup_dirty_month` 2026-12가 2일간 미처리로 남았었다.
 - 조치: 밀린 2026-12는 로컬에서 `rollup_months`를 직접 실행해 처리 완료(processed_at 2026-12-17). 코드는 `_rollup_dirty_quietly()` 헬퍼를 추가해 ①`sync-raw-inventory`(15분, 실행 검증됨)가 dirty 월만 재처리, ②`cleanup-old-data`(매일, 실행 검증됨)가 dirty+현재/직전 월을 재계산, ③`sync-sales-records` 성공 시에도 편승 실행하도록 바꿨다. 판매 크론이 꺼져 있거나 실패해도 dirty 월이 영구 미처리로 남지 않는다.
 - 참고: 구매 롤업은 dirty 표시 경로가 없어(판매만 `mark_sales_rollup_dirty`) 현재/직전 월 안전망 재계산에 의존한다. 과거 월 구매 원본이 수정되면 수동으로 `/api/cron/rollup-monthly-actuals?months=YYYY-MM` 호출이 필요하다.
-- **미해결 운영 이슈(사용자 확인 필요)**: 판매/결제 수신 크론 4개가 꺼진 상태라 sales_records는 12-15까지, payment_records는 12-16 ~17시까지에서 멈춰 있다. S3는 12-16 14:00 KST경부터 403이 지속 중(파일 미존재/권한 문제 — PC 측 추출 프로그램 중단 추정). 크론을 다시 켤지, PC 수집 경로를 복구할지 사용자 결정이 필요하다.
+- 판매/결제 수신 크론 중단 상태는 사용자가 인지하고 있으며 후속 작업 목록에서 제외하기로 했다(2026-12-21 사용자 지시).
 
 ## 유령 스캔 구조적 차단 + 연속 스캔 속도 제한 (2026-12-18, 0ded46a/b33f593 계열 — push 보류)
 

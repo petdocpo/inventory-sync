@@ -1,6 +1,6 @@
 """로컬 영수증 OCR 워커.
 
-외부 OCR API를 호출하지 않는다. RapidOCR/PP-OCRv4 Korean ONNX 모델을 이 PC에 내려받아
+외부 OCR API를 호출하지 않는다. RapidOCR/PP-OCRv5 Korean ONNX 모델을 이 PC에 내려받아(기본 v5, OCR_REC_VERSION=v4로 롤백 가능)
 CPU에서 직접 실행하고, 인식 결과만 inventory-sync 서버로 보낸다.
 
 실행 예:
@@ -41,7 +41,7 @@ def build_engine():
         raise RuntimeError(
             "rapidocr가 없습니다. 먼저 `python -m pip install -r requirements-ocr.txt`를 실행하세요."
         ) from exc
-    rec_version = OCRVersion.PPOCRV5 if os.environ.get("OCR_REC_VERSION", "v4").lower() in ("v5", "5") else OCRVersion.PPOCRV4
+    rec_version = OCRVersion.PPOCRV4 if os.environ.get("OCR_REC_VERSION", "v5").lower() in ("v4", "4") else OCRVersion.PPOCRV5
     det_version = OCRVersion.PPOCRV5 if rec_version == OCRVersion.PPOCRV5 else OCRVersion.PPOCRV4
     return RapidOCR(params={
         "Det.engine_type": EngineType.ONNXRUNTIME,
@@ -134,7 +134,7 @@ def process_once(client, base_url, secret, engine, worker_id, limit, backfill_da
             post_json(client, base_url + "/api/ocr/receipt/result", {
                 "job_id": job_id,
                 "ok": True,
-                "engine": "rapidocr-local/pp-ocrv4-korean-onnx",
+                "engine": "rapidocr-local/pp-ocr-korean-onnx/" + os.environ.get("OCR_REC_VERSION", "v5"),
                 "confidence": parsed.get("confidence", 0),
                 "fields": parsed.get("fields") or {},
                 "warnings": parsed.get("warnings") or [],
