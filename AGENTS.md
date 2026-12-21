@@ -68,6 +68,12 @@
 - OCR 워커 실행은 `run_ocr_agent.bat`를 사용한다. `.env`에 `INVENTORY_SYNC_URL`(배포 도메인)과 `CRON_SECRET`이 필요하다. 의존성은 루트 `requirements.txt`가 아니라 `requirements-ocr.txt`에 분리돼 있으며 `.venv-ocr/`은 git/Vercel에서 제외한다. 첫 실행은 ONNX 모델 다운로드가 있다.
 - OCR 원문 라인은 카드번호/전화번호 패턴을 마스킹해 저장하며 jobs/results는 30일 보관 후 cleanup-old-data 대상이다. 여러 사진의 같은 구분값이 서로 다르면 자동 합산하지 않고 자동 입력에서 제외한다.
 
+## 칼럼 너비 시스템 근본 수정 (2026-12-21, 커밋 78c8245)
+
+- **너비 증폭 라쳇 수정**: 너비 캡처는 반드시 colgroup 인라인 스타일을 정규 소스로 한다. `th.offsetWidth`는 숨김 칼럼이 있으면 테이블 고정 폭이 가시 칼럼에 재분배돼 부풀려지고, 저장→복원 반복 시 너비가 증폭된다(과거 1549px/1318px 오염의 원인).
+- 서버 `/api/column-defaults`는 `_w`/`_o` 배열에 범위 밖 값이 하나라도 있으면 키를 통째로 거부한다 — 값만 빼면 배열 길이가 칼럼 수와 어긋나 복원 검증이 영구 실패한다.
+- 테이블 기본 너비(압축 후): dst-main 831px, pm-main 1346px, guide-main 955px, db-admin 1020px. colver 변경 시 저장 키 전부 리셋됨에 유의.
+
 ## 운영 반영 상태 / 후속 우선순위 (2026-12-17)
 
 - `55da319`, `99c5129`, `eb29adf`를 origin/main에 push했고 Vercel production 배포는 Ready로 확인했다. 현재 production alias 중 `inventory-sync-teal.vercel.app`의 `/api/ocr/receipt/claim`이 앱의 401 JSON을 반환해 OCR endpoint 배포를 확인했다.
