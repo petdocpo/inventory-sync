@@ -8216,8 +8216,9 @@ async def daily_stocktake_page(
           var ty = entry.typing || {};
           var who = entry.name || '';
           Object.keys(ty).forEach(function(code) {
-            var ts = Date.parse(ty[code]);
-            if (!isNaN(ts) && Date.now() - ts < 25000) typingNow[code] = who || lid;
+            // 서버가 GET 시점에 25초 이내 항목만 필터링해 준다 — 클라이언트 시계 비교는
+            // 서버 UTC ↔ 브라우저 KST 해석 차이(9시간)로 영구 실패하므로 서버 필터를 신뢰한다
+            typingNow[code] = who || lid;
           });
         });
         document.querySelectorAll('.dst-typing-badge').forEach(function(b) { b.remove(); });
