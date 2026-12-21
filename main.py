@@ -2807,6 +2807,15 @@ def init_db():
         )
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS product_voice_alias (
+            item_code TEXT NOT NULL,
+            alias TEXT NOT NULL,
+            created_at TEXT,
+            UNIQUE(item_code, alias)
+        )
+    """)
+
     conn.execute(f"""
         CREATE TABLE IF NOT EXISTS daily_stocktake_saves (
             {pk},
@@ -7622,6 +7631,7 @@ async def daily_stocktake_page(
                 (save["id"],)
             ).fetchall():
                 line_map[str(l["item_code"])] = l
+        voice_aliases = _voice_alias_map(conn)
     finally:
         conn.close()
 
@@ -8397,6 +8407,8 @@ async def daily_stocktake_page(
       var dstVoiceActive = false;
       var dstVoiceHandled = false;
       var dstVoiceFlags = {};
+      var dstVoiceQueue = [];
+      var dstVoiceStopReq = false;
 
       function dstVoiceSupported() {
         return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -8432,7 +8444,12 @@ async def daily_stocktake_page(
           return;
         }
         if (dstVoiceActive) {
+          dstVoiceStopReq = true;
+          dstVoiceQueue = [];
           try { dstVoiceRec.stop(); } catch (e) {}
+          dstVoiceActive = false;
+          dstVoiceBtnState();
+          dstVoiceStatus('음성 입력을 중지했습니다.', '#666');
           return;
         }
         dstVoiceStart();
@@ -8450,51 +8467,57 @@ async def daily_stocktake_page(
           return;
         }
         dstVoiceHandled = false;
+        dstVoiceStopReq = false;
         dstVoiceRec.lang = 'ko-KR';
-        dstVoiceRec.continuous = false;
+        dstVoiceRec.continuous = true;
         dstVoiceRec.interimResults = true;
         dstVoiceRec.maxAlternatives = 3;
         dstVoiceRec.onstart = function() {
           dstVoiceActive = true;
           dstVoiceBtnState();
-          dstVoiceStatus('듣는 중입니다. 예: 키링 양면 액자 5개', '#047857');
+          dstVoiceStatus('연속으로 듣는 중 — 품목을 이어서 말하세요. 예: 키링 액자 5개, 유골함 대형 2개', '#047857');
         };
         dstVoiceRec.onresult = function(event) {
           var interim = '';
-          var finals = [];
           for (var i = event.resultIndex; i < event.results.length; i++) {
             var res = event.results[i];
             if (!res || !res.length) continue;
             if (res.isFinal) {
+              // 발화 한 덩어리씩 큐에 넣는다 — 연속 모드에서 품목이 순서대로 처리됨
+              var alts = [];
               for (var j = 0; j < res.length; j++) {
-                if (res[j] && res[j].transcript) finals.push(res[j].transcript);
+                if (res[j] && res[j].transcript) alts.push(res[j].transcript);
+              }
+              if (alts.length) {
+                dstVoiceQueue.push({alts: alts});
+                dstVoiceProcessQueue();
               }
             } else if (res[0] && res[0].transcript) {
               interim += res[0].transcript;
             }
           }
           if (interim) dstVoiceStatus('인식 중: ' + interim, '#666');
-          if (finals.length && !dstVoiceHandled) {
-            dstVoiceHandled = true;
-            dstVoiceStatus('인식 결과를 확인하세요.', '#1D4ED8');
-            dstVoiceParseResults(finals);
-          }
         };
         dstVoiceRec.onerror = function(event) {
-          dstVoiceActive = false;
-          dstVoiceBtnState();
           if (event && (event.error === 'not-allowed' || event.error === 'service-not-allowed')) {
-            dstVoiceHandled = true;
+            dstVoiceStopReq = true;
+            dstVoiceActive = false;
+            dstVoiceBtnState();
             dstVoiceStatus('마이크 권한을 허용해주세요.', '#B45309');
-          } else if (event && event.error !== 'aborted') {
-            dstVoiceHandled = true;
+          } else if (event && event.error !== 'aborted' && event.error !== 'no-speech') {
             dstVoiceStatus('음성인식 오류: ' + (event.error || '알 수 없음'), '#B45309');
           }
         };
         dstVoiceRec.onend = function() {
           dstVoiceActive = false;
           dstVoiceBtnState();
-          if (!dstVoiceHandled) dstVoiceStatus('음성이 인식되지 않았습니다. 다시 말씀해주세요.', '#B45309');
+          // 사용자가 중지하지 않았으면 자동 재시작 — 무음/타임아웃으로 끊겨도 연속 청취 유지
+          if (!dstVoiceStopReq) {
+            setTimeout(function() {
+              if (dstVoiceStopReq) return;
+              try { dstVoiceRec.start(); } catch (e) { dstVoiceStart(); }
+            }, 120);
+          }
         };
         try {
           dstVoiceRec.start();
@@ -8543,12 +8566,8 @@ async def daily_stocktake_page(
         var raw = String(transcript || '').trim();
         raw = raw.replace(/([가-힣])(\\d)/g, '$1 $2').replace(/(\\d)([가-힣])/g, '$1 $2').replace(/\\s+/g, ' ').trim();
         var found = null;
-        var re = /(?:^|\\s)([0-9]{1,4}|[가-힣]{1,6})\\s*(개|건|매|병|박스)(?:요|야)?(?=\\s|$)/g;
-        var m;
-        while ((m = re.exec(raw)) !== null) {
-          var n = dstVoiceNum(m[1]);
-          if (n !== null) found = {qty: n, start: m.index, end: m.index + m[0].length};
-        }
+        var qlist = dstVoiceFindQtys(raw);
+        if (qlist.length) found = qlist[qlist.length - 1];
         if (!found) {
           var me = /(?:^|\\s)([0-9]{1,4}|[가-힣]{1,6})\\s*$/.exec(raw);
           if (me) {
@@ -8627,6 +8646,27 @@ async def daily_stocktake_page(
         var d = dstVoiceLev(a, b);
         return Math.max(0, 1 - d / Math.max(a.length, b.length));
       }
+      // 문자 바이그램 Dice 유사도 — 토큰 분리 없이 동작해 "기본유골함대형"처럼
+      // 전부 붙은 인식 결과에도 강하다 (공백 의존 토큰 방식의 약점 보완)
+      function dstVoiceBigramSim(a, b) {
+        if (!a || !b) return 0;
+        if (a === b) return 1;
+        if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+        var grams = {};
+        for (var i = 0; i < a.length - 1; i++) {
+          var g = a.substring(i, i + 2);
+          grams[g] = (grams[g] || 0) + 1;
+        }
+        var overlap = 0;
+        var used = {};
+        for (var j = 0; j < b.length - 1; j++) {
+          var g2 = b.substring(j, j + 2);
+          used[g2] = used[g2] || 0;
+          if ((grams[g2] || 0) > used[g2]) { overlap++; used[g2]++; }
+        }
+        return (2 * overlap) / ((a.length - 1) + (b.length - 1));
+      }
+
       function dstVoiceScore(query, name, code) {
         var qn = dstVoiceNorm(query);
         var nn = dstVoiceNorm(name);
@@ -8654,15 +8694,35 @@ async def daily_stocktake_page(
         var cov = cover / qts.length;
         return Math.round(avg * 70 + cov * 24);
       }
+      // 자동 유도 약어 — 브랜드 괄호·괄호 부연·밑줄을 제거한 짧은 형태들
+      function dstVoiceAutoAliases(name) {
+        var out = [];
+        var base = String(name || '').replace(/\\[[^\\]]*\\]/g, ' ').replace(/\\([^)]*\\)/g, ' ')
+          .replace(/_/g, ' ').replace(/\\s+/g, ' ').trim();
+        if (base && base !== String(name || '').trim()) out.push(base);
+        var toks = base.split(' ');
+        if (toks.length >= 2) out.push(toks.slice(-2).join(' '));
+        if (toks.length >= 3) out.push(toks.slice(-3).join(' '));
+        return out;
+      }
       function dstVoiceCandidateRows() {
         var out = [];
         document.querySelectorAll('tr.dst-row[data-code]').forEach(function(tr) {
           if (tr.classList.contains('dst-deleted')) return;
           var mi = tr.querySelector('.dst-input');
           if (!mi || mi.disabled) return;
+          var code = tr.getAttribute('data-code') || '';
+          var name = tr.getAttribute('data-name') || '';
+          var aliases = (DST_VOICE_ALIASES[code] || []).slice();
+          var autoAliases = [];
+          dstVoiceAutoAliases(name).forEach(function(a) {
+            if (aliases.indexOf(a) < 0 && autoAliases.indexOf(a) < 0) autoAliases.push(a);
+          });
           out.push({
-            code: tr.getAttribute('data-code') || '',
-            name: tr.getAttribute('data-name') || '',
+            code: code,
+            name: name,
+            aliases: aliases,
+            autoAliases: autoAliases,
             row: tr,
             hidden: tr.style.display === 'none'
           });
@@ -8671,9 +8731,42 @@ async def daily_stocktake_page(
       }
       function dstVoiceMatch(query) {
         var rows = dstVoiceCandidateRows();
+        var qn = dstVoiceNorm(query);
+        // 자동 약어 중복 카운트 — 2개 이상 상품에 공통인 자동 약어는 구분력이 없어 매칭에서 제외
+        // (예: "유골함 대형"이 기본유골함·스톤유골함 양쪽의 꼬리 토큰에서 자동 생성되는 문제)
+        var autoCount = {};
+        rows.forEach(function(r) {
+          (r.autoAliases || []).forEach(function(a) {
+            var an = dstVoiceNorm(a);
+            if (an) autoCount[an] = (autoCount[an] || 0) + 1;
+          });
+        });
+        rows.forEach(function(r) {
+          r.aliasesAll = (r.aliases || []).concat((r.autoAliases || []).filter(function(a) {
+            return (autoCount[dstVoiceNorm(a)] || 0) < 2;
+          }));
+        });
         var matches = [];
         rows.forEach(function(r) {
           var score = dstVoiceScore(query, r.name, r.code);
+          // 바이그램 유사도 — 붙은 발화에서 토큰 방식이 무너질 때 구조적 안전망
+          var bi = dstVoiceBigramSim(qn, dstVoiceNorm(r.name));
+          var biScore = Math.round(bi * 96);
+          if (biScore > score) score = biScore;
+          // 약어 매칭 — 마스터 등록 약어+자동 유도 약어. 정확히 일치하면 최상위
+          (r.aliasesAll || r.aliases || []).forEach(function(al) {
+            var an = dstVoiceNorm(al);
+            if (!an) return;
+            var as = 0;
+            if (qn === an) as = 99;
+            else if (an.length >= 2 && qn.indexOf(an) >= 0) as = Math.round(62 + 30 * (an.length / qn.length));
+            else if (qn.length >= 2 && an.indexOf(qn) >= 0) as = Math.round(60 + 28 * (qn.length / an.length));
+            else {
+              var abi = dstVoiceBigramSim(qn, an);
+              if (abi >= 0.6) as = Math.round(abi * 95);
+            }
+            if (as > score) score = as;
+          });
           if (score >= 35) {
             matches.push({code: r.code, name: r.name, row: r.row, hidden: r.hidden, score: score});
           }
@@ -8768,6 +8861,60 @@ async def daily_stocktake_page(
       function dstVoiceHide() {
         var ov = document.getElementById('dstVoiceOverlay');
         if (ov) ov.style.display = 'none';
+        setTimeout(dstVoiceProcessQueue, 80);
+      }
+      function dstVoiceProcessQueue() {
+        // 확인 모달이 열려 있으면 대기 — 확인/취소 후 이어서 처리
+        var ov = document.getElementById('dstVoiceOverlay');
+        if (!dstVoiceQueue.length) return;
+        if (ov && ov.style.display === 'flex') return;
+        var entry = dstVoiceQueue.shift();
+        // 한 발화에 여러 품목이 섞이면 수량 경계로 분할 ("유골함 세 개 스톤함 두 개")
+        var segs = dstVoiceSplitSegments(entry.alts[0]);
+        if (segs.length > 1) {
+          for (var i = segs.length - 1; i >= 1; i--) {
+            dstVoiceQueue.unshift({alts: [segs[i]]});
+          }
+          entry = {alts: [segs[0]]};
+        }
+        dstVoiceStatus('인식 결과를 확인하세요.' + (dstVoiceQueue.length ? ' (대기 ' + dstVoiceQueue.length + '건)' : ''), '#1D4ED8');
+        dstVoiceParseResults(entry.alts);
+      }
+      function dstVoiceSplitSegments(raw) {
+        var qs = dstVoiceFindQtys(raw);
+        if (qs.length < 2) return [raw];
+        var segs = [];
+        var prev = 0;
+        for (var i = 0; i < qs.length - 1; i++) {
+          segs.push(raw.substring(prev, qs[i].end));
+          prev = qs[i].end;
+        }
+        segs.push(raw.substring(prev));
+        var out = [];
+        for (i = 0; i < segs.length; i++) {
+          var s = segs[i].replace(/^[\\s,·]+/, '').replace(/^(그리고|그 다음|다음)\\s*/, '').trim();
+          if (s) out.push(s);
+        }
+        return out.length ? out : [raw];
+      }
+      function dstVoiceFindQtys(raw) {
+        // 단위 앞 최대 7자에서 가장 긴 접미사부터 수치 파싱 — 붙은 발화 대응
+        // ("유골함두개" → 두=2). 수치 확인되는 단위만 인정해 상품명 속 '개/병' 오인식 방지.
+        var re = /([0-9가-힣]{1,7})\\s*(개|건|매|병|박스|마리)(?:이에요|예요|요|야)?/g;
+        var m;
+        var out = [];
+        while ((m = re.exec(raw)) !== null) {
+          var cand = m[1], n = null, usedLen = 0;
+          for (var k = 0; k < cand.length; k++) {
+            var vv = dstVoiceNum(cand.substring(k));
+            if (vv !== null) { n = vv; usedLen = cand.length - k; break; }
+          }
+          if (n !== null) {
+            var st = m.index + (cand.length - usedLen);
+            out.push({qty: n, start: st, end: m.index + m[0].length});
+          }
+        }
+        return out;
       }
       function dstVoiceRetry() {
         dstVoiceHide();
@@ -8829,6 +8976,7 @@ async def daily_stocktake_page(
 
       // ── 동시 편집 presence (쓰기 가능 + 미마감일 때만) ──
       var DST_PRESENCE = '__DST_PRESENCE__';
+      var DST_VOICE_ALIASES = JSON.parse('__DST_VOICE_ALIASES__'.replace(/&quot;/g, '"') || '{}');
       var DST_SAVE_AT = '__DST_SAVE_AT__';
       var DST_BASE_VER = '__DST_BASE_VER__';
       var DST_BRANCH = '__DST_BRANCH__';
@@ -8918,7 +9066,7 @@ async def daily_stocktake_page(
         setInterval(function() { dstSendDraft(true); }, 30000);
       }
     </script>
-    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_DEVICE_USER__", str(user.get("device_user_name") or "").replace("\\", "\\\\").replace("'", "\'").replace("<", "")).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch))).replace("__DST_BASE_VER__", _dst_base_version(str(target_branch)))
+    """.replace("__DST_DATE__", sel_date_str).replace("__DST_PRESENCE__", "1" if (page_can_write and not is_closed) else "0").replace("__DST_SCOPE__", _html.escape(str(target_branch) + "|" + sel_date_str)).replace("__DST_LOGIN__", _html.escape(str(user.get("login_id") or ""))).replace("__DST_DEVICE_USER__", str(user.get("device_user_name") or "").replace("\\", "\\\\").replace("'", "\'").replace("<", "")).replace("__DST_VOICE_ALIASES__", json.dumps(voice_aliases, ensure_ascii=True).replace("'", "\'")).replace("__DST_SAVE_AT__", _html.escape(str(save["saved_at"] or "") if save else "")).replace("__DST_BRANCH__", _html.escape(str(target_branch))).replace("__DST_BASE_VER__", _dst_base_version(str(target_branch)))
 
 
     content = (
@@ -8939,6 +9087,9 @@ async def daily_stocktake_page(
         + '<button id="dstVoiceBtn" type="button" onclick="dstVoiceToggle()" style="padding:8px 14px;background:#ECFDF5;color:#047857;'
         'border:1px solid #A7F3D0;border-radius:8px;font-size:13px;cursor:pointer;">🎤 음성 입력</button>'
         + '<span id="dstVoiceStatus" style="font-size:12px;color:#666;align-self:center;"></span>'
+        + ('<a href="/master/voice-aliases" style="padding:8px 12px;background:#FFFBEB;color:#92400E;'
+           'border:1px solid #FDE68A;border-radius:8px;font-size:13px;text-decoration:none;" '
+           'title="음성 인식에 사용할 품목별 약어 등록">🎤 약어 관리</a>' if user["role"] == "master" else '')
         + "</div>"
         + filter_html
         + notices_html
@@ -9432,6 +9583,22 @@ def _dst_write_counts(conn, save_id, branch_code: str, date_str: str, parsed: di
     )
 
 
+def _voice_alias_map(conn) -> dict:
+    """{item_code: [alias, ...]} — 음성 인식 약어 사전."""
+    try:
+        rows = conn.execute("SELECT item_code, alias FROM product_voice_alias").fetchall()
+    except Exception:
+        return {}
+    out = {}
+    for r in rows:
+        code, alias = str(r["item_code"] or "").strip(), str(r["alias"] or "").strip()
+        if code and alias:
+            out.setdefault(code, [])
+            if alias not in out[code]:
+                out[code].append(alias)
+    return out
+
+
 def _dst_missing_items(conn, save_id, items: list) -> list:
     """전체 대상 품목(_daily_stocktake_items 기준) 중 counted_qty가 NULL인 품목 목록."""
     rows = conn.execute(
@@ -9840,6 +10007,91 @@ async def api_daily_stocktake_draft_post(request: Request, session_token: str = 
     conn.commit()
     conn.close()
     return {"ok": True}
+
+
+@app.get("/master/voice-aliases", response_class=HTMLResponse)
+async def voice_aliases_page(session_token: str = Cookie(default=None)):
+    """음성 인식 약어 관리 — 마스터 전용. 품목별 쉼표 구분 약어를 등록하면 실사 음성 매칭에 사용."""
+    import html as _html
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        return RedirectResponse(url="/login", status_code=303)
+    conn = get_conn()
+    try:
+        items = conn.execute(
+            "SELECT DISTINCT item_code, item_name FROM inventory WHERE item_code IS NOT NULL AND item_code<>'' ORDER BY item_name"
+        ).fetchall()
+        amap = _voice_alias_map(conn)
+    finally:
+        conn.close()
+    rows_html = ""
+    for it in items:
+        code = str(it["item_code"] or "")
+        nm = str(it["item_name"] or "")
+        aliases = ", ".join(amap.get(code, []))
+        rows_html += (
+            "<tr>"
+            f'<td style="font-size:13px;">{_html.escape(nm)}</td>'
+            f'<td style="font-size:12px;color:#888;">{_html.escape(code)}</td>'
+            f'<td><input type="text" name="alias::{_html.escape(code)}" value="{_html.escape(aliases)}" '
+            'placeholder="예: 기본함, 유골함 대형 (쉼표 구분)" style="width:100%;padding:6px;border:1px solid #ccc;border-radius:6px;font-size:13px;"></td>'
+            "</tr>"
+        )
+    content = (
+        '<div class="card">'
+        '<h2 style="margin-bottom:8px;">🎤 음성 인식 약어 관리</h2>'
+        '<p style="color:#666;font-size:13px;margin-bottom:14px;">'
+        '실사 음성 입력에서 품목을 찾을 때 사용하는 약어입니다. 품목명이 길거나 발음이 어려운 경우 '
+        '짧은 약어를 등록하면 음성 인식률이 크게 좋아집니다. 여러 개는 쉼표로 구분하세요. '
+        '브랜드 괄호와 괄호 부연을 뺀 짧은 형태는 자동으로 인식되므로 중복 등록하지 않아도 됩니다.</p>'
+        '<form method="post" action="/master/voice-aliases">'
+        '<button class="btn" type="submit" style="margin-bottom:12px;">저장</button>'
+        '<div class="table-scroll-wrap"><table><thead><tr><th>품목명</th><th>품번</th><th>약어 (쉼표 구분)</th></tr></thead>'
+        f"<tbody>{rows_html}</tbody></table></div>"
+        '<button class="btn" type="submit" style="margin-top:12px;">저장</button>'
+        "</form></div>"
+    )
+    return HTMLResponse(render_page(content, user, "master"))
+
+
+@app.post("/master/voice-aliases")
+async def voice_aliases_save(request: Request, session_token: str = Cookie(default=None)):
+    import re as _re
+    from datetime import datetime as _dt
+    user = get_session(session_token)
+    if not user or user["role"] != "master":
+        raise HTTPException(status_code=403, detail="마스터만 가능합니다.")
+    form = await request.form()
+    now_str = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_conn()
+    n = 0
+    try:
+        conn.execute("DELETE FROM product_voice_alias")
+        seen = set()
+        for key in form.keys():
+            if not key.startswith("alias::"):
+                continue
+            code = key[7:].strip()
+            if not code:
+                continue
+            raw = str(form.get(key) or "")
+            for part in raw.split(","):
+                alias = _re.sub(r"\s+", " ", part).strip()[:40]
+                if not alias or len(alias) < 1:
+                    continue
+                pair = (code, alias)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                conn.execute(
+                    "INSERT INTO product_voice_alias (item_code, alias, created_at) VALUES (?, ?, ?)",
+                    (code, alias, now_str)
+                )
+                n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return RedirectResponse(url="/master/voice-aliases?saved=" + str(n), status_code=303)
 
 
 @app.post("/daily-stocktake/delete")
