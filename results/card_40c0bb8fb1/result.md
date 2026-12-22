@@ -152,18 +152,59 @@ c6a801577de8c6e9c311ec93a3cb4f61fb0152ea	refs/heads/lane-results/inventory/card_
 
 현재 기준으로도 원인 분류는 변하지 않는다. **주원인은 README 초기 커밋으로 생성된 mirror의 이력이 운영 저장소와 분리된 미러 초기화/설정 오류**다. `hans-0714@` 자격증명과 `devin/` 브랜치 쓰기는 성공하므로 인증 실패나 신규 브랜치 정책이 주원인이 아니다. mirror를 실제 운영 이력으로 맞추려면 원격 `main`을 덮어쓰거나 mirror를 재생성하는 파괴적 정정이 필요하므로 사용자 승인 없이는 실행할 수 없다.
 
+## 8. 2026-12-23 turn_failed 재시도 추가 재검증
+
+재확인 시점: 2026-12-22T20:46:35+00:00. 이번 재시도는 운영 데이터와 `main`을 변경하지 않고, 이미 존재하는 진단용 `devin/diag`에 대한 no-op push와 lane-results 로컬 검증만 다시 실행했다.
+
+### 8-1. 이번 재시도의 현재 ref 증거
+
+`git ls-remote https://github.com/petdocpo/inventory-sync.git` 종료코드 `0`:
+
+```text
+c11369d68b765bb7c2c7fb0e8d23e7f165242452	HEAD
+49706fed4422c0e72e69f834daaaeac97eceb793	refs/heads/devin/diag
+3f44eacc9f47b8c4179671b65ec5c5a268ecf158	refs/heads/devin/inventory-inspection
+ebf2cb201a797c49e2a17d4116408a4ba6db03cd	refs/heads/lane-results/inventory/card_40c0bb8fb1
+c11369d68b765bb7c2c7fb0e8d23e7f165242452	refs/heads/main
+```
+
+`git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git` 종료코드 `0`:
+
+```text
+38de3d08e0c6536fe026690105bbbe609dc9268c	HEAD
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/devin/diag
+fcd071f192007c9708291f50d7748d74549a2cb3	refs/heads/devin/diag-card40-auth-probe
+ebf2cb201a797c49e2a17d4116408a4ba6db03cd	refs/heads/lane-results/inventory/card_40c0bb8fb1
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/main
+```
+
+### 8-2. 이번 재시도의 push/verify 종료코드
+
+| 명령 | 종료코드 | 결과 |
+|---|---:|---|
+| `git push https://hans-0714@github.com/petdocpo/inventory-sync.git origin/devin/diag:refs/heads/devin/diag` | 0 | `Everything up-to-date` — 공개 운영 저장소의 진단 브랜치 쓰기 endpoint 인증 성공, 원격 변경 없음 |
+| hans mirror clone 후 `git push origin HEAD:refs/heads/devin/diag` | 0 | `Everything up-to-date` — private mirror 쓰기 endpoint 인증 성공, 원격 변경 없음 |
+| hans mirror `git ls-tree -r --name-only HEAD` 파일 수 확인 | 0 | `1` (`README.md`) — main은 여전히 README-only |
+| `python lane_results.py validate ... card_40c0bb8fb1` | 0 | `status=completed`, `errors=[]`, `secret_findings=[]` |
+| `git log @{u}..HEAD --oneline` | 0 | 출력 비어 있음 — 재작업 시작 전 미push 0 |
+
+### 8-3. 최종 판정 유지
+
+추가 재검증에서도 결론은 동일하다. **주원인은 private mirror가 운영 저장소의 mirror clone이 아니라 README 초기 커밋을 가진 독립 저장소로 생성된 미러 초기화/설정 오류**다. 올바른 `hans-0714@` 자격증명과 `devin/` 브랜치 쓰기는 성공하므로 자격증명 부재나 브랜치 정책이 주원인이 아니다. 운영 이력으로 맞추는 정정은 원격 `main` 덮어쓰기 또는 mirror 재생성이 필요하므로 사용자 승인 없이 실행할 수 없다.
+
 ## 기계 판독 요약
 - schema_version: `pilot-lane-result/1`
-- base_sha: `c6a801577de8c6e9c311ec93a3cb4f61fb0152ea`
-- head_sha: `013256bd6ed65bbe08d9898d13dc628b50ce0e4e`
+- base_sha: `ebf2cb201a797c49e2a17d4116408a4ba6db03cd`
+- head_sha: `24237c29688c5828e361ab0d8a8b5ba9e1b3f144`
 - instruction_sha256: `384ea0e7747238716232eda484b6ae56b7a9d766b96c8d7bf3606b3c35801add`
 
 ## 실행 명령
+- `git ls-remote https://github.com/petdocpo/inventory-sync.git` — exit `0`
 - `git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git` — exit `0`
-- `git clone https://hans-0714@github.com/hans-0714/inventory-sync.git` — exit `0`
-- `git push origin main:refs/heads/devin/diag` — exit `0`
-- `python verify petdocpo lacks hans initial commit and petdocpo main has 215 files` — exit `0`
-- `git diff --cached --check` — exit `0`
+- `git push https://hans-0714@github.com/petdocpo/inventory-sync.git origin/devin/diag:refs/heads/devin/diag` — exit `0`
+- `git push origin HEAD:refs/heads/devin/diag (hans mirror clone)` — exit `0`
+- `python C:/AI_Automation/projects/pilot/src/lane_results.py validate . inventory card_40c0bb8fb1 --instruction-sha256 384ea0e7747238716232eda484b6ae56b7a9d766b96c8d7bf3606b3c35801add` — exit `0`
+- `git diff --check` — exit `0`
 
 ## 미결 항목
 - 없음
