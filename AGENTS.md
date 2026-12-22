@@ -143,3 +143,11 @@
 - **유령 스캔 2차 — GET 무해화 + 2단계 반영(2026-12-18 추가, 커뮤니티 딥서치 적용)**: `/scan` GET은 더 이상 재고를 바꾸지 않고 scan_pending_confirm 토큰(reason=apply/dup/night)만 발급해 `/scan/dup`으로 보낸다. reason=apply면 확인 화면이 JS 자동 POST(사람 개입 없이 즉시 진행, UX 동일), dup/night는 수동 탭 필요. 실제 반영은 `POST /scan/confirm` 한 곳에서만: 1회용 토큰 원자 소진(DELETE...RETURNING) + pg advisory lock 지점+품번+구분 직렬화 + 반영 직전 중복/심야 재검사. auto 실행이 중복이면 미반영(CONFIRM_DUP_SKIP), 심야면 수동 확인으로 전환(manual=night). prefetch/prerender/preview 헤더(Sec-Purpose/Purpose/X-Purpose/X-moz) 요청은 503 거부 — MDN 명세상 non-2xx는 추측 로딩을 폐기시킴. 미리보기/이탈로 남는 고아 토큰은 cleanup-old-data가 1일 후 삭제. GET /scan/confirm 레거시는 배포 전 열려 있던 확인 화면 호환으로 유지. 근거 자료: Chrome/MDN speculation rules(부수효과는 activation으로), 창고 스캐너 idempotency(device_op_id), NFC 태그 인증의 one-POST-per-tap 패턴.
 - **scan rate limit은 구현 보류**: 매장 고정 IP를 직원들이 공유해 정상 최대 61건/일/IP(경기일산점) 관측 — IP 기준 제한은 정상 스캔 차단 위험. 물리적 QR 접근 필요 + 이번 중복/심야 방어로 오남용 대부분 차단됨. QR HMAC 서명 강제(QR_REQUIRE_SIGNATURE=1, 인쇄 QR 교체 후)가 더 효과적인 방어.
 - 현재 작업트리에는 이전 세션의 미커밋 변경(UI v2 현대화/접근성, 양주점 IP 추가, OCR 워커 pythonw 변경 등)과 main 기준 미push 커밋 3개가 있다. 배포 규칙상 push/vercel 실행은 사용자 결정.
+
+## 발주수량 산정 로직 근본 수정 (2026-12-22, 커밋 428ee26 — 로컬 커밋, push 보류)
+
+- **실효 안전재고 우선순위**: 수동 우선(manual_safety_override) 체크 품목·소모품은 수동값, 그 외 비소모품은 **자동 계산값 우선**(`max(auto, min_safety_qty)`). 수동값은 자동값 상한(×3) 참고용일 뿐 하한이 아니다. 과거에는 `max(수동,자동,최소)`라서 수동값이 전 품목의 영구 하한이었고, override 체크 품목은 0개였다.
+- **발주수량 = 부족분**(실효 안전재고 − 현재고)을 MOQ 배수로 올림. 과거에는 실효 안전재고 전량을 발주해 재고 이중 누적. 음수 재고는 부족분에 자동 포함(홀 메움) — 데이터 이상으로 인한 대량 음수(예: 김포 보라실 -4833)는 대량 발주로 이어지므로 검수 시 확인 필요.
+- **비소모품 최소 하한 3개 고정**(`NON_CONSUMABLE_MIN_STOCK`). 과거에는 하한=MOQ라 MOQ 105 스톤함이 재고 100인데 105개 발주됐다. MOQ는 발주 단위(올림)로만 사용.
+- 운영 미러 검증(2026-12-22): 후보 88→49건. 검증 스크립트는 `_t_tmp/verify_new_order_logic.py`(합성 시나리오), `_t_tmp/dump_live.py`+`run_mirror.py`(운영 미러 — DISTINCT ON을 window function으로 변환하는 프록시 사용).
+- 판매내역 수동 입력은 기존 기능 사용: 마스터 → 발주 주기 트래킹 → 판매내역 엑셀 업로드. 고객명 비워도 됨(평문 미저장), 스키마 변경 불필요, 날짜 단위 교체 저장이라 자동 수신 복구 시 자동 정리됨.
