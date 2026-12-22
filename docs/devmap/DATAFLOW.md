@@ -97,7 +97,7 @@
 - 리드타임 상수: 정기 R=14/L_max=3, 월간 R=28|35/L_max=11. 버퍼 b=5%. 주기 기준일 CYCLE_ANCHOR=2026-11-10(화요일).
 - 발주 방식 해석 우선순위(`effective_order_cycle`): ① order_excluded/'none' → 미발주 ② 지점 월발주 예외 → monthly(상품 설정보다 우선) ③ order_cycle 명시 ④ 레거시: lead_time_days>=35 → monthly, 아니면 weekly.
 - 거래처 규칙(`match_vendor_rule`): 거래처명 정규화 후 정확 비교, **지점 지정 규칙이 전지점 규칙보다 우선**.
-- 수요 D는 판매내역(sales_records)에서 산출. 안전재고 커버일수 `AUTO_SAFETY_CYCLE_COVER["weekly"]=14`(7일 축소 시뮬레이션 결과는 AGENTS.md 보류 작업 참조).
+- 수요 D는 판매내역(sales_records)에서 산출. 안전재고 커버일수는 `AUTO_SAFETY_BASE_COVER` — 2026-12-22부터 **주간 14일/월간 35일 고정**(리드타임 무관, gap 보정은 긴급발주 전용). 실효 안전재고는 자동 우선: 수동우선 체크·소모품만 max(수동,min), 그 외 max(자동,min) + 비소모품 하한 3. 발주수량은 부족분(실효−현재고)을 MOQ 올림. 음수재고 과다(max(실효×3,30) 초과)는 데이터 이상으로 후보 제외. 상세는 AGENTS.md "발주수량 산정 로직 근본 수정" 인계 참조.
 
 ### 본사 보너스 필터(hq_bonus) 개요
 - `_calc_hq_total(add_h, add_q, sub_d, scan_out)`: 미스캔 출고 `unscanned_out=max(0, sub_d-scan_out)`, 증가분 필터 `positive_adjust_filter=max(0, add_q+unscanned_out)`, `filtered_increase=max(0, add_h-positive_adjust_filter)`, 반환 `filtered_increase+add_q`. hq_bonus_log에 일별 기준선(last_hq_total)을 두고 system_settings의 hq_filter_baseline_done/hq_rollover_baseline_date로 초기화/일 롤오버를 관리.
