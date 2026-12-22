@@ -24169,6 +24169,8 @@ async def purchase_tracking_page(session_token: str = Cookie(default=None)):
         컬럼: 판매일시 / 지점 / 고객명 / 상품명 / 품번 / 수량 (.xlsx, 헤더는 위쪽 5줄 안). 파일에 들어 있는 날짜는 기존 데이터를 모두 지우고 다시 넣습니다.
         오늘 기준 100일보다 오래된 행은 건너뜁니다. 한 파일은 4MB 이하(약 한 달분)로 올리고, 파일을 나눌 때는 날짜 단위로 나눠 주세요.
         같은 날짜가 두 파일에 걸치면 먼저 올린 부분이 지워집니다.
+        고객명 칼럼은 <b>비워 두어도 됩니다</b> — 입력해도 평문은 저장되지 않고 해시만 보관되며, 연락처는 애초에 저장하지 않습니다.
+        자동 수신이 꺼진 기간은 이 업로드로 판매내역을 채우면 자동 안전재고·발주 계산에 그대로 반영됩니다.
       </p>
       <div style="display:flex;gap:8px;align-items:center;">
         <input type="file" id="salesFile" accept=".xlsx" style="width:auto;flex:1;">
@@ -24304,6 +24306,7 @@ AUTO_SAFETY_DAY_CAP_MULT = 3.0    # 일 판매량 캡 = 판매일 중앙값 × 3
 AUTO_SAFETY_BASE_COVER = {"weekly": 7, "monthly": 30}    # 기본 커버 일수 (월 발주 빼고 전부 7)
 AUTO_SAFETY_MAX_COVER = {"weekly": 10, "monthly": 35}    # 총 커버 상한 — 주간 7+3, 월간 30+5
 AUTO_SAFETY_ARRIVAL_LAG = {"weekly": 3, "monthly": 5}    # 발주~입고 공백 — 주간 화→금 최대 3일, 월간 화→+5일
+NON_CONSUMABLE_MIN_STOCK = 3    # 비소모품 최소 하한 — 자동/최소값이 이보다 낮으면 이 수량까지 유지(소진 시 재주문). MOQ는 하한이 아니라 발주 단위일 뿐 사용하지 않는다
 
 # 발주 대상 장례용품 카테고리 — 이 카테고리 품목은 소모품 체크 없이도 발주 대상
 # ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
@@ -24539,7 +24542,10 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
     판정 순서 (하나라도 걸리면 제외):
       1. product_master.order_excluded = TRUE (전체 미발주로 숨긴 상품)
       2. 현재고(raw_inventory) >= 실효 안전재고 (재고 충분)
-         실효 안전재고 = max(수동 safety_stock.qty, 자동 계산값, 품번별 min_safety_qty)
+         실효 안전재고:
+           - 수동 우선(manual_safety_override) 체크 품목·소모품 = max(수동 safety_stock.qty, 품번별 min_safety_qty)
+           - 그 외 비소모품 = max(자동 계산값, 품번별 min_safety_qty) — 자동 우선, 수동값은 하한으로 쓰이지 않음
+           - 비소모품 최소 하한 NON_CONSUMABLE_MIN_STOCK(3): 위 결과가 3 미만이면 3 (수동 우선 제외)
          자동값 = 일평균판매(28일60%+56일40%, 일판매량 중앙값×3 캡) × 커버기간 — 소모품은 자동 계산 제외(수동값만)
          커버기간 = 기본(주간7/월간30, 리드타임 무관) + 재고변수(공백 중 현재고가 못 버티는 일수) — 상한 주간10/월간35
          (판매일수 14일 미만 자동값 미사용, 14~27일 단계 반영, 자동값 상한=수동값×3)
@@ -24549,7 +24555,7 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
     남은 대상 분류:
       5. 리드타임 >= 35 또는 purchase_order_monthly_exception에 등록됨 -> 월간
          그 외 -> 주간
-      6. 최종수량 = ceil(실효 안전재고 / moq) * moq  (moq 없으면 1로 취급)
+      6. 최종수량 = ceil((실효 안전재고 - 현재고) / moq) * moq — 부족분만 발주 (moq 없으면 1로 취급)
 
     반환:
       {
@@ -24732,11 +24738,11 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             mode=order_cycle_mode,
         )
 
-        # ── 실효 안전재고 = max(수동값, 자동값, 품번별 최소값) ──
+        # ── 실효 안전재고 — 수동 우선 품목·소모품은 수동값, 그 외는 자동값 우선 ──
         # 자동값 = 일평균판매(최근28일 60% + 56일 40%, 일판매량 중앙값×3 캡) × 커버기간 — 소모품은 자동 계산 제외(수동값만)
         # 커버기간 = 기본(주간 7/월간 30, 리드타임 무관) + 재고 변수(공백 중 현재고가 못 버티는 일수, 상한 주간 10/월간 35)
         # 판매일수 <14 → 자동값 미사용 / 14~27일 → 판매일수/28 비율로 단계 반영 / ≥28일 → 100%
-        # 자동값 상한 = 수동값×3 (프로모션 급등 과대발주 방지)
+        # 자동값 상한 = 수동값×3 (프로모션 급등 과대발주 방지) — 수동값은 이 상한 참고용일 뿐 하한으로 쓰이지 않는다
         auto_qty = 0
         auto_before_cap = 0
         cover_days = 0
@@ -24770,14 +24776,19 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
         item_min = min_safe_map.get(item_code) or 0
         manual_override = bool(pm["manual_safety_override"]) if pm and "manual_safety_override" in pm.keys() else False
         if manual_override and safety_qty > 0:
+            # 수동 안전재고 우선 체크 품목 — 수동값만 사용
+            eff_safety = max(safety_qty, item_min)
+        elif _is_consumable_item:
+            # 소모품은 자동 계산 없음 — 수동값만 사용
             eff_safety = max(safety_qty, item_min)
         else:
-            eff_safety = max(safety_qty, auto_qty, item_min)
-        # 판매량 부족으로 안전재고가 0에 수렴하는 비소모품은 최소 1 LOT까지 유지
-        # (하한 = MOQ, MOQ=1이면 3개 — 소진 시 재주문이 걸리도록)
+            # 자동 우선 — 수동값은 자동값 상한(×3) 참고용일 뿐 실효 안전재고를 끌어올리지 않는다
+            eff_safety = max(auto_qty, item_min)
+        # 판매량 부족으로 안전재고가 0에 수렴하는 비소모품은 최소 NON_CONSUMABLE_MIN_STOCK(3)개 유지
+        # (소진 시 재주문이 걸리도록 — MOQ는 재고 하한이 아니라 발주 단위일 뿐이므로 하한에 쓰지 않는다)
         floor_qty = 0
         if (not _is_consumable_item) and not (manual_override and safety_qty > 0):
-            floor_qty = moq if moq > 1 else 3
+            floor_qty = NON_CONSUMABLE_MIN_STOCK
             if eff_safety < floor_qty:
                 eff_safety = floor_qty
         auto_detail.append({
@@ -24837,8 +24848,12 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
         if cycle == "none":
             continue
 
-        # 6. MOQ 적용 최종 수량 (실효 안전재고 기준, 실제 재고개수)
-        final_qty = math.ceil(eff_safety / moq) * moq
+        # 6. MOQ 적용 최종 수량 — 부족분(실효 안전재고 − 현재고)을 MOQ 배수로 올림
+        #    (과거에는 실효 안전재고 전량을 발주해 입고 후 재고가 안전재고+현재고로 이중 누적됐다)
+        need_qty = int(eff_safety) - int(current_qty or 0)
+        if need_qty <= 0:
+            continue
+        final_qty = math.ceil(need_qty / moq) * moq
         if final_qty <= 0:
             continue
         purchase_unit_qty = _purchase_unit_qty(pm or {})
@@ -24853,6 +24868,7 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             "manual_qty": safety_qty,
             "auto_qty": auto_qty,
             "moq": moq,
+            "need_qty": need_qty,
             "final_qty": final_qty,
             "purchase_unit_qty": purchase_unit_qty,
             "order_unit_qty": order_unit_qty,
@@ -24907,23 +24923,25 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             item_min = int(d.get("min_safety_qty") or 0)
             floor = int(d.get("floor_qty") or 0)
             eff = int(d.get("eff_qty") or 0)
-            base = max(manual, auto, item_min)
+            cur = int(d.get("current_qty") or 0)
             if d.get("manual_override") and manual > 0:
                 qty_reasons.append("수동 안전재고 우선")
-            elif floor > base and eff == floor:
-                qty_reasons.append("최소 LOT/MOQ 하한")
-            elif item_min > max(manual, auto) and eff == item_min:
+            elif d.get("is_consumable"):
+                qty_reasons.append("소모품 수동 안전재고")
+            elif floor > 0 and eff == floor and max(auto, item_min) < floor:
+                qty_reasons.append(f"최소 하한 {floor}개")
+            elif item_min >= max(auto, floor) and item_min > 0 and eff == item_min:
                 qty_reasons.append("상품별 최소 안전재고")
-            elif auto > manual and eff == auto:
+            elif auto > 0 and eff == auto:
                 qty_reasons.append("자동 계산값 반영")
-            elif manual > auto and eff == manual:
-                qty_reasons.append("수동 안전재고 기준")
             else:
-                qty_reasons.append("수동/자동 값 동일")
+                qty_reasons.append("자동/최소값 혼합")
             if d.get("cap_hit"):
                 qty_reasons.append("자동값 수동×3 상한")
-            if int(d.get("order_qty") or 0) != eff:
-                qty_reasons.append("MOQ 배수 올림")
+            need = eff - cur
+            order_qty = int(d.get("order_qty") or 0)
+            if order_qty > need:
+                qty_reasons.append(f"부족분 {need}개→MOQ 올림")
         d["quantity_reason"] = "+".join(qty_reasons)
 
     excluded_review = sorted(
@@ -26575,25 +26593,27 @@ async def purchase_order_settings_guide(
         <li><b>미입고 발주(접수/승인)</b> 존재 → 제외 + 별도 보고</li>
         <li><b>거래처/품목별 지점 제한</b> → 허용 지점 외에는 제외 (예: 루미 보증서는 양주·화성2호점만)</li>
         <li>통과 시 <b>주/월 분류</b>: 상품별 발주 방식(order_cycle)·월예외 등록·리드타임 ≥35일 → 월발주, 나머지 주발주</li>
-        <li>최종 내부수량 = 실효 안전재고를 <b>MOQ 배수</b>로 올림. 발주서 수량은 유비플러스 입력단위가 묶음인 품목만 입력단위로 환산 (예: 보라실 내부 300개 → 발주서 3)</li>
+        <li>최종 내부수량 = 부족분(실효 안전재고 − 현재고)을 <b>MOQ 배수</b>로 올림. 발주서 수량은 유비플러스 입력단위가 묶음인 품목만 입력단위로 환산 (예: 보라실 내부 300개 → 발주서 3)</li>
       </ol>
     </div>
 
     <div class="card" style="background:#F0FDF4;border:1px solid #86EFAC;">
       <p style="font-size:13px;color:#166534;margin:0 0 6px 0;"><b>📐 안전재고(발주 판정) 계산식</b></p>
       <div style="font-size:13px;color:#14532D;line-height:1.8;">
-        <b>실효 안전재고 = max(수동 입력값, 자동 계산값, 상품별 최소 안전재고)</b><br>
-        · 자동 계산값 = 일평균 판매량 × 커버 기간 — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
+        <b>실효 안전재고 — 수동 우선 체크 품목·소모품은 수동 입력값, 그 외 비소모품은 자동 계산값 우선</b><br>
+        · 수동 우선 체크 품목·소모품 = max(수동 입력값, 상품별 최소 안전재고) — 소모품은 자동 계산 없음<br>
+        · 그 외 비소모품 = max(자동 계산값, 상품별 최소 안전재고) — 수동 입력값은 하한으로 반영되지 않음 (자동값 상한 ×3의 참고용)<br>
+        · 자동 계산값 = 일평균 판매량 × 커버 기간<br>
         &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
         (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
         &nbsp;&nbsp;- 커버 기간 = 기본(주간 7일/월간 30일 — 상품 리드타임 무관 일괄) + 재고 변수<br>
         &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착(다음 주 금요일)까지 버틸 재고가 목표<br>
         &nbsp;&nbsp;- 커버 상한: 주간 10일(7+3), 월간 35일(30+5)<br>
-        &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
+        &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용, 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
         &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지)<br>
-        &nbsp;&nbsp;- 최소 하한: 비소모품은 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개) — 판매 없어도 소진 시 재주문<br>
+        &nbsp;&nbsp;- 비소모품 최소 하한 3개: 위 결과가 3개 미만이면 3개 (수동 우선 품목 제외) — 판매 없어도 소진 시 재주문. MOQ는 하한이 아니라 발주 단위로만 사용<br>
         · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
-        · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br>
+        · 발주수량 = 부족분(실효 안전재고 − 현재고)을 MOQ 배수로 올림<br>
         <b>예시</b> (일평균 10개/일, 주간 발주):<br>
         · 현재고 0개 → 공백 3일을 전혀 못 버팀 → 커버 7+3=10일 → 자동 안전재고 = 10 × 10 = 100개<br>
         · 현재고 30개(3일치) → 공백을 버티므로 변수 0 → 커버 7일 → 자동 안전재고 = 10 × 7 = 70개<br>
@@ -41488,23 +41508,25 @@ async def safety_stock_page(
     <div class="card" style="background:#EFF6FF;border:1px solid #93C5FD;">
       <p style="font-size:13px;color:#1E40AF;margin-bottom:6px;">
         지점×상품별 안전재고를 관리합니다. 발주서 자동생성 시 <b>"현재고 &lt; 실효 안전재고"</b>인 상품이 발주 대상이 되고,
-        발주수량은 실효 안전재고를 MOQ 배수로 올린 값입니다.
+        발주수량은 부족분(실효 안전재고 − 현재고)을 MOQ 배수로 올린 값입니다.
       </p>
       <details style="font-size:12px;color:#1E3A8A;">
         <summary style="cursor:pointer;font-weight:bold;">📐 안전재고·발주 계산식 보기</summary>
         <div style="margin-top:8px;line-height:1.7;">
-          <b>실효 안전재고 = max(수동 입력값, 자동 계산값, 상품별 최소 안전재고)</b><br>
-          · 자동 계산값 = 일평균 판매량 × 커버 기간 — <b>소모품은 자동 계산 제외, 수동값만 사용</b><br>
+          <b>실효 안전재고 — 수동 우선 체크 품목·소모품은 수동 입력값, 그 외 비소모품은 자동 계산값 우선</b><br>
+          · 수동 우선 체크 품목·소모품 = max(수동 입력값, 상품별 최소 안전재고) — 소모품은 자동 계산 없음<br>
+          · 그 외 비소모품 = max(자동 계산값, 상품별 최소 안전재고) — 수동 입력값은 하한으로 반영되지 않음 (자동값 상한 ×3의 참고용)<br>
+          · 자동 계산값 = 일평균 판매량 × 커버 기간<br>
           &nbsp;&nbsp;- 일평균 판매량 = 최근 28일 일평균×60% + 최근 56일 일평균×40%
           (하루 판매량이 평소 중앙값의 3배를 넘으면 3배로 제한 — 프로모션 급등 완화)<br>
           &nbsp;&nbsp;- 커버 기간 = 기본(주간 7일/월간 30일 — 상품 리드타임 무관 일괄) + 재고 변수<br>
           &nbsp;&nbsp;- 재고 변수 = 발주~입고 공백(주간 최대 3일/월간 최대 5일) 중 현재고가 버티지 못하는 일수 — 다음 발주 도착까지 버틸 재고가 목표, 커버 상한 주간 10일/월간 35일<br>
           &nbsp;&nbsp;&nbsp;&nbsp;예: 일평균 10개·주간 — 현재고 0개 → 커버 10일 → 100개 / 현재고 30개(3일 버팀) → 커버 7일 → 70개<br>
-          &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용(수동값만 사용), 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
+          &nbsp;&nbsp;- 판매 이력 14일 미만 → 자동값 미사용, 14~27일 → 판매일수/28만큼 단계 반영, 28일 이상 → 100%<br>
           &nbsp;&nbsp;- 자동값 상한 = 수동값×3 (급등 과대발주 방지), 하한 = 상품별 최소 안전재고<br>
-          &nbsp;&nbsp;- 비소모품 최소 하한: 실효 안전재고가 MOQ 미만이면 MOQ로 상향 (MOQ=1이면 3개)<br>
+          &nbsp;&nbsp;- 비소모품 최소 하한 3개: 위 결과가 3개 미만이면 3개 (수동 우선 품목 제외) — MOQ는 하한이 아니라 발주 단위로만 사용<br>
           · 발주 판정: 현재고 &lt; 실효 안전재고 → 발주 대상<br>
-          · 발주수량 = 실효 안전재고 ÷ MOQ 올림<br><br>
+          · 발주수량 = 부족분(실효 안전재고 − 현재고)을 MOQ 배수로 올림<br><br>
           <b>긴급발주 계산식 (안전재고와 별개, 실시간 소진 기준)</b><br>
           · 현재고 &lt; 최근 56일 일평균 판매량 × 이번 주 목요일까지 남은 일수 → 긴급발주 대상<br>
           · 발주 제안 수량 = 일평균 × (10일 + 소진~도착 공백 일수) ÷ MOQ 올림
