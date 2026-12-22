@@ -24166,10 +24166,10 @@ async def purchase_tracking_page(session_token: str = Cookie(default=None)):
     <div class="card">
       <h3 style="margin-bottom:8px;">🧾 판매내역(유비플러스) 엑셀 업로드</h3>
       <p style="color:#666;font-size:12px;margin-bottom:12px;">
-        컬럼: 판매일시 / 지점 / 고객명 / 상품명 / 품번 / 수량 (.xlsx, 헤더는 위쪽 5줄 안). 파일에 들어 있는 날짜는 기존 데이터를 모두 지우고 다시 넣습니다.
+        컬럼: 판매일시 / 지점 / 상품명 / 품번 / 수량 (.xlsx, 헤더는 위쪽 5줄 안, 고객명 칼럼은 있어도 없어도 됨 — 상품판매내역 형식도 가능). 파일에 들어 있는 날짜는 기존 데이터를 모두 지우고 다시 넣습니다.
         오늘 기준 100일보다 오래된 행은 건너뜁니다. 한 파일은 4MB 이하(약 한 달분)로 올리고, 파일을 나눌 때는 날짜 단위로 나눠 주세요.
         같은 날짜가 두 파일에 걸치면 먼저 올린 부분이 지워집니다.
-        고객명 칼럼은 <b>비워 두어도 됩니다</b> — 입력해도 평문은 저장되지 않고 해시만 보관되며, 연락처는 애초에 저장하지 않습니다.
+        고객명은 입력해도 평문은 저장되지 않고 해시만 보관되며, 연락처는 애초에 저장하지 않습니다.
         자동 수신이 꺼진 기간은 이 업로드로 판매내역을 채우면 자동 안전재고·발주 계산에 그대로 반영됩니다.
       </p>
       <div style="display:flex;gap:8px;align-items:center;">
@@ -30009,7 +30009,7 @@ def _parse_sales_csv(raw: bytes):
         text = raw.decode("cp949")
     reader = csv.DictReader(io.StringIO(text))
     header = [(h or "").strip() for h in (reader.fieldnames or [])]
-    required = ["판매일시", "지점", "고객명", "상품명", "품번", "수량"]
+    required = ["판매일시", "지점", "상품명", "품번", "수량"]  # 고객명은 선택 — 상품판매내역 형식처럼 없어도 됨
     missing = [h for h in required if h not in header]
     if missing:
         raise ValueError(f"CSV 헤더 불일치: 누락 {missing}, 실제 {header}")
@@ -30528,7 +30528,8 @@ def _parse_sales_xlsx(contents: bytes):
     import openpyxl
     from openpyxl.utils.datetime import from_excel
 
-    required = ["판매일시", "지점", "고객명", "상품명", "품번", "수량"]
+    required = ["판매일시", "지점", "상품명", "품번", "수량"]  # 고객명은 선택 — 상품판매내역 형식처럼 없어도 됨
+    optional = ["고객명"]
     date_formats = (
         "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d",
         "%Y/%m/%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d",
@@ -30556,6 +30557,9 @@ def _parse_sales_xlsx(contents: bytes):
                 names = [_text(v) for v in values]
                 if all(h in names for h in required):
                     col_idx = {h: names.index(h) for h in required}
+                    for h in optional:
+                        if h in names:
+                            col_idx[h] = names.index(h)
                     header_row = row_no
                 continue
 
@@ -30600,7 +30604,7 @@ def _parse_sales_xlsx(contents: bytes):
                 dt.strftime("%Y-%m-%d"),
                 dt.strftime("%Y-%m-%d %H:%M"),
                 branch_name,
-                _text(_get(values, col_idx["고객명"])),
+                _text(_get(values, col_idx["고객명"])) if "고객명" in col_idx else "",
                 item_name,
                 _text(_get(values, col_idx["품번"])),
                 quantity,
@@ -30609,7 +30613,7 @@ def _parse_sales_xlsx(contents: bytes):
         wb.close()
 
     if not col_idx:
-        raise ValueError("헤더(판매일시/지점/고객명/상품명/품번/수량)를 위쪽 5줄 안에서 찾지 못했습니다.")
+        raise ValueError("헤더(판매일시/지점/상품명/품번/수량)를 위쪽 5줄 안에서 찾지 못했습니다. (고객명은 없어도 됩니다)")
     return rows, skipped, header_row
 
 
