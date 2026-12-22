@@ -119,18 +119,50 @@ fcd071f192007c9708291f50d7748d74549a2cb3	refs/heads/devin/diag-card40-auth-probe
 - private mirror의 README blob은 다운로드하지 않았다. 다만 모든 ref가 운영 이력과 무관한 동일 커밋을 가리키므로 “운영 이력 미러링 실패” 판정에는 영향이 없다.
 - 운영 DB, Vercel, 재고 데이터, `.env`, 토큰 값에는 접근하지 않았다.
 
+## 7. 2026-12-23 재검증 추가 (turn_failed 재시도)
+
+재확인 시점: 2026-12-22T19:08:39+00:00. 이 재검증은 운영 데이터와 `main`을 변경하지 않고, 이미 생성된 진단용 `devin/diag`로의 no-op push만 실행했다.
+
+### 7-1. 현재 원격 ref 증거
+
+`git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git` 종료코드 `0`:
+
+```text
+38de3d08e0c6536fe026690105bbbe609dc9268c	HEAD
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/devin/diag
+fcd071f192007c9708291f50d7748d74549a2cb3	refs/heads/devin/diag-card40-auth-probe
+c6a801577de8c6e9c311ec93a3cb4f61fb0152ea	refs/heads/lane-results/inventory/card_40c0bb8fb1
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/main
+```
+
+`lane-results/inventory/card_40c0bb8fb1`가 보이는 것은 결과 전달 브랜치가 이 mirror에도 push됐기 때문이며, `main` 미러링이 정상화됐다는 뜻이 아니다. `main`과 `HEAD`는 여전히 운영 이력과 무관한 README 초기 커밋이다.
+
+### 7-2. 현재 인증/push 재확인
+
+| 실험 | 종료코드 | 결과 |
+|---|---:|---|
+| private mirror clone | 0 | clone 성공 |
+| `git rev-parse main` | 0 | `38de3d08e0c6536fe026690105bbbe609dc9268c` |
+| `git ls-tree -r --name-only main` 파일 수 | 0 | `1` (`README.md`) |
+| `git push origin main:refs/heads/devin/diag` | 0 | `Everything up-to-date` — 이미 같은 ref라 원격 변경 없이 쓰기 endpoint 인증 성공 |
+| petdocpo 객체 `38de3d08...` 존재 확인 | 128 | 운영 저장소에 없음 — 뿌리 이력 분리 확정 |
+| petdocpo `c11369d...` 파일 수 | 0 | `215` |
+
+### 7-3. 최종 판정 유지
+
+현재 기준으로도 원인 분류는 변하지 않는다. **주원인은 README 초기 커밋으로 생성된 mirror의 이력이 운영 저장소와 분리된 미러 초기화/설정 오류**다. `hans-0714@` 자격증명과 `devin/` 브랜치 쓰기는 성공하므로 인증 실패나 신규 브랜치 정책이 주원인이 아니다. mirror를 실제 운영 이력으로 맞추려면 원격 `main`을 덮어쓰거나 mirror를 재생성하는 파괴적 정정이 필요하므로 사용자 승인 없이는 실행할 수 없다.
+
 ## 기계 판독 요약
 - schema_version: `pilot-lane-result/1`
-- base_sha: `c11369d68b765bb7c2c7fb0e8d23e7f165242452`
-- head_sha: `79531f5aaa9a719c5f867a99603bd8b32ad785a0`
+- base_sha: `c6a801577de8c6e9c311ec93a3cb4f61fb0152ea`
+- head_sha: `013256bd6ed65bbe08d9898d13dc628b50ce0e4e`
 - instruction_sha256: `384ea0e7747238716232eda484b6ae56b7a9d766b96c8d7bf3606b3c35801add`
 
 ## 실행 명령
-- `git ls-remote https://github.com/petdocpo/inventory-sync.git` — exit `0`
 - `git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git` — exit `0`
-- `git push https://hans-0714@github.com/petdocpo/inventory-sync.git devin/diag` — exit `0`
-- `git push https://hans-0714@github.com/hans-0714/inventory-sync.git devin/diag-card40-auth-probe` — exit `0`
-- `python report evidence marker and secret-pattern verification` — exit `0`
+- `git clone https://hans-0714@github.com/hans-0714/inventory-sync.git` — exit `0`
+- `git push origin main:refs/heads/devin/diag` — exit `0`
+- `python verify petdocpo lacks hans initial commit and petdocpo main has 215 files` — exit `0`
 - `git diff --cached --check` — exit `0`
 
 ## 미결 항목
