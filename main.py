@@ -24308,6 +24308,20 @@ AUTO_SAFETY_MAX_COVER = {"weekly": 10, "monthly": 35}    # 총 커버 상한 —
 AUTO_SAFETY_ARRIVAL_LAG = {"weekly": 3, "monthly": 5}    # 발주~입고 공백 — 주간 화→금 최대 3일, 월간 화→+5일
 NON_CONSUMABLE_MIN_STOCK = 3    # 비소모품 최소 하한 — 자동/최소값이 이보다 낮으면 이 수량까지 유지(소진 시 재주문). MOQ는 하한이 아니라 발주 단위일 뿐 사용하지 않는다
 
+# 음수 재고 과다 제외 — 음수 재고는 물리적으로 불가하므로 항상 데이터 오류지만, 입고 누락 등
+# 소규모 잡음은 부족분에 반영해 보정하는 게 맞다. 다만 유비플러스 상류 집계가 깨진 경우처럼
+# 음수 절대값이 크면 부족분이 수천 개로 부풀어 오발주가 되므로 후보에서 제외하고 실사 확인 대상으로 둔다.
+NEG_STOCK_EXCLUDE_FACTOR = 3   # 음수 절대값이 실효 안전재고의 이 배수를 넘으면 데이터 이상으로 간주
+NEG_STOCK_EXCLUDE_MIN = 30     # 단, 이 절대값 이하의 음수는 잡음으로 보고 제외하지 않는다
+
+
+def _neg_stock_data_broken(current_qty, eff_safety) -> bool:
+    cur = int(current_qty or 0)
+    if cur >= 0:
+        return False
+    limit = max(int(eff_safety or 0) * NEG_STOCK_EXCLUDE_FACTOR, NEG_STOCK_EXCLUDE_MIN)
+    return -cur > limit
+
 # 발주 대상 장례용품 카테고리 — 이 카테고리 품목은 소모품 체크 없이도 발주 대상
 # ('기타'·미분류는 소모품 체크된 것만 발주, 시범판매는 2026-12-01부터 발주 포함)
 FUNERAL_ORDER_CATEGORIES = {"유골함", "수의보", "수의", "스톤함", "관", "기억머문담", "요람", "시범판매"}
@@ -24812,6 +24826,12 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
         if current_qty >= eff_safety:
             continue
 
+        # 2-b. 음수 재고 과다 = 상류 재고 데이터 이상(유비플러스 자동차감 오동작 등).
+        #      부족분이 수천 개로 부풀어 오발주되는 걸 막기 위해 후보에서 제외 — 실사 확인 후
+        #      재고를 바로잡으면 자동으로 다시 후보에 오른다. 소규모 음수는 입고 누락 잡음으로 보고 통과.
+        if _neg_stock_data_broken(current_qty, eff_safety):
+            continue
+
         # 3. 발주 대상 = 장례용품 카테고리 또는 소모품 체크 품목
         #    (소모품 체크 = 발주 포함, 미체크 소모품·기타/미분류/시범판매 비소모품은 발주 제외)
         _cat = (pm["category"] or "") if pm else ""
@@ -24901,6 +24921,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             d["order_status"] = "전체 미발주"
         elif int(d.get("current_qty") or 0) >= int(d.get("eff_qty") or 0):
             d["order_status"] = "재고 충분"
+        elif _neg_stock_data_broken(d.get("current_qty"), d.get("eff_qty")):
+            d["order_status"] = "재고 데이터 이상(음수) — 실사 확인 필요"
         elif not d.get("is_orderable", True):
             d["order_status"] = "발주 대상 카테고리 아님"
         elif key in pending_map:
@@ -24942,6 +24964,8 @@ async def _compute_purchase_order_candidates(run_dormant_sweep: bool = True, as_
             order_qty = int(d.get("order_qty") or 0)
             if order_qty > need:
                 qty_reasons.append(f"부족분 {need}개→MOQ 올림")
+            if cur < 0:
+                qty_reasons.append(f"음수재고 {cur}개 반영")
         d["quantity_reason"] = "+".join(qty_reasons)
 
     excluded_review = sorted(
@@ -26589,6 +26613,7 @@ async def purchase_order_settings_guide(
       <ol style="font-size:13px;color:#1E3A8A;margin:0;padding-left:20px;line-height:1.8;">
         <li><b>전체 미발주</b>(order_excluded=예) → 항상 제외</li>
         <li><b>현재고 ≥ 실효 안전재고</b> → 제외 (재고 충분) — 실효 안전재고는 아래 계산식 참고</li>
+        <li><b>음수 재고 과다</b>(음수 절대값이 실효 안전재고×3과 30 중 큰 값 초과) → 제외 + "재고 데이터 이상(음수) — 실사 확인 필요" 표시. 상류 재고 집계가 깨졌을 때 부족분이 수천 개로 부풀어 오발주되는 것을 막는 안전장치. 실사 후 재고를 바로잡으면 자동 복귀. 소규모 음수는 입고 누락 잡음으로 보고 부족분에 그대로 반영</li>
         <li><b>소모품 체크</b> → 소모품·기타 품목은 체크 시에만 발주 대상. 장례용품(유골함·수의·스톤함·관·요람·기억머문담·시범판매)은 체크 없이도 발주 대상 (모든 지점 공통)</li>
         <li><b>미입고 발주(접수/승인)</b> 존재 → 제외 + 별도 보고</li>
         <li><b>거래처/품목별 지점 제한</b> → 허용 지점 외에는 제외 (예: 루미 보증서는 양주·화성2호점만)</li>
