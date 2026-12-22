@@ -10391,6 +10391,9 @@ async def master_daily_stocktake_page(
                 + "&date=" + _html.escape(str(s["count_date"]))
             )
             sid = int(s["id"])
+            # 상세/삭제/엑셀 — 앵커와 button을 섞어 쓰므로 font-family/display/line-height를 통일한다
+            # (button은 UA 기본값상 font-family를 상속하지 않아 앵커보다 크게 보이는 문제 방지)
+            _act_common = 'padding:4px 10px;border-radius:6px;font-size:12px;display:inline-block;line-height:1.5;vertical-align:middle;'
             rows_html += (
                 "<tr>"
                 f'<td style="text-align:center;"><input type="checkbox" class="dst-sel" value="{sid}"></td>'
@@ -10402,15 +10405,15 @@ async def master_daily_stocktake_page(
                 f"<td style='text-align:center;'>{s['item_count'] or 0}</td>"
                 f"<td style='text-align:center;'>{mism_badge}</td>"
                 f"<td style='text-align:center;'>{status_badge}</td>"
-                f'<td><a href="{detail_url}" style="background:#1E2761;color:white;padding:4px 10px;'
-                'border-radius:6px;font-size:12px;text-decoration:none;">상세</a> '
+                f'<td><a href="{detail_url}" style="background:#1E2761;color:white;text-decoration:none;'
+                f'{_act_common}">상세</a> '
                 f'<button type="button" onclick="dstDeleteSave({sid}, '
                 f'\'{_html.escape(bname)}\', \'{_html.escape(str(s["count_date"]))}\')" '
-                'style="background:#DC2626;color:white;border:none;padding:4px 10px;'
-                'border-radius:6px;font-size:12px;cursor:pointer;margin-left:4px;">삭제</button> '
+                'style="background:#DC2626;color:white;border:none;cursor:pointer;margin-left:4px;'
+                f'font-family:inherit;{_act_common}">삭제</button> '
                 f'<a href="/master/daily-stocktake/export?save_ids={sid}" '
-                'style="background:#166534;color:white;padding:4px 10px;border-radius:6px;'
-                'font-size:12px;text-decoration:none;margin-left:4px;display:inline-block;">엑셀</a></td>'
+                'style="background:#166534;color:white;text-decoration:none;margin-left:4px;'
+                f'{_act_common}">엑셀</a></td>'
                 "</tr>"
             )
 
