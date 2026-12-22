@@ -115,3 +115,36 @@ fcd071f192007c9708291f50d7748d74549a2cb3	refs/heads/devin/diag-card40-auth-probe
 - 현재 세션의 지정 작업경로 `C:\Users\PETDOC\inventory-sync`는 실행 머신에 존재하지 않았다. 따라서 회사 PC 로컬 `.git/config`의 실제 `mirror` remote 문자열은 직접 확인하지 못했다. 본 진단은 GitHub 서버 측 ref와 비대화형 push 실험으로 분류했다.
 - private mirror의 README blob은 다운로드하지 않았다. 다만 모든 ref가 운영 이력과 무관한 동일 커밋을 가리키므로 “운영 이력 미러링 실패” 판정에는 영향이 없다.
 - 운영 DB, Vercel, 재고 데이터, `.env`, 토큰 값에는 접근하지 않았다.
+
+## 7. 2026-12-23 재검증 추가 (turn_failed 재시도)
+
+재확인 시점: 2026-12-22T19:08:39+00:00. 이 재검증은 운영 데이터와 `main`을 변경하지 않고, 이미 생성된 진단용 `devin/diag`로의 no-op push만 실행했다.
+
+### 7-1. 현재 원격 ref 증거
+
+`git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git` 종료코드 `0`:
+
+```text
+38de3d08e0c6536fe026690105bbbe609dc9268c	HEAD
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/devin/diag
+fcd071f192007c9708291f50d7748d74549a2cb3	refs/heads/devin/diag-card40-auth-probe
+c6a801577de8c6e9c311ec93a3cb4f61fb0152ea	refs/heads/lane-results/inventory/card_40c0bb8fb1
+38de3d08e0c6536fe026690105bbbe609dc9268c	refs/heads/main
+```
+
+`lane-results/inventory/card_40c0bb8fb1`가 보이는 것은 결과 전달 브랜치가 이 mirror에도 push됐기 때문이며, `main` 미러링이 정상화됐다는 뜻이 아니다. `main`과 `HEAD`는 여전히 운영 이력과 무관한 README 초기 커밋이다.
+
+### 7-2. 현재 인증/push 재확인
+
+| 실험 | 종료코드 | 결과 |
+|---|---:|---|
+| private mirror clone | 0 | clone 성공 |
+| `git rev-parse main` | 0 | `38de3d08e0c6536fe026690105bbbe609dc9268c` |
+| `git ls-tree -r --name-only main` 파일 수 | 0 | `1` (`README.md`) |
+| `git push origin main:refs/heads/devin/diag` | 0 | `Everything up-to-date` — 이미 같은 ref라 원격 변경 없이 쓰기 endpoint 인증 성공 |
+| petdocpo 객체 `38de3d08...` 존재 확인 | 128 | 운영 저장소에 없음 — 뿌리 이력 분리 확정 |
+| petdocpo `c11369d...` 파일 수 | 0 | `215` |
+
+### 7-3. 최종 판정 유지
+
+현재 기준으로도 원인 분류는 변하지 않는다. **주원인은 README 초기 커밋으로 생성된 mirror의 이력이 운영 저장소와 분리된 미러 초기화/설정 오류**다. `hans-0714@` 자격증명과 `devin/` 브랜치 쓰기는 성공하므로 인증 실패나 신규 브랜치 정책이 주원인이 아니다. mirror를 실제 운영 이력으로 맞추려면 원격 `main`을 덮어쓰거나 mirror를 재생성하는 파괴적 정정이 필요하므로 사용자 승인 없이는 실행할 수 없다.
