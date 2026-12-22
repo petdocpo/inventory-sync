@@ -1,0 +1,47 @@
+{
+  "base_sha": "c11369d68b765bb7c2c7fb0e8d23e7f165242452",
+  "changed_files": [
+    "CHECKPOINT.md",
+    "_devin_reports/git-auth-diagnosis.md"
+  ],
+  "claims": [
+    "petdocpo/inventory-sync는 README-only가 아니며 main과 devin/inventory-inspection 모두 215개 파일을 가진다. README-only 상태는 hans-0714/inventory-sync private mirror에서 확인됐다.",
+    "올바른 hans-0714@ URL에서는 인증과 신규 devin/ 브랜치 push가 성공했다. plain URL 또는 petdocpo@ URL은 비대화형 인증 실패를 재현했다.",
+    "주원인은 mirror가 README 초기 커밋을 가진 별개 이력으로 생성돼 main 일반 push가 non-fast-forward로 거절되는 미러 설정/초기화 문제로 분류했다.",
+    "브랜치 보호 정책은 신규 브랜치 실제 push 성공과 public API protected=false로 반증했다."
+  ],
+  "commands": [
+    {
+      "cmd": "git ls-remote https://github.com/petdocpo/inventory-sync.git",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git ls-remote https://hans-0714@github.com/hans-0714/inventory-sync.git",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git push https://hans-0714@github.com/petdocpo/inventory-sync.git devin/diag",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git push https://hans-0714@github.com/hans-0714/inventory-sync.git devin/diag-card40-auth-probe",
+      "exit_code": 0
+    },
+    {
+      "cmd": "python report evidence marker and secret-pattern verification",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git diff --cached --check",
+      "exit_code": 0
+    }
+  ],
+  "created_at": "2026-12-22T15:27:21.547965+00:00",
+  "head_sha": "79531f5aaa9a719c5f867a99603bd8b32ad785a0",
+  "instruction_sha256": "384ea0e7747238716232eda484b6ae56b7a9d766b96c8d7bf3606b3c35801add",
+  "lane_id": "pilot-acp-card40",
+  "project_id": "inventory",
+  "schema_version": "pilot-lane-result/1",
+  "task_id": "card_40c0bb8fb1",
+  "unresolved_items": []
+}
