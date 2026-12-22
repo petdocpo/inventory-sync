@@ -11681,6 +11681,15 @@ async def dashboard(
             ") x",
             (user["branch_code"], user["branch_code"])
         ).fetchone()
+    # 마지막 "확인" 시각 — 수신 내용이 바뀌었는지 15분마다 검사한 최신 시각.
+    # last_synced_at/uploaded_at은 내용이 바뀐 시각이라 무변경 기간에는 멈춰 보여
+    # 파이프라인이 죽은 것처럼 오인된다 (2026-12-23 실제 문의 사례).
+    try:
+        receipt_last = conn.execute(
+            "SELECT MAX(created_at) AS t FROM external_ingest_receipts WHERE job='sync-raw-inventory'"
+        ).fetchone()
+    except Exception:
+        receipt_last = None
     conn.close()
     rows = [r for r in rows if not _is_inventory_excluded_branch(branch_code=r["branch_code"])]
 
@@ -11699,6 +11708,7 @@ async def dashboard(
 
     scan_last_display = format_kst(scan_last["t"] if scan_last else None)
     raw_last_display = format_kst(raw_last["t"] if raw_last else None)
+    receipt_last_display = format_kst(receipt_last["t"] if receipt_last else None)
 
     raw_mock = fetch_raw_inventory()
     raw_map = {f"{r['branch_code']}|{r['item_code']}": r["quantity"] for r in raw_mock}
@@ -11916,7 +11926,8 @@ async def dashboard(
       </div>
       <div class="card" style="flex:1;text-align:center;padding:16px;">
         <div style="color:#888;font-size:12px;">RAW 마지막 확인</div>
-        <div style="font-size:13px;font-weight:bold;color:#1E2761;">{raw_last_display}</div>
+        <div style="font-size:13px;font-weight:bold;color:#1E2761;">{receipt_last_display}</div>
+        <div style="font-size:11px;color:#888;margin-top:2px;">마지막 재고 변경 {raw_last_display}</div>
       </div>
     </div>
     <div class="card">
