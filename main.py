@@ -5604,29 +5604,19 @@ async def login_submit(request: Request, login_id: str = Form(...), password: st
           <a href="/login">다시 시도</a>
         </body></html>""", status_code=401)
     device_info = request.headers.get("user-agent", "")[:255]
-    privileged = account.get("role") == "master" or account.get("branch_type") == "hq"
+    # 전 계정 기기 등록 강제 (2026-12-23 사용자 지시) — 등록 기기 없으면 비밀번호만으로는 못 들어오고
+    # 최초 1회 등록코드 인증(/device-verify)으로 기기를 등록해야 한다. 고객 QR /scan은 무로그인 유지.
     dev = pre_device if pre_device and pre_device.get("login_id") == account.get("login_id") else None
-    if privileged:
-        if not dev:
-            pending = create_pending_login(account["login_id"], account["role"], account.get("branch_code") or "",
-                                           account.get("branch_type") or "", client_ip, device_info)
-            return RedirectResponse(url="/device-verify?pending=" + pending, status_code=303)
-        touch_device(int(dev["id"]), client_ip)
-        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
-                               client_ip, account.get("branch_type"), int(dev["id"]), "password+device",
-                               _normalized_device_user_name(dev.get("device_user_name")),
-                               str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
-                               str(dev.get("device_kind") or ""))
-    elif dev:
-        touch_device(int(dev["id"]), client_ip)
-        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
-                               client_ip, account.get("branch_type"), int(dev["id"]), "password+device",
-                               _normalized_device_user_name(dev.get("device_user_name")),
-                               str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
-                               str(dev.get("device_kind") or ""))
-    else:
-        token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
-                               client_ip, account.get("branch_type"), None, "password")
+    if not dev:
+        pending = create_pending_login(account["login_id"], account["role"], account.get("branch_code") or "",
+                                       account.get("branch_type") or "", client_ip, device_info)
+        return RedirectResponse(url="/device-verify?pending=" + pending, status_code=303)
+    touch_device(int(dev["id"]), client_ip)
+    token = create_session(account["login_id"], account["role"], account["branch_code"], device_info,
+                           client_ip, account.get("branch_type"), int(dev["id"]), "password+device",
+                           _normalized_device_user_name(dev.get("device_user_name")),
+                           str(dev.get("device_branch_code") or ""), str(dev.get("device_branch_name") or ""),
+                           str(dev.get("device_kind") or ""))
     resp = RedirectResponse(url="/", status_code=303)
     resp.set_cookie(key="session_token", value=token, max_age=7 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return resp
@@ -22529,7 +22519,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
              '<b>현재 적용 상태</b><br>'
              '✅ DB 비밀번호 교체 · Supabase RLS 활성화 · QR HMAC 서명 검증 · 마감 화면 고객명 마스킹 · 지점 IP 로그인 제한<br>'
              '✅ 고객명 평문 원문 삭제 완료 · 해시만 보관<br>'
-             '✅ 마스터/본사 계정은 비밀번호 + 신뢰 기기 2단계 인증 · ✅ 고객 QR 스캔은 로그인 없이 계속 동작'
+             '✅ 전 계정 비밀번호 + 신뢰 기기 2단계 인증(최초 1회 등록코드) · ✅ 고객 QR 스캔은 로그인 없이 계속 동작'
              '</div>')
 
     key_state = '<span style="color:#166534;font-weight:bold;">설정됨</span>' if pii_key_configured() else '<span style="color:#B91C1C;font-weight:bold;">미설정</span>'
@@ -22566,7 +22556,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
         label = lid + ' (' + str(a.get("role") or '') + (', 본사' if a.get("branch_type") == 'hq' else '') + ')'
         h.append('<option value="' + esc(lid) + '">' + esc(label) + '</option>')
     h.append('</select></div><button class="btn" type="submit">1회용 코드 발급</button></form>'
-             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 마스터/본사 계정만 최초 등록 시 2단계 인증이 강제됩니다.</div></div>')
+             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 모든 계정은 등록 기기가 없으면 로그인 시 2단계 인증이 강제됩니다(2026-12-23부터 전 계정 적용).</div></div>')
 
     h.append('<div class="card"><h3 style="margin-top:0;">3. 등록 기기 관리</h3>')
     h.append('<div style="font-size:13px;margin-bottom:10px;">전체 등록기기 <b>' + str(total_devices) + '대</b> · 사용중 <b style="color:#166534;">' + str(total_active_devices) + '대</b></div>')

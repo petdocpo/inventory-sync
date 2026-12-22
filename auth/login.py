@@ -296,6 +296,9 @@ def authenticate(login_id: str, password: str, client_ip: str = "", allow_ip_byp
         "SELECT * FROM accounts WHERE login_id=?",
         (login_id,)
     ).fetchone()
+    if row is not None and not hasattr(row, "get"):
+        # sqlite3.Row는 .get이 없다 — postgres RealDictRow와 동일하게 쓰기 위해 dict로 변환
+        row = {k: row[k] for k in row.keys()}
     if not row or not _verify_password(row["password"], password):
         try:
             fc = (sec["fail_count"] if sec else 0) + 1

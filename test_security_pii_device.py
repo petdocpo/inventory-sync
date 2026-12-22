@@ -238,6 +238,67 @@ class DeviceAuthTest(unittest.TestCase):
             gc.collect()
             os.unlink(db_path)
 
+    def test_branch_login_requires_device_registration(self):
+        """전 계정 기기등록 강제(2026-12-23) — 지점 계정도 등록기기 없이는 비밀번호만으로 세션을 받지 못한다."""
+        import db
+        from fastapi.testclient import TestClient
+        from auth.device import init_device_auth_db, create_registration_code, DEVICE_COOKIE_NAME
+
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        old_pg = db.USE_POSTGRES
+        old_url = db.DATABASE_URL
+        try:
+            db.USE_POSTGRES = False
+            db.DATABASE_URL = None
+            with mock.patch.dict(os.environ, {"QR_DB_PATH": db_path}, clear=False):
+                from auth.login import init_auth_db
+                init_auth_db()
+                init_device_auth_db()
+                conn = sqlite3.connect(db_path)
+                conn.execute("CREATE TABLE IF NOT EXISTS login_history (id INTEGER PRIMARY KEY AUTOINCREMENT, login_id TEXT, role TEXT, branch_code TEXT, device_info TEXT, client_ip TEXT, logged_in_at TEXT, device_id INTEGER, auth_method TEXT, device_user_name TEXT, device_branch_code TEXT, device_branch_name TEXT, device_kind TEXT)")
+                conn.execute("INSERT OR REPLACE INTO accounts (login_id, password, role, branch_code, branch_name, branch_type) VALUES ('김해점', 'pw', 'branch', 'GH', '김해점', 'branch')")
+                conn.commit()
+                conn.close()
+
+                client = TestClient(main.app, base_url="https://testserver")
+
+                # IP 제한은 별도 테스트(test_autologin_hardening)가 담당 — 여기서는 기기 강제만 본다
+                import auth.login as auth_login
+                ip_patch = mock.patch.object(auth_login, "branch_ip_blocked", return_value=False)
+                ip_patch.start()
+                self.addCleanup(ip_patch.stop)
+
+                # 기기 미등록 — 비밀번호가 맞아도 device-verify로만 간다 (세션 쿠키 없음)
+                resp = client.post("/login", data={"login_id": "김해점", "password": "pw"}, follow_redirects=False)
+                self.assertEqual(resp.status_code, 303)
+                self.assertTrue((resp.headers.get("location") or "").startswith("/device-verify"))
+                self.assertFalse(resp.cookies.get("session_token"))
+
+                # 등록 기기 쿠키가 있으면 정상 로그인 — 세션 발급
+                from auth.device import create_pending_login
+                pending = create_pending_login("김해점", "branch", "GH", "branch", "127.0.0.1", "test-agent")
+                code = create_registration_code("김해점", "tester")
+                enr = client.post("/device-verify", data={
+                    "pending": pending, "code": code,
+                    "device_kind": "shared", "device_user_name": "", "shared_pc_no": "1",
+                }, follow_redirects=False)
+                self.assertEqual(enr.status_code, 303)
+                device_cookie = enr.cookies.get(DEVICE_COOKIE_NAME)
+                self.assertTrue(device_cookie)
+                client.cookies.set(DEVICE_COOKIE_NAME, device_cookie)
+                resp2 = client.post("/login", data={"login_id": "김해점", "password": "pw"}, follow_redirects=False)
+                self.assertEqual(resp2.status_code, 303)
+                self.assertEqual(resp2.headers.get("location"), "/")
+                self.assertTrue(resp2.cookies.get("session_token"))
+                client.close()
+        finally:
+            db.USE_POSTGRES = old_pg
+            db.DATABASE_URL = old_url
+            import gc
+            gc.collect()
+            os.unlink(db_path)
+
 
 def _authz_session_patch():
     users = {
