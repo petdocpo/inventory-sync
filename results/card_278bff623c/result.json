@@ -1,0 +1,68 @@
+{
+  "base_sha": "978dfb3c18b2cd3b1c7f9e42702014244d589a8f",
+  "changed_files": [
+    "CHECKPOINT.md",
+    "_devin_reports/mirror-fix-20261223.md"
+  ],
+  "claims": [
+    "hans-0714/inventory-sync mirror의 main과 HEAD는 운영 origin/main과 같은 978dfb3c18b2cd3b1c7f9e42702014244d589a8f로 정정됐다.",
+    "force-with-lease는 expected old value 38de3d08를 고정해 mirror 저장소에만 실행했고 운영 origin에는 force push를 실행하지 않았다.",
+    "mirror/main은 더 이상 README-only가 아니며 215개 파일 tree이고 origin/main과 divergence 0 0이다.",
+    "비강제 dry-run 및 no-op push가 종료코드 0이므로 이후 정상적인 fast-forward push 경로가 열려 있다.",
+    "운영 DB·재고 데이터·Vercel 배포·비밀값은 변경하거나 출력하지 않았다."
+  ],
+  "commands": [
+    {
+      "cmd": "git ls-remote mirror (pre-force: main/HEAD 38de3d08 README-only)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git push --force-with-lease=refs/heads/main:38de3d08e0c6536fe026690105bbbe609dc9268c mirror origin/main:refs/heads/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git ls-remote mirror (post-force)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git ls-remote origin HEAD refs/heads/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git merge-base --is-ancestor mirror/main origin/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git merge-base --is-ancestor origin/main mirror/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git rev-list --left-right --count mirror/main...origin/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git ls-tree -r --name-only mirror/main (215 files)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git push --dry-run mirror origin/main:refs/heads/main",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git push mirror origin/main:refs/heads/main (no-op non-force verification)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "created_at": "2026-12-23T22:01:53.773036+00:00",
+  "head_sha": "e6eb9b8c08faa550b3ae9e311572b75157117437",
+  "instruction_sha256": "585b301fcc422c91532363cad14b6203b845ce3eb16dc8b89a2eaf3e4dfd55e9",
+  "lane_id": "resident:inventory",
+  "project_id": "inventory",
+  "schema_version": "pilot-lane-result/1",
+  "task_id": "card_278bff623c",
+  "unresolved_items": []
+}
