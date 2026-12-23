@@ -221,10 +221,10 @@
 
 ## device_auth_pending (4개 함수)
 
-- consume_pending_login (auth/device.py:320)
-- create_pending_login (auth/device.py:292)
-- get_pending_login (auth/device.py:308)
-- increment_pending_attempt (auth/device.py:327)
+- consume_pending_login (auth/device.py:323)
+- create_pending_login (auth/device.py:295)
+- get_pending_login (auth/device.py:311)
+- increment_pending_attempt (auth/device.py:330)
 
 ## device_registration_codes (2개 함수)
 
@@ -1008,7 +1008,7 @@
 - master_view_as (main.py:22662)
 - master_view_as_exit (main.py:22687)
 - my_security_enroll (main.py:5753)
-- revoke_device (auth/device.py:279)
+- revoke_device (auth/device.py:282)
 
 ## set (34개 함수)
 
@@ -1356,15 +1356,15 @@
 
 - _my_security_page (main.py:5696)
 - _retire_same_named_active_devices (main.py:5467)
-- active_device_count (auth/device.py:239)
-- create_trusted_device (auth/device.py:186)
-- device_counts_by_login (auth/device.py:249)
-- get_device_by_token (auth/device.py:210)
+- active_device_count (auth/device.py:242)
+- create_trusted_device (auth/device.py:189)
+- device_counts_by_login (auth/device.py:252)
+- get_device_by_token (auth/device.py:213)
 - get_session (auth/login.py:362)
-- list_devices (auth/device.py:270)
+- list_devices (auth/device.py:273)
 - my_security_revoke (main.py:5782)
-- revoke_device (auth/device.py:279)
-- touch_device (auth/device.py:227)
+- revoke_device (auth/device.py:282)
+- touch_device (auth/device.py:230)
 
 ## urllib (23개 함수)
 

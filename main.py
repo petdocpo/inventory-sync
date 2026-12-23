@@ -5647,7 +5647,7 @@ def _device_verify_html(message: str = "", pending: str = "", error: bool = Fals
 <input name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" placeholder="000000" required>
 {profile_fields}
 <button class="btn" type="submit">이 기기 등록하고 로그인</button></form>
-<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 지점·기기구분·사용자명이 함께 남습니다. 지점 PC는 1번/2번 중 선택하고, 개인 기기만 사용자명을 입력합니다. 코드는 1회용이며 24시간 동안만 유효하지만, 이 인증 화면은 로그인 후 15분만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
+<p style="font-size:12px;color:#888;line-height:1.5;">등록 후에는 이 브라우저에서 자동 접속되며, 접속기록에 지점·기기구분·사용자명이 함께 남습니다. 지점 PC는 1번/2번 중 선택하고, 개인 기기만 사용자명을 입력합니다. 코드는 48시간 동안 유효하며 같은 계정의 여러 기기 등록에 재사용할 수 있습니다. 이 인증 화면은 로그인 후 15분만 유효합니다. 고객 QR 스캔은 로그인 없이 계속 사용할 수 있습니다.</p>
 </div></body></html>"""
 
 
@@ -5709,7 +5709,7 @@ def _my_security_page(user: dict, session_token: str, message: str = "", error: 
     h.append('<div class="card" style="font-size:13px;line-height:1.6;">'
              '신뢰 기기로 등록하면 다음 접속부터 해당 브라우저에서 자동 로그인되며, 접속기록에 지점·개인/공용 구분·사용자명이 남습니다. '
              '현재 이 계정의 사용 중인 기기는 <b>' + str(active_count) + '대</b>입니다. '
-             '기기 등록에는 본사/마스터가 발급한 6자리 1회용 코드가 필요합니다. 고객 QR 스캔은 이 로그인과 무관하게 계속 동작합니다.</div>')
+             '기기 등록에는 본사/마스터가 발급한 6자리 코드가 필요합니다(48시간 내 여러 기기에 재사용 가능). 고객 QR 스캔은 이 로그인과 무관하게 계속 동작합니다.</div>')
     h.append('<div class="card"><h3 style="margin-top:0;">이 브라우저 등록</h3>'
              '<form method="post" action="/my-security/enroll" style="max-width:430px;">'
              '<label style="font-size:12px;color:#666;">6자리 등록코드</label>'
@@ -22556,7 +22556,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
         label = lid + ' (' + str(a.get("role") or '') + (', 본사' if a.get("branch_type") == 'hq' else '') + ')'
         h.append('<option value="' + esc(lid) + '">' + esc(label) + '</option>')
     h.append('</select></div><button class="btn" type="submit">1회용 코드 발급</button></form>'
-             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 48시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 모든 계정은 등록 기기가 없으면 로그인 시 2단계 인증이 강제됩니다(2026-12-23부터 전 계정 적용).</div></div>')
+             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 48시간 유효하며 같은 계정의 여러 기기에 재사용할 수 있습니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 모든 계정은 등록 기기가 없으면 로그인 시 2단계 인증이 강제됩니다(2026-12-23부터 전 계정 적용).</div></div>')
 
     h.append('<div class="card"><h3 style="margin-top:0;">3. 등록 기기 관리</h3>')
     h.append('<div style="font-size:13px;margin-bottom:10px;">전체 등록기기 <b>' + str(total_devices) + '대</b> · 사용중 <b style="color:#166534;">' + str(total_active_devices) + '대</b></div>')

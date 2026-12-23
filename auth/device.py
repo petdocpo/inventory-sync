@@ -153,16 +153,18 @@ def verify_registration_code(login_id: str, code: str, used_ip: str = "") -> boo
     now_s = _iso(_now())
     digest = device_code_hash(code)
     conn = get_conn()
+    # 초기 세팅 기간 운영 방침(2026-12-23): 코드는 만료 전까지 같은 계정의 여러 기기에 재사용할 수 있다.
+    # 지점마다 카운터 PC+폰 등 2대 이상 등록해야 해서, 1회 사용 소진 대신 48시간 만료만으로 제한한다.
     row = conn.execute(
         "SELECT id, attempts FROM device_registration_codes "
-        "WHERE login_id=? AND code_hash=? AND used_at IS NULL AND expires_at>=? "
+        "WHERE login_id=? AND code_hash=? AND expires_at>=? "
         "ORDER BY id DESC LIMIT 1",
         (login_id, digest, now_s)
     ).fetchone()
     if not row:
         # 해당 계정의 미사용 코드 시도 횟수를 올려 온라인 추측을 제한한다.
         rows = conn.execute(
-            "SELECT id, attempts FROM device_registration_codes WHERE login_id=? AND used_at IS NULL AND expires_at>=?",
+            "SELECT id, attempts FROM device_registration_codes WHERE login_id=? AND expires_at>=?",
             (login_id, now_s)
         ).fetchall()
         for r in rows:
@@ -174,8 +176,9 @@ def verify_registration_code(login_id: str, code: str, used_ip: str = "") -> boo
     if int(row["attempts"] or 0) >= MAX_CODE_ATTEMPTS:
         conn.close()
         return False
+    # 최초 사용 시각만 기록(재사용 허용) — used_at은 더 이상 소진 표시가 아니라 최초 사용 로그다.
     conn.execute(
-        "UPDATE device_registration_codes SET used_at=?, used_ip=? WHERE id=?",
+        "UPDATE device_registration_codes SET used_at=COALESCE(used_at, ?), used_ip=COALESCE(NULLIF(used_ip, ''), ?) WHERE id=?",
         (now_s, used_ip or "", row["id"])
     )
     conn.commit()

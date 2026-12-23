@@ -79,7 +79,8 @@ class DeviceAuthTest(unittest.TestCase):
                 code = create_registration_code("admin_hq", "tester")
                 self.assertFalse(verify_registration_code("admin_hq", "000000", "127.0.0.1"))
                 self.assertTrue(verify_registration_code("admin_hq", code, "127.0.0.1"))
-                self.assertFalse(verify_registration_code("admin_hq", code, "127.0.0.1"))
+                # 초기 세팅 운영 방침(2026-12-23): 유효기간 내 같은 계정 여러 기기에 재사용 허용
+                self.assertTrue(verify_registration_code("admin_hq", code, "127.0.0.1"))
 
                 token, device_id = create_trusted_device("admin_hq", "master", "", "테스트 기기", "ua", "127.0.0.1")
                 self.assertIsNotNone(get_device_by_token(token, "admin_hq"))
