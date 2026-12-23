@@ -1206,9 +1206,9 @@ async def notice_popup_dismiss(notice_id: int, request: Request, session_token: 
 # 지점 수량 확인 (숨의 주발주 안전재고) - 지점용
 # ══════════════════════════════════════════════
 
-def _suum_safety_rows(conn, branch_name: str, branch_code: str) -> tuple:
-    """지점의 숨의 품목별 현재고/일평균판매/자동재고(주발주 14일, 최소 3개) 계산.
-    반환: (rows, max_sale_date). rows는 item_name 정렬된 dict 리스트."""
+def _suum_safety_rows(conn, branch_name: str, branch_code: str, suum_only: bool = False) -> tuple:
+    """지점의 품목별 현재고/일평균판매/자동재고(주발주 14일, 최소 3개) 계산.
+    suum_only=True면 숨의 품목만. 반환: (rows, max_sale_date). rows는 item_name 정렬된 dict 리스트."""
     import math as _math
 
     stats = _auto_safety_daily_stats(conn)
@@ -1217,8 +1217,9 @@ def _suum_safety_rows(conn, branch_name: str, branch_code: str) -> tuple:
         (branch_name,)
     ).fetchall()
     pm_supplier = {}
-    for r in conn.execute("SELECT item_code, supplier FROM product_master WHERE item_code<>''").fetchall():
-        pm_supplier[r["item_code"]] = r["supplier"] or ""
+    if suum_only:
+        for r in conn.execute("SELECT item_code, supplier FROM product_master WHERE item_code<>''").fetchall():
+            pm_supplier[r["item_code"]] = r["supplier"] or ""
     raw_map = {}
     for r in conn.execute("SELECT item_code, quantity FROM raw_inventory WHERE branch_code=?", (branch_code,)).fetchall():
         raw_map[r["item_code"]] = r["quantity"] or 0
@@ -1229,7 +1230,7 @@ def _suum_safety_rows(conn, branch_name: str, branch_code: str) -> tuple:
     for r in ss_rows:
         name = r["item_name"] or ""
         code = r["item_code"] or ""
-        if not (name.startswith("[숨의]") or "숨의" in pm_supplier.get(code, "")):
+        if suum_only and not (name.startswith("[숨의]") or "숨의" in pm_supplier.get(code, "")):
             continue
         avg = (stats.get((branch_name, code)) or {}).get("avg", 0)
         auto = max(3, _math.ceil(avg * 14))
@@ -1240,13 +1241,14 @@ def _suum_safety_rows(conn, branch_name: str, branch_code: str) -> tuple:
     return out, max_sale_date
 
 
-@app.get("/my/safety-stock", response_class=HTMLResponse)
-async def my_safety_stock_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
+def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool):
+    """지점용 안전재고 페이지 공용 렌더링 — /my/safety-stock(전체)과 /my/safety-stock_1(숨의 임시)이 공유."""
     from html import escape as esc
     user = get_session(session_token)
     if not user:
         return RedirectResponse(url="/login")
 
+    page_path = "/my/safety-stock_1" if suum_only else "/my/safety-stock"
     is_master = user["role"] == "master" or user.get("branch_type") == "hq"
     conn = get_conn()
     selector_html = ""
@@ -1264,7 +1266,7 @@ async def my_safety_stock_page(request: Request, session_token: str = Cookie(def
             for b in branches
         )
         selector_html = (
-            '<form method="get" action="/my/safety-stock" style="margin-bottom:12px;">'
+            '<form method="get" action="' + page_path + '" style="margin-bottom:12px;">'
             '<select name="branch" onchange="this.form.submit()" style="padding:8px;font-size:14px;border-radius:6px;border:1px solid #ccc;">'
             + opts + '</select></form>'
         )
@@ -1277,7 +1279,7 @@ async def my_safety_stock_page(request: Request, session_token: str = Cookie(def
             return HTMLResponse("계정 정보를 찾을 수 없습니다.", status_code=403)
         branch_code, branch_name = acct["branch_code"], acct["branch_name"]
 
-    rows, max_sale_date = _suum_safety_rows(conn, branch_name, branch_code)
+    rows, max_sale_date = _suum_safety_rows(conn, branch_name, branch_code, suum_only=suum_only)
     conn.close()
 
     trs = ""
@@ -1296,23 +1298,39 @@ async def my_safety_stock_page(request: Request, session_token: str = Cookie(def
             '</tr>'
         )
     if not trs:
-        trs = '<tr><td colspan="5" style="text-align:center;color:#999;padding:20px;">숨의 품목이 안전재고에 등록돼 있지 않습니다.</td></tr>'
+        empty_msg = "숨의 품목이 안전재고에 등록돼 있지 않습니다." if suum_only else "안전재고에 등록된 품목이 없습니다."
+        trs = '<tr><td colspan="5" style="text-align:center;color:#999;padding:20px;">' + empty_msg + '</td></tr>'
 
+    if suum_only:
+        title = "📦 숨의 수량 확인 — " + esc(branch_name)
+        colkey = "suum-safety"
+    else:
+        title = "📦 안전재고 — " + esc(branch_name)
+        colkey = "my-safety"
     body_html = (
-        '<h2>📦 숨의 수량 확인 — ' + esc(branch_name) + '</h2>'
+        '<h2>' + title + '</h2>'
         + selector_html +
         '<div class="card" style="font-size:13px;line-height:1.7;color:#444;">'
-        '주발주(14일) 전환에 따라 아래 수량을 확인해 주세요.<br>'
         '<b>자동재고</b> = 최근 판매량 기준 14일치(최소 3개) · '
         '<b>현재고</b>가 자동재고보다 적으면 발주가 필요합니다.<br>'
         '실제 매장 재고와 <b>현재고 숫자가 다르면 본사에 알려 주세요.</b> '
         '(판매 데이터 기준일: ' + esc(max_sale_date or "없음") + ')'
         '</div>'
-        '<table data-colkey="suum-safety"><thead><tr>'
+        '<table data-colkey="' + colkey + '"><thead><tr>'
         '<th>품명</th><th>현재고</th><th>일평균판매</th><th>자동재고</th><th>상태</th>'
         '</tr></thead><tbody>' + trs + '</tbody></table>'
     )
     return HTMLResponse(content=render_page(body_html, user, "my-safety-stock"))
+
+
+@app.get("/my/safety-stock", response_class=HTMLResponse)
+async def my_safety_stock_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
+    return _safety_stock_page_response(session_token, branch, suum_only=False)
+
+
+@app.get("/my/safety-stock_1", response_class=HTMLResponse)
+async def my_safety_stock_suum_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
+    return _safety_stock_page_response(session_token, branch, suum_only=True)
 
 
 # ══════════════════════════════════════════════
@@ -4811,6 +4829,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
         ]),
         ("stock-group", None, "📦", "재고&발주", [
             ("재고현황", "/inventory"),
+            ("안전재고", "/my/safety-stock"),
             ("발주내역", "/purchase-history"),
             ("재고실사", daily_stocktake_href),
         ]),
@@ -4839,7 +4858,7 @@ def render_page(content: str, user: Optional[Dict] = None, active: str = "") -> 
     # 합쳐진 메뉴는 기존 각 페이지가 넘기는 active 값으로도 강조되도록 묶어 둔다
     menu_active_keys = {
         "closing-group": ("closing-group", "closing", "stock-closing", "daily-stocktake"),
-        "stock-group": ("stock-group", "inventory", "purchase-history"),
+        "stock-group": ("stock-group", "inventory", "purchase-history", "my-safety-stock"),
         "notice-group": ("notice-group", "survey-group", "notice", "qna", "survey", "vendor-eval"),
         "security-group": ("security-group", "security", "login-history"),
     }
