@@ -1206,42 +1206,32 @@ async def notice_popup_dismiss(notice_id: int, request: Request, session_token: 
 # 지점 수량 확인 (숨의 주발주 안전재고) - 지점용
 # ══════════════════════════════════════════════
 
-def _suum_safety_rows(conn, branch_name: str, branch_code: str, suum_only: bool = False) -> tuple:
-    """지점의 품목별 현재고/일평균판매/자동재고(주발주 14일, 최소 3개) 계산.
-    suum_only=True면 숨의 품목만. 반환: (rows, max_sale_date). rows는 item_name 정렬된 dict 리스트."""
-    import math as _math
-
-    stats = _auto_safety_daily_stats(conn)
-    ss_rows = conn.execute(
-        "SELECT item_name, item_code FROM safety_stock WHERE branch_name=?",
-        (branch_name,)
-    ).fetchall()
-    pm_supplier = {}
-    if suum_only:
-        for r in conn.execute("SELECT item_code, supplier FROM product_master WHERE item_code<>''").fetchall():
-            pm_supplier[r["item_code"]] = r["supplier"] or ""
-    raw_map = {}
-    for r in conn.execute("SELECT item_code, quantity FROM raw_inventory WHERE branch_code=?", (branch_code,)).fetchall():
-        raw_map[r["item_code"]] = r["quantity"] or 0
+async def _branch_safety_rows(branch_name: str, suum_only: bool = False) -> tuple:
+    """지점의 품목별 현재고/일평균판매/실효 안전재고 — 발주 계산과 동일한 정식 로직
+    (_compute_purchase_order_candidates, 읽기 전용) 결과를 그대로 사용한다.
+    suum_only=True면 숨의 품목만. 반환: (rows, max_sale_date)."""
+    result = await _compute_purchase_order_candidates(run_dormant_sweep=False)
+    conn = get_conn()
     max_sale = conn.execute("SELECT MAX(sale_date) AS d FROM sales_records").fetchone()
+    conn.close()
     max_sale_date = (max_sale["d"] if max_sale and max_sale["d"] else "")
 
     out = []
-    for r in ss_rows:
-        name = r["item_name"] or ""
-        code = r["item_code"] or ""
-        if suum_only and not (name.startswith("[숨의]") or "숨의" in pm_supplier.get(code, "")):
+    for d in result.get("auto_detail", []):
+        if d.get("branch_name") != branch_name:
             continue
-        avg = (stats.get((branch_name, code)) or {}).get("avg", 0)
-        auto = max(3, _math.ceil(avg * 14))
-        cur = raw_map.get(code, 0) or 0
-        out.append({"item_name": name, "item_code": code, "current_qty": cur,
-                    "daily_avg": round(avg, 2), "auto_qty": auto})
+        name = d.get("item_name") or ""
+        if suum_only and not (name.startswith("[숨의]") or "숨의" in (d.get("supplier") or "")):
+            continue
+        out.append({"item_name": name, "item_code": d.get("item_code") or "",
+                    "current_qty": int(d.get("current_qty") or 0),
+                    "daily_avg": round(float(d.get("daily_avg") or 0), 2),
+                    "auto_qty": int(d.get("eff_qty") or 0)})
     out.sort(key=lambda x: x["item_name"])
     return out, max_sale_date
 
 
-def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool):
+async def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool):
     """지점용 안전재고 페이지 공용 렌더링 — /my/safety-stock(전체)과 /my/safety-stock_1(숨의 임시)이 공유."""
     from html import escape as esc
     user = get_session(session_token)
@@ -1279,8 +1269,8 @@ def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool
             return HTMLResponse("계정 정보를 찾을 수 없습니다.", status_code=403)
         branch_code, branch_name = acct["branch_code"], acct["branch_name"]
 
-    rows, max_sale_date = _suum_safety_rows(conn, branch_name, branch_code, suum_only=suum_only)
     conn.close()
+    rows, max_sale_date = await _branch_safety_rows(branch_name, suum_only=suum_only)
 
     trs = ""
     for r in rows:
@@ -1291,9 +1281,9 @@ def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool
         trs += (
             '<tr style="' + row_style + '">'
             '<td>' + esc(r["item_name"]) + '</td>'
-            '<td style="text-align:right;' + cur_style + '">' + str(r["current_qty"]) + '</td>'
-            '<td style="text-align:right;">' + str(r["daily_avg"]) + '</td>'
-            '<td style="text-align:right;font-weight:bold;">' + str(r["auto_qty"]) + '</td>'
+            '<td style="text-align:center;' + cur_style + '">' + str(r["current_qty"]) + '</td>'
+            '<td style="text-align:center;">' + str(r["daily_avg"]) + '</td>'
+            '<td style="text-align:center;font-weight:bold;">' + str(r["auto_qty"]) + '</td>'
             '<td style="text-align:center;">' + ("⚠️ 부족" if shortage else "충분") + '</td>'
             '</tr>'
         )
@@ -1311,13 +1301,13 @@ def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool
         '<h2>' + title + '</h2>'
         + selector_html +
         '<div class="card" style="font-size:13px;line-height:1.7;color:#444;">'
-        '<b>자동재고</b> = 최근 판매량 기준 14일치(최소 3개) · '
-        '<b>현재고</b>가 자동재고보다 적으면 발주가 필요합니다.<br>'
+        '<b>안전재고</b>는 발주 계산과 동일한 기준입니다 — 판매량 기반 자동 계산(주간 14일·월간 35일 커버, 최소 하한 3개)이 원칙이고, 소모품·수동우선 품목은 수동 안전재고가 적용됩니다.<br>'
+        '<b>현재고</b>가 안전재고보다 적으면 발주가 필요합니다.<br>'
         '실제 매장 재고와 <b>현재고 숫자가 다르면 본사에 알려 주세요.</b> '
         '(판매 데이터 기준일: ' + esc(max_sale_date or "없음") + ')'
         '</div>'
         '<table data-colkey="' + colkey + '"><thead><tr>'
-        '<th>품명</th><th>현재고</th><th>일평균판매</th><th>자동재고</th><th>상태</th>'
+        '<th>품명</th><th>현재고</th><th>일평균판매</th><th>안전재고</th><th>상태</th>'
         '</tr></thead><tbody>' + trs + '</tbody></table>'
     )
     return HTMLResponse(content=render_page(body_html, user, "my-safety-stock"))
@@ -1325,12 +1315,12 @@ def _safety_stock_page_response(session_token: str, branch: str, suum_only: bool
 
 @app.get("/my/safety-stock", response_class=HTMLResponse)
 async def my_safety_stock_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
-    return _safety_stock_page_response(session_token, branch, suum_only=False)
+    return await _safety_stock_page_response(session_token, branch, suum_only=False)
 
 
 @app.get("/my/safety-stock_1", response_class=HTMLResponse)
 async def my_safety_stock_suum_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
-    return _safety_stock_page_response(session_token, branch, suum_only=True)
+    return await _safety_stock_page_response(session_token, branch, suum_only=True)
 
 
 # ══════════════════════════════════════════════
