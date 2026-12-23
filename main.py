@@ -1203,6 +1203,118 @@ async def notice_popup_dismiss(notice_id: int, request: Request, session_token: 
 
 
 # ══════════════════════════════════════════════
+# 지점 수량 확인 (숨의 주발주 안전재고) - 지점용
+# ══════════════════════════════════════════════
+
+def _suum_safety_rows(conn, branch_name: str, branch_code: str) -> tuple:
+    """지점의 숨의 품목별 현재고/일평균판매/자동재고(주발주 14일, 최소 3개) 계산.
+    반환: (rows, max_sale_date). rows는 item_name 정렬된 dict 리스트."""
+    import math as _math
+
+    stats = _auto_safety_daily_stats(conn)
+    ss_rows = conn.execute(
+        "SELECT item_name, item_code FROM safety_stock WHERE branch_name=?",
+        (branch_name,)
+    ).fetchall()
+    pm_supplier = {}
+    for r in conn.execute("SELECT item_code, supplier FROM product_master WHERE item_code<>''").fetchall():
+        pm_supplier[r["item_code"]] = r["supplier"] or ""
+    raw_map = {}
+    for r in conn.execute("SELECT item_code, quantity FROM raw_inventory WHERE branch_code=?", (branch_code,)).fetchall():
+        raw_map[r["item_code"]] = r["quantity"] or 0
+    max_sale = conn.execute("SELECT MAX(sale_date) AS d FROM sales_records").fetchone()
+    max_sale_date = (max_sale["d"] if max_sale and max_sale["d"] else "")
+
+    out = []
+    for r in ss_rows:
+        name = r["item_name"] or ""
+        code = r["item_code"] or ""
+        if not (name.startswith("[숨의]") or "숨의" in pm_supplier.get(code, "")):
+            continue
+        avg = (stats.get((branch_name, code)) or {}).get("avg", 0)
+        auto = max(3, _math.ceil(avg * 14))
+        cur = raw_map.get(code, 0) or 0
+        out.append({"item_name": name, "item_code": code, "current_qty": cur,
+                    "daily_avg": round(avg, 2), "auto_qty": auto})
+    out.sort(key=lambda x: x["item_name"])
+    return out, max_sale_date
+
+
+@app.get("/my/safety-stock", response_class=HTMLResponse)
+async def my_safety_stock_page(request: Request, session_token: str = Cookie(default=None), branch: str = ""):
+    from html import escape as esc
+    user = get_session(session_token)
+    if not user:
+        return RedirectResponse(url="/login")
+
+    is_master = user["role"] == "master" or user.get("branch_type") == "hq"
+    conn = get_conn()
+    selector_html = ""
+    if is_master:
+        branches = conn.execute(
+            "SELECT branch_code, branch_name FROM accounts WHERE role='branch' ORDER BY branch_name"
+        ).fetchall()
+        branch_name = branch or (branches[0]["branch_name"] if branches else "")
+        row = next((b for b in branches if b["branch_name"] == branch_name), None)
+        branch_code = row["branch_code"] if row else ""
+        opts = "".join(
+            '<option value="' + esc(b["branch_name"]) + '"' + (" selected" if b["branch_name"] == branch_name else "") + '>'
+            + esc(b["branch_name"]) + '</option>'
+            for b in branches
+        )
+        selector_html = (
+            '<form method="get" action="/my/safety-stock" style="margin-bottom:12px;">'
+            '<select name="branch" onchange="this.form.submit()" style="padding:8px;font-size:14px;border-radius:6px;border:1px solid #ccc;">'
+            + opts + '</select></form>'
+        )
+    else:
+        acct = conn.execute(
+            "SELECT branch_code, branch_name FROM accounts WHERE login_id=?", (user["login_id"],)
+        ).fetchone()
+        if not acct:
+            conn.close()
+            return HTMLResponse("계정 정보를 찾을 수 없습니다.", status_code=403)
+        branch_code, branch_name = acct["branch_code"], acct["branch_name"]
+
+    rows, max_sale_date = _suum_safety_rows(conn, branch_name, branch_code)
+    conn.close()
+
+    trs = ""
+    for r in rows:
+        shortage = r["current_qty"] < r["auto_qty"]
+        neg = r["current_qty"] < 0
+        cur_style = "color:#C62828;font-weight:bold;" if neg else ""
+        row_style = "background:#FFF8E1;" if shortage else ""
+        trs += (
+            '<tr style="' + row_style + '">'
+            '<td>' + esc(r["item_name"]) + '</td>'
+            '<td style="text-align:right;' + cur_style + '">' + str(r["current_qty"]) + '</td>'
+            '<td style="text-align:right;">' + str(r["daily_avg"]) + '</td>'
+            '<td style="text-align:right;font-weight:bold;">' + str(r["auto_qty"]) + '</td>'
+            '<td style="text-align:center;">' + ("⚠️ 부족" if shortage else "충분") + '</td>'
+            '</tr>'
+        )
+    if not trs:
+        trs = '<tr><td colspan="5" style="text-align:center;color:#999;padding:20px;">숨의 품목이 안전재고에 등록돼 있지 않습니다.</td></tr>'
+
+    body_html = (
+        '<h2>📦 숨의 수량 확인 — ' + esc(branch_name) + '</h2>'
+        + selector_html +
+        '<div class="card" style="font-size:13px;line-height:1.7;color:#444;">'
+        '주발주(14일) 전환에 따라 아래 수량을 확인해 주세요.<br>'
+        '<b>자동재고</b> = 최근 판매량 기준 14일치(최소 3개) · '
+        '<b>현재고</b>가 자동재고보다 적으면 발주가 필요합니다.<br>'
+        '실제 매장 재고와 <b>현재고 숫자가 다르면 본사에 알려 주세요.</b> '
+        '(판매 데이터 기준일: ' + esc(max_sale_date or "없음") + ')'
+        '</div>'
+        '<table data-colkey="suum-safety"><thead><tr>'
+        '<th>품명</th><th>현재고</th><th>일평균판매</th><th>자동재고</th><th>상태</th>'
+        '</tr></thead><tbody>' + trs + '</tbody></table>'
+    )
+    return HTMLResponse(content=render_page(body_html, user, "my-safety-stock"))
+
+
+# ══════════════════════════════════════════════
 # 공지사항 (Notice) - 마스터(본사)용
 # ══════════════════════════════════════════════
 
