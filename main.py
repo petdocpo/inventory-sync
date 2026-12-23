@@ -1252,7 +1252,8 @@ async def my_safety_stock_page(request: Request, session_token: str = Cookie(def
     selector_html = ""
     if is_master:
         branches = conn.execute(
-            "SELECT branch_code, branch_name FROM accounts WHERE role='branch' ORDER BY branch_name"
+            "SELECT branch_code, branch_name FROM accounts WHERE role='branch' AND branch_type='branch' AND login_id NOT LIKE ? ORDER BY branch_name",
+            ("admin%",)
         ).fetchall()
         branch_name = branch or (branches[0]["branch_name"] if branches else "")
         row = next((b for b in branches if b["branch_name"] == branch_name), None)
