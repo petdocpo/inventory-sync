@@ -22556,7 +22556,7 @@ def _security_page_html(user: dict, issued_code: str = "", issued_login: str = "
         label = lid + ' (' + str(a.get("role") or '') + (', 본사' if a.get("branch_type") == 'hq' else '') + ')'
         h.append('<option value="' + esc(lid) + '">' + esc(label) + '</option>')
     h.append('</select></div><button class="btn" type="submit">1회용 코드 발급</button></form>'
-             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 24시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 모든 계정은 등록 기기가 없으면 로그인 시 2단계 인증이 강제됩니다(2026-12-23부터 전 계정 적용).</div></div>')
+             '<div style="font-size:12px;color:#666;margin-top:8px;">코드는 48시간 유효한 1회용입니다. 사용자가 로그인 후 코드를 입력하고 A. 지점 선택, B. 개인/공용 선택, C. 기기 사용자명(개인 기기만)을 필수 설정하면 그 브라우저에 180일 기기 토큰이 저장되고 이후 자동 접속됩니다. 접속기록에는 계정·지점·기기구분·사용자명이 함께 남습니다. 기기인증 화면은 로그인 후 15분만 유효하므로 시간이 지나면 다시 로그인해야 합니다. 모든 계정은 등록 기기가 없으면 로그인 시 2단계 인증이 강제됩니다(2026-12-23부터 전 계정 적용).</div></div>')
 
     h.append('<div class="card"><h3 style="margin-top:0;">3. 등록 기기 관리</h3>')
     h.append('<div style="font-size:13px;margin-bottom:10px;">전체 등록기기 <b>' + str(total_devices) + '대</b> · 사용중 <b style="color:#166534;">' + str(total_active_devices) + '대</b></div>')
