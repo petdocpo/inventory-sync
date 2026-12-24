@@ -16191,7 +16191,7 @@ async def survey_write_page(survey_id: int, session_token: str = Cookie(default=
         </head>
         <body>{inner_content}</body></html>
         """
-        return HTMLResponse(content=page_html)
+        return HTMLResponse(content=_public_finalize(page_html))
 
     return HTMLResponse(content=render_page(inner_content, user, "survey"))
 
