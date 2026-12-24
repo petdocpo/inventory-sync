@@ -93,6 +93,7 @@
 - 조치: 밀린 2026-12는 로컬에서 `rollup_months`를 직접 실행해 처리 완료(processed_at 2026-12-17). 코드는 `_rollup_dirty_quietly()` 헬퍼를 추가해 ①`sync-raw-inventory`(15분, 실행 검증됨)가 dirty 월만 재처리, ②`cleanup-old-data`(매일, 실행 검증됨)가 dirty+현재/직전 월을 재계산, ③`sync-sales-records` 성공 시에도 편승 실행하도록 바꿨다. 판매 크론이 꺼져 있거나 실패해도 dirty 월이 영구 미처리로 남지 않는다.
 - 참고: 구매 롤업은 dirty 표시 경로가 없어(판매만 `mark_sales_rollup_dirty`) 현재/직전 월 안전망 재계산에 의존한다. 과거 월 구매 원본이 수정되면 수동으로 `/api/cron/rollup-monthly-actuals?months=YYYY-MM` 호출이 필요하다.
 - 판매/결제 수신 크론 중단 상태는 사용자가 인지하고 있으며 후속 작업 목록에서 제외하기로 했다(2026-12-21 사용자 지시).
+- **판매·구매 수신 폴백 복구(2026-12-24)**: PC exporter가 개인정보를 소스에서 제거한다(판매 고객명, 구매 담당자·메모 전부 빈값 — 서버 파서는 고객명 선택사항/담당자·메모 미사용이라 영향 없음). export 직후 PC가 소비 크론(sync-sales-latest / sync-purchase-records)을 직접 트리거해 외부 스케줄러 무관하게 즉시 적재된다. sync-sales-latest는 system_settings에서 on으로 복구. 판매는 rolling14 하루 1회 수집. 참고: 고객명이 아예 안 오므로 신규 판매행의 customer_name_hash도 비어 있다 — 고객 기반 매칭 분석은 신규 행에서 불가.
 
 ## 유령 스캔 구조적 차단 + 연속 스캔 속도 제한 (2026-12-18, 0ded46a/b33f593 계열 — push 보류)
 
