@@ -1,0 +1,250 @@
+INVENTORY_PROBE_EVIDENCE_V1
+cwd=C:\Users\PETDOC\inventory-sync
+started_utc=2026-12-21T17:36:22.916764+00:00
+python=3.13.6
+
+--- vercel whoami ---
+$ vercel whoami 2>&1; printf '[exit=%s]
+' "$?"
+Vercel CLI 65.12.1
+petdocpo
+[exit=0]
+[wrapper_exit=0]
+
+--- gh auth status ---
+$ gh auth status 2>&1; printf '[exit=%s]
+' "$?"
+bash: line 1: gh: command not found
+[exit=127]
+[wrapper_exit=0]
+
+--- config key scan (values suppressed) ---
+config_files_count=5
+file=.env keys=["DATABASE_URL", "PURCHASE_SUPABASE_URL", "PURCHASE_SUPABASE_ANON_KEY", "CRON_SECRET", "PURCHASE_RECORDS_CSV_URL", "GMAIL_SENDER_ADDRESS", "GMAIL_APP_PASSWORD", "PII_HMAC_KEY", "DEVICE_AUTH_SECRET", "INVENTORY_SYNC_URL"]
+file=.env.local keys=["VERCEL_OIDC_TOKEN"]
+file=config\settings.env.example keys=["RAW_DB_HOST", "RAW_DB_PORT", "RAW_DB_NAME", "RAW_DB_USER", "RAW_DB_PASSWORD", "QR_DB_PATH", "POWER_AUTOMATE_WEBHOOK_URL", "COMPARE_INTERVAL_MINUTES", "SERVER_HOST", "SERVER_PORT"]
+file=vercel.json keys=["version", "functions", "regions", "routes"]
+file=.vercel\repo.json keys=["remoteName", "projects"]
+expected_key_SUPABASE_URL=absent
+expected_key_PURCHASE_SUPABASE_URL=present
+expected_key_SALES_S3_BASE_URL=absent
+
+--- s3 download auth evidence ---
+python_files_scanned=3681
+aws_credential_or_signature_matches=2
+aws_match file=.venv-ocr\Lib\site-packages\urllib3\_base_connection.py line=85 term=botocore
+aws_match file=.venv-ocr\Lib\site-packages\urllib3\contrib\emscripten\connection.py line=91 term=botocore
+anchor_fetch_function=main.py:28426
+anchor_httpx_async_client=main.py:607
+anchor_client_get_csv_url=main.py:28441
+anchor_cron_source_default=main.py:41670
+anchor_sync_raw_inventory_literal=db_table_catalog.py:13
+anchor_cron_source_url=main.py:41698
+anchor_sales_s3_base_url=main.py:29665
+code_context label=sync_raw_inventory_literal file=db_table_catalog.py lines=7-22
+7|실제 보관기한은 아래 RETENTION_OVERRIDES가 원본 주석보다 우선한다.
+8|"""
+9|
+10|TABLE_ANNOTATIONS = {
+11|    # ──────────────────────── public: 재고/QR ────────────────────────
+12|    'public.raw_inventory': ('유비플러스가 말하는 현재고 (POS 원본 최신 스냅샷)',
+13|        'PC stock_export.py → S3 CSV → 크론 sync-raw-inventory (S3 실패 시 PC fallback POST)',
+14|        '15분마다', '없음 (최신 스냅샷이지만 차분 UPSERT/누락분만 삭제)',
+15|        '2026-12-17부터 파일 수신 성공 시각은 raw_inventory_sync_state에 기록. 후처리로 inventory/items/adjustment_log/hq_bonus_log/고아재고점검 연쇄 실행'),
+16|    'public.raw_inventory_history': ('유비플러스 재고 변화 이력',
+17|        'raw 수신 후처리에서 변화 감지 시 자동 적재', '수신 시(15분마다) 변화 있을 때만', '90일',
+18|        '보관기간 90일 — 30~45일 축소 검토 대상(P2)'),
+19|    'public.raw_inventory_sync_state': ('유비플러스 재고 파일의 지점별 마지막 수신 성공 상태',
+20|        'raw 수신 성공 시 지점별로 갱신 — 파일이 같아도 수신 시각/파일 지문 기록', '수신 시(15분마다)', '없음 (현재 상태)',
+21|        'raw_inventory.uploaded_at은 행 변경 시각, 이 테이블은 파일 수신 성공 시각'),
+22|    'public.inventory': ('QR/앱이 말하는 현재고 (우리 시스템 기준)',
+code_context label=httpx_async_client file=main.py lines=601-616
+601|    headers = {
+602|        "apikey": supabase_key,
+603|        "Authorization": f"Bearer {supabase_key}"
+604|    }
+605|
+606|    try:
+607|        async with httpx.AsyncClient() as client:
+608|            res = await client.get(
+609|                f"{supabase_url}/rest/v1/purchase_history",
+610|                params=params,
+611|                headers=headers,
+612|                timeout=15.0
+613|            )
+614|        if res.status_code != 200:
+615|            return [], f"조회 실패 (status {res.status_code})"
+616|        return res.json(), None
+code_context label=fetch_function+client_get_csv_url file=main.py lines=28420-28450
+28420|        conn.commit()
+28421|        return deleted
+28422|    finally:
+28423|        conn.close()
+28424|
+28425|
+28426|async def _fetch_and_process_s3_csv():
+28427|    """S3의 유비플러스 재고현황 CSV를 다운로드하여 재고수불부 형식과 동일하게 파싱/반영"""
+28428|    import httpx
+28429|    import csv
+28430|    import io as io_module
+28431|
+28432|    try:
+28433|        CSV_URL = _cron_source_url("sync-raw-inventory")
+28434|
+28435|        # PC fallback 페이로드가 있으면 S3 다운로드 대신 사용 (외부 연동 장애 대체)
+28436|        fb_text = _fallback_take("sync-raw-inventory", "latest")
+28437|        if fb_text is not None:
+28438|            text = fb_text
+28439|        else:
+28440|            async with httpx.AsyncClient(timeout=30.0) as client:
+28441|                resp = await client.get(CSV_URL)
+28442|                resp.raise_for_status()
+28443|                raw_bytes = resp.content
+28444|
+28445|            # 인코딩 자동 판별 (한글 CSV는 보통 cp949 또는 utf-8-sig)
+28446|            try:
+28447|                text = raw_bytes.decode('utf-8-sig')
+28448|            except UnicodeDecodeError:
+28449|                text = raw_bytes.decode('cp949')
+28450|
+code_context label=sales_s3_base_url file=main.py lines=29659-29674
+29659|        buffer,
+29660|        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+29661|        headers={"Content-Disposition": f"attachment; filename={filename}"}
+29662|    )
+29663|
+29664|# ── 판매내역(유비플러스) 일일 적재 크론 ─────────────────────────
+29665|SALES_S3_BASE_URL = "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/sale/"
+29666|SALES_RETENTION_DAYS = 365
+29667|SALES_ROLLING_DAYS = 14
+29668|SALES_ROLLING_PAYLOAD_FRESH_HOURS = 30
+29669|# True : 품번이 없는 판매 행(장례 서비스·소모품 묶음 등)은 DB에 저장하지 않는다.
+29670|# False: 품번 유무와 관계없이 모두 저장한다(원복). 원복 후에는 과거 데이터를 유비에서 다시 받아 업로드해야 한다.
+29671|# 제외된 행은 sales_excluded_summary에 날짜·상품명별 건수/수량으로 남기고,
+29672|# 처음 보는 제외 상품명이 나오면 크론이 경고 알림을 보낸다(조용한 누락 방지).
+29673|SALES_DROP_NO_CODE = True
+29674|
+code_context label=cron_source_default file=main.py lines=41664-41679
+41664|        conn.close()
+41665|        return not (row and str(row["value"]).strip().lower() == "off")
+41666|    except Exception:
+41667|        return True
+41668|
+41669|
+41670|def _cron_source_default(job: str) -> str:
+41671|    """외부 데이터 수신 주소 기본값 (코드/환경변수)."""
+41672|    if job == "sync-sales-records":
+41673|        return SALES_S3_BASE_URL
+41674|    if job in ("sync-payment-records", "sync-payment-latest"):
+41675|        return PAYMENT_S3_BASE_URL
+41676|    if job == "sync-raw-inventory":
+41677|        return "https://petdoc-ubiplus.s3.ap-northeast-2.amazonaws.com/stock/유비플러스_재고현황.csv"
+41678|    if job == "sync-purchase-records":
+41679|        return os.environ.get("PURCHASE_RECORDS_CSV_URL", "")
+code_context label=cron_source_url file=main.py lines=41692-41707
+41692|        conn.close()
+41693|        return str(row["value"]).strip() if row else ""
+41694|    except Exception:
+41695|        return ""
+41696|
+41697|
+41698|def _cron_source_url(job: str) -> str:
+41699|    """실제 사용할 수신 주소 — 사용자 지정 우선, 없으면 기본값."""
+41700|    return _cron_source_custom(job) or _cron_source_default(job)
+41701|
+41702|
+41703|# 크론 작업 메타: (path, 이름, 설명, 스케줄, 그룹, 실패로그 prefix, 수동실행 가능)
+41704|CRON_MANAGE_JOBS = [
+41705|    # ── 외부 데이터 수신 ──
+41706|    ("sync-payment-records", "결제내역 서버 백업 수신", "로컬 PC 15분 수집이 멈췄을 때만 S3에서 21/22/24시 슬롯 스냅샷 적재. 로컬 최신본이 신선하면 자동으로 건너뜀", "백업 매일 20:36/22:06/00:06", "외부 데이터 수신", "sync-payment-records", True),
+41707|    ("sync-payment-latest", "결제내역 로컬 15분 수신 반영", "로컬 PC가 올린 최근 7일 결제내역을 payment_records 슬롯 L에 반영(메인). 신선한 로컬 페이로드가 없을 때만 서버가 S3로 백업 수신", "15분마다 소비/백업 확인", "외부 데이터 수신", "sync-payment-latest", True),
+
+--- last receive success scan (raw log lines suppressed) ---
+log_files_considered=27
+log_scan file=_verify_out\devmap_build.log scanned_lines=2
+log_scan file=_verify_out\devmap_build_commit.log scanned_lines=2
+log_scan file=_verify_out\devmap_build_final.log scanned_lines=2
+log_scan file=_verify_out\devmap_final_safe.log scanned_lines=2
+log_scan file=_verify_out\devmap_safe.log scanned_lines=2
+log_scan file=_verify_out\e2e_run3.log scanned_lines=48
+log_scan file=_verify_out\e2e_run4.log scanned_lines=48
+log_scan file=_verify_out\e2e_stock_run1.log scanned_lines=34
+log_scan file=_verify_out\e2e_stock_run2.log scanned_lines=34
+log_scan file=_verify_out\final_targeted_pytest.log scanned_lines=15
+log_scan file=_verify_out\full_pytest_final.log scanned_lines=24
+log_scan file=_verify_out\full_pytest_final_safe.log scanned_lines=24
+log_scan file=_verify_out\full_pytest_ocr.log scanned_lines=24
+log_scan file=_verify_out\full_pytest_offline.log scanned_lines=24
+log_scan file=_verify_out\full_pytest_safe.log scanned_lines=0
+log_scan file=_verify_out\full_pytest_safe2.log scanned_lines=0
+log_scan file=_verify_out\full_pytest_safe_verbose.log scanned_lines=7
+log_scan file=_verify_out\ocr_agent_worker.log scanned_lines=42244
+log_scan file=_verify_out\ocr_worker_once.log scanned_lines=17
+log_scan file=_verify_out\precommit_ocr.log scanned_lines=14
+log_scan file=_verify_out\precommit_ocr_final.log scanned_lines=14
+log_scan file=_verify_out\precommit_safe.log scanned_lines=14
+log_scan file=_verify_out\route_get_smoke_20261217.log scanned_lines=125
+log_scan file=_verify_out\safe_changes_tests.log scanned_lines=15
+log_scan file=_verify_out\ui_server.log scanned_lines=2101
+log_scan file=_verify_out\ui_audit\final_capture.log scanned_lines=55
+log_scan file=C:\Users\PETDOC\ubiplus\fallback_watchdog.log scanned_lines=17347
+last_success_candidate file=C:\Users\PETDOC\ubiplus\fallback_watchdog.log line=17332 timestamp=2026-12-22 02:31:04 class=inventory_success
+
+
+--- fallback watchdog line context (secret-like values masked) ---
+log_file=C:\Users\PETDOC\ubiplus\fallback_watchdog.log
+center_line=17332
+log_lines=17347
+17329|[2026-12-22 02:16:39]   [result] rolling14:20261221: OK: {'status': 'ok', 'job': 'sync-sales-records', 'target': 'rolling14:20261221', 'bytes': 1162461}
+17330|[2026-12-22 02:16:39] [info] 대기 중 fallback 페이로드 13건
+17331|[2026-12-22 02:16:39] [done] 실행 2종
+17332|[2026-12-22 02:31:04] [sync-raw-inventory] ok — last_success 0.3h 전 (정상)
+17333|[2026-12-22 02:31:04] [sync-purchase-records] STALE — last_success 42.7h 경과 (임계 26.0h)
+17334|[2026-12-22 02:31:04] [run] C:\Users\PETDOC\AppData\Local\Programs\Python\Python313\python.exe -X utf8 C:\Users\PETDOC\ubiplus\purchase_export.py --post
+17335|[2026-12-22 02:31:15]   [warn] 직접 DB 접속 실패(OperationalError) → adowebService 경로 사용
+
+--- raw inventory receive success deep scan (secret-like values masked) ---
+log_file=C:\Users\PETDOC\ubiplus\fallback_watchdog.log
+matching_lines=1985
+last_matching_lines:
+17096|[2026-12-21 23:01:03] [sync-raw-inventory] ok — last_success 0.5h 전 (정상)
+17112|[2026-12-21 23:16:04] [sync-raw-inventory] ok — last_success 0.8h 전 (정상)
+17128|[2026-12-21 23:31:04] [sync-raw-inventory] STALE — last_success 1.0h 경과 (임계 1.0h)
+17129|[2026-12-21 23:31:04] [run] C:\Users\PETDOC\AppData\Local\Programs\Python\Python313\python.exe -X utf8 C:\Users\PETDOC\ubiplus\stock_export.py --post
+17131|[2026-12-21 23:31:07]   [post] HTTP 200: {"status":"ok","job":"sync-raw-inventory","target":"latest","bytes":186954}
+17132|[2026-12-21 23:31:07]   [result] OK: {'status': 'ok', 'job': 'sync-raw-inventory', 'target': 'latest', 'bytes': 186954}
+17148|[2026-12-21 23:46:04] [sync-raw-inventory] ok — last_success 0.0h 전 (정상)
+17164|[2026-12-22 00:01:04] [sync-raw-inventory] ok — last_success 0.3h 전 (정상)
+17180|[2026-12-22 00:16:04] [sync-raw-inventory] ok — last_success 0.5h 전 (정상)
+17196|[2026-12-22 00:31:04] [sync-raw-inventory] ok — last_success 0.8h 전 (정상)
+17212|[2026-12-22 00:46:04] [sync-raw-inventory] STALE — last_success 1.0h 경과 (임계 1.0h)
+17213|[2026-12-22 00:46:04] [run] C:\Users\PETDOC\AppData\Local\Programs\Python\Python313\python.exe -X utf8 C:\Users\PETDOC\ubiplus\stock_export.py --post
+17215|[2026-12-22 00:46:08]   [post] HTTP 200: {"status":"ok","job":"sync-raw-inventory","target":"latest","bytes":186887}
+17216|[2026-12-22 00:46:08]   [result] OK: {'status': 'ok', 'job': 'sync-raw-inventory', 'target': 'latest', 'bytes': 186887}
+17232|[2026-12-22 01:01:04] [sync-raw-inventory] ok — last_success 0.0h 전 (정상)
+17248|[2026-12-22 01:16:04] [sync-raw-inventory] ok — last_success 0.3h 전 (정상)
+17264|[2026-12-22 01:31:03] [sync-raw-inventory] ok — last_success 0.5h 전 (정상)
+17280|[2026-12-22 01:46:04] [sync-raw-inventory] ok — last_success 0.8h 전 (정상)
+17296|[2026-12-22 02:01:04] [sync-raw-inventory] STALE — last_success 1.0h 경과 (임계 1.0h)
+17297|[2026-12-22 02:01:04] [run] C:\Users\PETDOC\AppData\Local\Programs\Python\Python313\python.exe -X utf8 C:\Users\PETDOC\ubiplus\stock_export.py --post
+17299|[2026-12-22 02:01:07]   [post] HTTP 200: {"status":"ok","job":"sync-raw-inventory","target":"latest","bytes":186887}
+17300|[2026-12-22 02:01:07]   [result] OK: {'status': 'ok', 'job': 'sync-raw-inventory', 'target': 'latest', 'bytes': 186887}
+17316|[2026-12-22 02:16:04] [sync-raw-inventory] ok — last_success 0.0h 전 (정상)
+17332|[2026-12-22 02:31:04] [sync-raw-inventory] ok — last_success 0.3h 전 (정상)
+post_success_candidates=325
+latest_post_run_line=17297 timestamp=2026-12-22 02:01:04
+latest_post_run|[2026-12-22 02:01:04] [run] C:\Users\PETDOC\AppData\Local\Programs\Python\Python313\python.exe -X utf8 C:\Users\PETDOC\ubiplus\stock_export.py --post
+latest_post_result|[2026-12-22 02:01:07]   [post] HTTP 200: {"status":"ok","job":"sync-raw-inventory","target":"latest","bytes":186887}
+
+--- git state verification (read-only) ---
+$ git rev-parse --is-inside-work-tree
+[exit=0]
+true
+$ git status --short
+[exit=0]
+?? inventory_probe_evidence.txt
+?? result.md
+?? start_ocr_agent.cmd.bak_20261217_prespythonw
+$ git log @{u}..HEAD --oneline
+[exit=0]
+78284a5 AGENTS.md: 음성 실사 시스템 구조 인계

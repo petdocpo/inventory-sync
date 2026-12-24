@@ -15615,6 +15615,24 @@ async def vendor_master_delete(request: Request, session_token: str = Cookie(def
         conn.close()
     return RedirectResponse(url="/master/vendor-master", status_code=303)
 
+
+def _public_watermark_html(label="외부 공유 페이지"):
+    """로그인 없이 접근하는 공유 페이지에 붙이는 워터마크 — 유출 추적·외부 페이지 식별용."""
+    from datetime import datetime as _dt
+    today = _dt.now().strftime("%Y-%m-%d")
+    return (f'<div style="position:fixed;right:10px;bottom:10px;z-index:99999;pointer-events:none;'
+            f'opacity:.55;font-size:11px;color:#64748b;background:rgba(255,255,255,.9);'
+            f'padding:3px 9px;border-radius:4px;border:1px solid #cbd5e1;">{label} · {today}</div>')
+
+
+def _public_finalize(html):
+    """공개 페이지 HTML에 워터마크 삽입 (</body> 앞, 없으면 끝에 추가)."""
+    wm = _public_watermark_html()
+    if "</body>" in html:
+        return html.replace("</body>", wm + "</body>", 1)
+    return html + wm
+
+
 @app.get("/survey", response_class=HTMLResponse)
 async def survey_list_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
@@ -15744,6 +15762,9 @@ async def survey_write_page(survey_id: int, session_token: str = Cookie(default=
         if not (survey["is_public_access"] or is_anonymous):
             conn.close()
             return RedirectResponse(url="/login", status_code=303)
+        if not survey["active"]:
+            conn.close()
+            return HTMLResponse(content="<h2 style='text-align:center;margin-top:60px;'>종료된 설문입니다.</h2>", status_code=410)
         is_public_mode = True
     elif user["role"] == "master":
         conn.close()
@@ -15798,7 +15819,7 @@ async def survey_write_page(survey_id: int, session_token: str = Cookie(default=
           <p style="color:#888;margin-top:12px;">등록된 문항이 없습니다. 마스터에게 문항 등록을 요청해주세요.</p>
         </div>
         """
-        return HTMLResponse(content=render_page(content, user, "survey") if user else content)
+        return HTMLResponse(content=render_page(content, user, "survey") if user else _public_finalize(content))
 
     legend_html = ""
     if legend_rows:
@@ -16191,6 +16212,21 @@ async def survey_submit(survey_id: int, request: Request, session_token: str = C
         return JSONResponse(status_code=403, content={"detail": "지점 계정만 제출 가능합니다."})
 
     is_anonymous = bool(survey["is_anonymous"])
+
+    if not survey["active"]:
+        conn.close()
+        return JSONResponse(status_code=410, content={"detail": "종료된 설문입니다."})
+
+    if is_anonymous and not user:
+        from datetime import datetime as _dt2, timedelta as _td2
+        cutoff = (_dt2.now() - _td2(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        recent = conn.execute(
+            "SELECT COUNT(*) AS c FROM survey_response WHERE survey_id=? AND branch_code='ANONYMOUS' AND created_at >= ?",
+            (survey_id, cutoff),
+        ).fetchone()
+        if recent and int(recent["c"] or 0) >= 60:
+            conn.close()
+            return JSONResponse(status_code=429, content={"detail": "제출이 일시적으로 많습니다. 잠시 후 다시 시도해 주세요."})
 
     if is_anonymous:
         import uuid
@@ -17068,6 +17104,7 @@ async def survey_answer_key_page(token: str):
         <h2 style="margin-bottom:16px;">🔑 {survey['title']} — 정답</h2>
         {blocks_html if blocks_html else '<p style="color:#888;text-align:center;padding:20px 0;">등록된 문항이 없습니다.</p>'}
       </div>
+      {_public_watermark_html()}
     </body></html>
     """
     return HTMLResponse(content=page_html)
@@ -22372,8 +22409,14 @@ async def health_check():
 # ── UI 시안 미리보기 (dev-only, _ui_tools/mock 없으면 404) ──
 @app.get("/_mock")
 @app.get("/_mock/{mock_path:path}")
-async def ui_mock_preview(mock_path: str = ""):
+async def ui_mock_preview(mock_path: str = "", session_token: str = Cookie(default=None)):
     """P1 디자인 시안 정적 파일 서빙. 작업장 _ui_tools/mock 에만 존재."""
+    if not isinstance(session_token, str):
+        session_token = None
+    _u = get_session(session_token)
+    if not _u or _u.get("role") != "master":
+        from fastapi.responses import HTMLResponse as _HR404
+        return _HR404("<h1>404</h1>", status_code=404)
     import html as _hm
     from fastapi.responses import FileResponse, HTMLResponse
     mock_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ui_tools", "mock")
