@@ -1,0 +1,42 @@
+{
+  "base_sha": "6967b45a8cf691c94f08a548ae23364c57beca54",
+  "changed_files": [
+    "CHECKPOINT.md",
+    "db_table_catalog.py",
+    "docs/devmap/OVERVIEW.md",
+    "docs/devmap/functions.md",
+    "docs/devmap/index.json",
+    "docs/devmap/routes.md",
+    "docs/devmap/tables.md",
+    "main.py",
+    "test_security_headers.py"
+  ],
+  "claims": [
+    "CSP Report-Only 기준선, 위반 report 수집 endpoint, 쿼리/프래그먼트 제외 저장, rate limit, 30일 cleanup 연동 및 회귀검증 완료"
+  ],
+  "commands": [
+    {
+      "cmd": "DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q test_security_headers.py",
+      "exit_code": 0
+    },
+    {
+      "cmd": "DATABASE_URL= QR_DB_PATH=<temp> python -m pytest -q (300 passed)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "python devmap.py build (indexed 926 funcs, 368 routes)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git diff --check origin/main..HEAD",
+      "exit_code": 0
+    }
+  ],
+  "created_at": "2026-12-24T03:31:43.130729+00:00",
+  "head_sha": "ade224713e6951f7d46eaf75bc4d0c7baee17127",
+  "instruction_sha256": "609af96271305014deac6e3dc26029c9dc5cafd2910c9ffbc7e6eb210ab88c2d",
+  "project_id": "inventory",
+  "schema_version": "pilot-lane-result/1",
+  "task_id": "card_d49dd84961",
+  "unresolved_items": []
+}
