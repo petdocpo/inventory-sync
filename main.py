@@ -15633,6 +15633,26 @@ def _public_finalize(html):
     return html + wm
 
 
+
+def _survey_public_token(conn, survey):
+    """설문의 공개 접근 토큰 반환 — 컬럼/값이 없으면 생성. 추측 불가 링크용."""
+    try:
+        conn.execute("ALTER TABLE survey ADD COLUMN public_token TEXT")
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    tok = survey["public_token"] if "public_token" in survey.keys() else None
+    if not tok:
+        import secrets
+        tok = secrets.token_urlsafe(24)
+        conn.execute("UPDATE survey SET public_token=? WHERE id=?", (tok, survey["id"]))
+        conn.commit()
+    return tok
+
+
 @app.get("/survey", response_class=HTMLResponse)
 async def survey_list_page(session_token: str = Cookie(default=None)):
     user = get_session(session_token)
@@ -15746,8 +15766,18 @@ async def survey_list_page(session_token: str = Cookie(default=None)):
     """
     return HTMLResponse(content=render_page(content, user, "survey"))
 
+@app.get("/survey/p/{token}", response_class=HTMLResponse)
+async def survey_public_token_page(token: str, session_token: str = Cookie(default=None)):
+    conn = get_conn()
+    row = conn.execute("SELECT id FROM survey WHERE public_token=?", (token,)).fetchone()
+    conn.close()
+    if not row:
+        return HTMLResponse(content="<h2 style='text-align:center;margin-top:60px;'>유효하지 않은 링크입니다.</h2>", status_code=404)
+    return await survey_write_page(row["id"], session_token, _via_token=True)
+
+
 @app.get("/survey/{survey_id}", response_class=HTMLResponse)
-async def survey_write_page(survey_id: int, session_token: str = Cookie(default=None)):
+async def survey_write_page(survey_id: int, session_token: str = Cookie(default=None), _via_token: bool = False):
     user = get_session(session_token)
 
     conn = get_conn()
@@ -15759,7 +15789,7 @@ async def survey_write_page(survey_id: int, session_token: str = Cookie(default=
     is_anonymous = bool(survey["is_anonymous"])
     is_public_mode = False
     if not user:
-        if not (survey["is_public_access"] or is_anonymous):
+        if not _via_token or not (survey["is_public_access"] or is_anonymous):
             conn.close()
             return RedirectResponse(url="/login", status_code=303)
         if not survey["active"]:
@@ -16900,7 +16930,11 @@ async def master_survey_list_page(session_token: str = Cookie(default=None)):
       }}
 
       async function copySurveyLink(id, btnEl) {{
-        const url = window.location.origin + '/survey/' + id;
+        btnEl.disabled = true;
+        const res0 = await fetch('/master/survey/' + id + '/public-link', {{ method: 'POST' }});
+        const d0 = await res0.json();
+        const url = d0.url || (window.location.origin + '/survey/' + id);
+        btnEl.disabled = false;
         try {{
           await navigator.clipboard.writeText(url);
           const original = btnEl.innerText;
@@ -16982,6 +17016,22 @@ async def master_survey_list_page(session_token: str = Cookie(default=None)):
     """
     return HTMLResponse(content=render_page(content, user, "master"))
 
+@app.post("/master/survey/{survey_id}/public-link")
+async def master_survey_public_link(survey_id: int, session_token: str = Cookie(default=None)):
+    user = get_session(session_token)
+    if not user or not _master_menu_user(user, "survey"):
+        return JSONResponse(status_code=403, content={"detail": "권한이 없습니다."})
+    conn = get_conn()
+    survey = conn.execute("SELECT * FROM survey WHERE id=?", (survey_id,)).fetchone()
+    if not survey:
+        conn.close()
+        return JSONResponse(status_code=404, content={"detail": "설문을 찾을 수 없습니다."})
+    tok = _survey_public_token(conn, survey)
+    conn.close()
+    base = os.environ.get("PUBLIC_SERVER_URL", "https://inventory-sync-teal.vercel.app").rstrip("/")
+    return JSONResponse(content={"url": f"{base}/survey/p/{tok}"})
+
+
 @app.post("/master/survey/{survey_id}/answer-key-link")
 async def master_survey_answer_key_link(survey_id: int, session_token: str = Cookie(default=None)):
     user = get_session(session_token)
@@ -17013,15 +17063,17 @@ async def master_survey_qr(survey_id: int, session_token: str = Cookie(default=N
         return RedirectResponse(url="/login", status_code=303)
 
     conn = get_conn()
-    survey = conn.execute("SELECT id FROM survey WHERE id=?", (survey_id,)).fetchone()
-    conn.close()
+    survey = conn.execute("SELECT * FROM survey WHERE id=?", (survey_id,)).fetchone()
     if not survey:
+        conn.close()
         return RedirectResponse(url="/master/survey", status_code=303)
+    ptok = _survey_public_token(conn, survey)
+    conn.close()
 
     import io
     import qrcode
     base = os.environ.get("PUBLIC_SERVER_URL", "https://inventory-sync-teal.vercel.app").rstrip("/")
-    url = f"{base}/survey/{survey_id}"
+    url = f"{base}/survey/p/{ptok}"
     qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=2)
     qr.add_data(url)
     qr.make(fit=True)
