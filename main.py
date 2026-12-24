@@ -8,9 +8,10 @@ import socket
 import json
 import math
 import hashlib
+import time
 import httpx
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
 from fastapi import FastAPI, Request, Form, File, UploadFile, Cookie, HTTPException, Depends, Header, Query
@@ -273,6 +274,32 @@ _GUIDE_MODE_CTX = _ctxvars.ContextVar("guide_mode", default=False)
 _GUIDE_PATH_CTX = _ctxvars.ContextVar("guide_path", default="")
 
 
+CSP_REPORT_ONLY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https:; "
+    "style-src 'self' 'unsafe-inline' https:; "
+    "img-src 'self' data: blob: https:; "
+    "font-src 'self' data: https:; "
+    "connect-src 'self' https: wss:; "
+    "media-src 'self' data: blob: https:; "
+    "worker-src 'self' blob:; "
+    "manifest-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'self'; "
+    "form-action 'self'; "
+    "report-uri /api/security/csp-report"
+)
+CSP_REPORT_MAX_BODY_BYTES = 16 * 1024
+CSP_REPORT_MAX_BATCH = 5
+CSP_REPORT_RATE_LIMIT_PER_IP = int(os.getenv("CSP_REPORT_RATE_LIMIT_PER_IP", "30"))
+_CSP_REPORT_RATE_BUCKETS = {}
+
+
+def _csp_report_only_policy() -> str:
+    return str(os.getenv("CSP_REPORT_ONLY_POLICY", "")).strip() or CSP_REPORT_ONLY_POLICY
+
+
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -280,9 +307,131 @@ async def _security_headers(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(self), geolocation=()")
+    response.headers.setdefault("Content-Security-Policy-Report-Only", _csp_report_only_policy())
     # HSTS는 브라우저가 HTTP 수신분을 무시하므로(RFC 6797) 무조건 보낸다 — 프록시 뒤 scheme 판별 오류 방지.
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+def _csp_rate_ok(client_host: str) -> bool:
+    if CSP_REPORT_RATE_LIMIT_PER_IP <= 0:
+        return True
+    bucket = int(time.monotonic() // 60)
+    key = (client_host or "-", bucket)
+    for old_key in list(_CSP_REPORT_RATE_BUCKETS):
+        if old_key[1] < bucket - 1:
+            _CSP_REPORT_RATE_BUCKETS.pop(old_key, None)
+    count = int(_CSP_REPORT_RATE_BUCKETS.get(key, 0)) + 1
+    _CSP_REPORT_RATE_BUCKETS[key] = count
+    return count <= CSP_REPORT_RATE_LIMIT_PER_IP
+
+
+def _csp_clip(value, limit=300) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _csp_safe_uri(value, limit=300) -> str:
+    raw = _csp_clip(value, 500)
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(raw)
+        if parts.scheme and parts.netloc:
+            netloc = parts.netloc.rsplit("@", 1)[-1]
+            return _csp_clip(urlunsplit((parts.scheme, netloc, parts.path, "", "")), limit)
+    except Exception:
+        pass
+    return _csp_clip(raw.split("?", 1)[0].split("#", 1)[0], limit)
+
+
+def _csp_field(report: dict, *names):
+    for name in names:
+        if name in report and report.get(name) is not None:
+            return report.get(name)
+    return ""
+
+
+def _csp_int(value):
+    try:
+        if value in (None, ""):
+            return None
+        return int(value)
+    except Exception:
+        return None
+
+
+def _csp_extract_reports(payload):
+    candidates = []
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                candidates.append(item.get("body") if isinstance(item.get("body"), dict) else item)
+    elif isinstance(payload, dict):
+        body = payload.get("csp-report") or payload.get("body") or payload
+        if isinstance(body, dict):
+            candidates.append(body)
+    reports = []
+    for report in candidates:
+        if not isinstance(report, dict):
+            continue
+        if any(_csp_field(report, "effective-directive", "effectiveDirective",
+                          "violated-directive", "violatedDirective",
+                          "blocked-uri", "blockedURL", "document-uri", "documentURL")):
+            reports.append(report)
+    return reports[:CSP_REPORT_MAX_BATCH]
+
+
+@app.post("/api/security/csp-report")
+async def security_csp_report(request: Request):
+    client_host = request.client.host if request.client else ""
+    if not _csp_rate_ok(client_host):
+        return JSONResponse(status_code=429, content={"detail": "too many csp reports"})
+    body = await request.body()
+    if len(body) > CSP_REPORT_MAX_BODY_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "csp report too large"})
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "invalid csp report"})
+    reports = _csp_extract_reports(payload)
+    if not reports:
+        return JSONResponse(status_code=400, content={"detail": "invalid csp report"})
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+    user_agent = _csp_clip(request.headers.get("user-agent"), 300)
+    conn = get_conn()
+    try:
+        for report in reports:
+            conn.execute("""
+                INSERT INTO security_csp_reports (
+                    created_at, document_uri, blocked_uri, effective_directive,
+                    violated_directive, source_file, line_number, column_number,
+                    status_code, disposition, user_agent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                now,
+                _csp_safe_uri(_csp_field(report, "document-uri", "documentURL")),
+                _csp_safe_uri(_csp_field(report, "blocked-uri", "blockedURL")),
+                _csp_clip(_csp_field(report, "effective-directive", "effectiveDirective"), 200),
+                _csp_clip(_csp_field(report, "violated-directive", "violatedDirective"), 300),
+                _csp_safe_uri(_csp_field(report, "source-file", "sourceFile")),
+                _csp_int(_csp_field(report, "line-number", "lineNumber")),
+                _csp_int(_csp_field(report, "column-number", "columnNumber")),
+                _csp_int(_csp_field(report, "status-code", "statusCode")),
+                _csp_clip(_csp_field(report, "disposition"), 30),
+                user_agent,
+            ))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+    return Response(status_code=204)
 
 
 def _origin_host(value: str) -> str:
@@ -850,6 +999,7 @@ async def cron_cleanup_old_data(authorization: str = Header(default="")):
         ("receipt_ocr_jobs", "created_at", _retention_days("public.receipt_ocr_jobs", 30), False),
         ("receipt_ocr_results", "created_at", _retention_days("public.receipt_ocr_results", 30), False),
         ("receipt_ocr_corrections", "created_at", _retention_days("public.receipt_ocr_corrections", 365), False),
+        ("security_csp_reports", "created_at", _retention_days("public.security_csp_reports", 30), True),
     ]
 
     results = {}
@@ -2701,6 +2851,25 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_job ON external_ingest_receipts(job, target_key, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_source ON external_ingest_receipts(job, source, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_receipts_sha ON external_ingest_receipts(job, sha256)")
+
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS security_csp_reports (
+            {pk},
+            created_at TEXT,
+            document_uri TEXT,
+            blocked_uri TEXT,
+            effective_directive TEXT,
+            violated_directive TEXT,
+            source_file TEXT,
+            line_number INTEGER,
+            column_number INTEGER,
+            status_code INTEGER,
+            disposition TEXT,
+            user_agent TEXT
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_csp_reports_created ON security_csp_reports(created_at, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_csp_reports_directive ON security_csp_reports(effective_directive, id)")
 
     # 영수증 사진 메타 — 기존 운영 DB에는 이미 있지만, 신규/로컬 DB에서도
     # 업로드와 OCR 큐가 동작하도록 최소 스키마를 보장한다.
