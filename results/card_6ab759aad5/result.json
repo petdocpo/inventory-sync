@@ -1,0 +1,41 @@
+{
+  "base_sha": "6967b45a8cf691c94f08a548ae23364c57beca54",
+  "changed_files": [
+    "CHECKPOINT.md",
+    "docs/devmap/OVERVIEW.md",
+    "docs/devmap/functions.md",
+    "docs/devmap/index.json",
+    "docs/devmap/routes.md",
+    "docs/devmap/tables.md",
+    "main.py",
+    "test_scan_ghost_guard.py"
+  ],
+  "claims": [
+    "공개 GET /scan의 IP별 확인토큰 발급 rate limit과 회귀 테스트를 구현하고 전체 검증을 통과"
+  ],
+  "commands": [
+    {
+      "cmd": "pytest -q test_scan_ghost_guard.py::ScanGhostGuardTest::test_scan_get_rate_limit_blocks_repeat_token_minting",
+      "exit_code": 0
+    },
+    {
+      "cmd": "pytest -q (298 passed)",
+      "exit_code": 0
+    },
+    {
+      "cmd": "python devmap.py build",
+      "exit_code": 0
+    },
+    {
+      "cmd": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "created_at": "2026-12-24T04:02:17.812242+00:00",
+  "head_sha": "2e41b9be90e20bc6d2678a893f62a54dfdec9ec4",
+  "instruction_sha256": "c8e34b0c6a1f8bbd845a813fdea9f753a0f0a8cf5e61f05cc199fefecf1717ff",
+  "project_id": "inventory",
+  "schema_version": "pilot-lane-result/1",
+  "task_id": "card_6ab759aad5",
+  "unresolved_items": []
+}
