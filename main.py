@@ -12924,9 +12924,10 @@ def _scan_log_view(request: Request, request_id: str, branch_code: str, item_cod
         client_ip = request.client.host if request.client else ""
         conn = get_conn()
         conn.execute(
-            "INSERT INTO scan_view_log (request_id, branch_code, item_code, scan_type, client_ip, user_agent, headers_json, outcome, scan_cid) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO scan_view_log (viewed_at, request_id, branch_code, item_code, scan_type, client_ip, user_agent, headers_json, outcome, scan_cid) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
+                datetime.now().isoformat(),
                 request_id,
                 _scan_clean(branch_code, 200),
                 _scan_clean(item_code, 200),
@@ -13015,6 +13016,24 @@ SCAN_AUTOCLOSE_SECONDS = 5
 SCAN_SERVICE_MARKER = "2"
 # 레거시 POST /scan 관측 스위치: 14일간 LEGACY_POST_SCAN 로그가 0건이면 False로 바꿔 410 처리한다.
 LEGACY_POST_SCAN_ENABLED = True
+SCAN_GET_RATE_LIMIT_PER_IP = int(os.getenv("SCAN_GET_RATE_LIMIT_PER_IP", "60"))
+SCAN_GET_RATE_WINDOW_SECONDS = int(os.getenv("SCAN_GET_RATE_WINDOW_SECONDS", "60"))
+
+
+def _scan_get_rate_limited(conn, client_ip: str) -> bool:
+    if SCAN_GET_RATE_LIMIT_PER_IP <= 0 or not client_ip:
+        return False
+    try:
+        from datetime import timedelta
+        cutoff = (datetime.now() - timedelta(seconds=SCAN_GET_RATE_WINDOW_SECONDS)).isoformat()
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM scan_view_log WHERE client_ip=? AND viewed_at > ? AND outcome IN ('APPLY_PROMPT','WARN_UNKNOWN_ITEM','DUP_PROMPT','SPEED_PROMPT','NIGHT_PROMPT')",
+            (client_ip, cutoff)
+        ).fetchone()
+        count = row["c"] if row else 0
+        return int(count or 0) >= SCAN_GET_RATE_LIMIT_PER_IP
+    except Exception:
+        return False
 
 
 @app.get("/scan", response_class=HTMLResponse)
@@ -13075,6 +13094,11 @@ def _scan_get_core(request: Request, request_id: str, scan_cid: str,
         )
 
     conn = get_conn()
+    scan_client_ip = request.client.host if request.client else ""
+    if _scan_get_rate_limited(conn, scan_client_ip):
+        conn.close()
+        _scan_log_view(request, request_id, branch_code, item_code, scan_type, "RATE_LIMIT", scan_cid)
+        return HTMLResponse(content="요청이 너무 빠릅니다. 잠시 후 다시 시도해주세요.", status_code=429)
 
     # 3) items에 없는 지점 거부 (재고 변경 없음)
     branch_row = conn.execute(

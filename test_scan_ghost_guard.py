@@ -88,6 +88,20 @@ class ScanGhostGuardTest(unittest.TestCase):
         conn.close()
         return rows
 
+
+    def test_scan_get_rate_limit_blocks_repeat_token_minting(self):
+        """같은 IP의 과도한 GET /scan은 토큰 발급 전에 429로 제한한다."""
+        with mock.patch.object(main, "SCAN_GET_RATE_LIMIT_PER_IP", 2),              mock.patch.object(main, "_scan_night_gate_active", return_value=False):
+            first = self._scan()
+            second = self._scan()
+            third = self._scan()
+        self.assertEqual(first.status_code, 302)
+        self.assertEqual(second.status_code, 302)
+        self.assertEqual(third.status_code, 429)
+        self.assertEqual(len(self._query("SELECT * FROM scan_pending_confirm")), 2)
+        outcomes = [r["outcome"] for r in self._query("SELECT outcome FROM scan_view_log ORDER BY id")]
+        self.assertEqual(outcomes[-1], "RATE_LIMIT")
+
     def test_normal_scan_get_is_harmless(self):
         """GET /scan은 재고를 바꾸지 않고 확인 토큰만 발급한다 — 미리보기/탭 복원 무해화의 핵심."""
         with mock.patch.object(main, "_scan_night_gate_active", return_value=False):
